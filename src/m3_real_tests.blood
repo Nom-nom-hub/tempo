@@ -1,0 +1,187 @@
+namespace tempo
+
+// Native-engine tests for real effects. These tests need the real OS, so run
+// them with the native engine and a worker pool (they do not use `Deterministic`):
+//
+//   blood test --engine native -k "m3 real"
+//
+// `blood test --engine vm` refuses them ("host effects require native
+// execution"), which is expected.
+
+priv fn real_worker_stub() -> str {
+    let s = "#!/bin/sh\n"
+    s = "${s}state=active\n"
+    s = "${s}while IFS= read -r line; do\n"
+    s = "${s}  case \"$$line\" in\n"
+    s = "${s}    hello\\|*) echo \"hello|ready|$$$$\" ;;\n"
+    s = "${s}    gate\\|*) state=\"$${line#gate|}\"; echo \"gate|ok|$$state\" ;;\n"
+    s = "${s}    call\\|*)\n"
+    s = "${s}      if [ \"$$state\" != \"active\" ]; then echo \"result|err|state-gated: $$state\"; else\n"
+    s = "${s}        case \"$$line\" in\n"
+    s = "${s}          call\\|echo\\|*) echo \"result|ok|$${line#call|echo|}\" ;;\n"
+    s = "${s}          call\\|state\\|*) echo \"result|ok|$$state\" ;;\n"
+    s = "${s}          call\\|crash\\|*) exit 7 ;;\n"
+    s = "${s}          call\\|hang\\|*) sleep 30 & echo $$! > /tmp/m3_worker_sleep.pid; sleep 30 ;;\n"
+    s = "${s}          *) echo \"result|ok|ran:$${line#call|}\" ;;\n"
+    s = "${s}        esac\n"
+    s = "${s}      fi ;;\n"
+    s = "${s}    shutdown\\|*) echo \"bye|$$$$\" ; exit 0 ;;\n"
+    s = "${s}  esac\n"
+    s = "${s}done\n"
+    s
+}
+
+test "m3 real workers: pipe rpc and state-gated call" {
+    provide { std.sys.Host } {
+        let script = "/tmp/m3_worker_stub.sh".clone()
+        std.sys.write_text(script.clone(), real_worker_stub())?
+        let c = worker_spawn(script.clone(), "w1".clone())?
+        assert c.pid() > 0u32
+        let r1 = reply_or(worker_call(mut c, "echo".clone(), "alpha".clone(), 2000000000u64), WorkerReply { ok: false, text: "call failed".clone() })
+        assert r1.ok
+        assert r1.text == "alpha"
+        let r0 = reply_or(worker_call(mut c, "state".clone(), "".clone(), 2000000000u64), WorkerReply { ok: false, text: "state failed".clone() })
+        assert r0.ok
+        assert r0.text == "active"
+        let g = text_or(worker_gate(mut c, "draining".clone()), "gate failed".clone())
+        assert g == "gate|ok|draining"
+        let r2 = reply_or(worker_call(mut c, "echo".clone(), "beta".clone(), 2000000000u64), WorkerReply { ok: true, text: "call failed".clone() })
+        assert !r2.ok
+        assert r2.text.contains("state-gated")
+        let g2 = text_or(worker_gate(mut c, "active".clone()), "gate failed".clone())
+        assert g2 == "gate|ok|active"
+        let r3 = reply_or(worker_call(mut c, "echo".clone(), "gamma".clone(), 2000000000u64), WorkerReply { ok: false, text: "call failed".clone() })
+        assert r3.ok
+        assert r3.text == "gamma"
+        let code = worker_shutdown(move c)
+        assert code == 0u64
+    }
+}
+
+test "m3 real workers: crash is detected and the worker is replaced" {
+    provide { std.sys.Host } {
+        let script = "/tmp/m3_worker_stub.sh".clone()
+        std.sys.write_text(script.clone(), real_worker_stub())?
+        let c1 = worker_spawn(script.clone(), "w2a".clone())?
+        let pid1 = c1.pid().to_u64()
+        let crash = worker_call(mut c1, "crash".clone(), "".clone(), 2000000000u64)
+        match crash {
+            .Ok(_) => assert false,
+            .Err(reason) => assert reason == "eof",
+        }
+        // Reap the crashed child, then start a replacement worker.
+        let out1: std.sys.Output = std.sys.IoChild.close(move c1) ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 }
+        match out1.status {
+            std.sys.Exit.Code { code } => assert code == 7u8,
+            _ => assert false,
+        }
+        assert worker_pid_gone(pid1)
+        let c2 = worker_spawn(script.clone(), "w2b".clone())?
+        let pid2 = c2.pid().to_u64()
+        assert pid2 != pid1
+        let r = reply_or(worker_call(mut c2, "echo".clone(), "after-replace".clone(), 2000000000u64), WorkerReply { ok: false, text: "call failed".clone() })
+        assert r.ok
+        assert r.text == "after-replace"
+        let code = worker_shutdown(move c2)
+        assert code == 0u64
+    }
+}
+
+test "m3 real workers: timeout kills the whole process tree and allows replacement" {
+    provide { std.sys.Host } {
+        let script = "/tmp/m3_worker_stub.sh".clone()
+        std.sys.write_text(script.clone(), real_worker_stub())?
+        let _ = try { std.sys.Fs.remove("/tmp/m3_worker_sleep.pid".clone())? }
+        let c = worker_spawn(script.clone(), "w3a".clone())?
+        let pid = c.pid().to_u64()
+        let r = worker_call(mut c, "hang".clone(), "".clone(), 300000000u64)
+        match r {
+            .Ok(_) => assert false,
+            .Err(reason) => assert reason == "timeout",
+        }
+        worker_kill(move c)
+        assert worker_pid_gone(pid)
+        let sleep_text: str = std.sys.Fs.read_text("/tmp/m3_worker_sleep.pid".clone())?
+        let spid = std.text.parse_u64(sleep_text.trim()) ?? 0u64
+        assert spid > 0u64
+        assert wait_gone(spid)
+        // Replacement worker serves calls again.
+        let c2 = worker_spawn(script.clone(), "w3b".clone())?
+        let r2 = reply_or(worker_call(mut c2, "echo".clone(), "fresh".clone(), 2000000000u64), WorkerReply { ok: false, text: "call failed".clone() })
+        assert r2.ok
+        assert r2.text == "fresh"
+        let code = worker_shutdown(move c2)
+        assert code == 0u64
+    }
+}
+
+priv fn wait_gone(pid: u64) -> bool needs { std.sys.Host } {
+    let i = 0u64
+    while i < 200u64 {
+        if worker_pid_gone(pid) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn reply_or(r: Result<WorkerReply, str>, fallback: WorkerReply) -> WorkerReply {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => fallback.clone(),
+    }
+}
+
+priv fn text_or(r: Result<str, str>, fallback: str) -> str {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => fallback.clone(),
+    }
+}
+
+priv fn real_check(src: str, grants: Vec<str>) -> Program fails { Raised } {
+    let p = parse(src)?
+    let opts = CheckOpts { grants: grants.clone(), enforce_grants: true }
+    check_with(p, opts)?
+}
+
+test "m3 real effects: fs through the capability engine, process deadline kill, denied program" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let _ = try { std.sys.Fs.make_dir_all("/tmp/m3e2e".clone())? }
+        let _ = try { std.sys.Fs.remove("/tmp/m3e2e/a.txt".clone())? }
+        let _ = try { std.sys.Fs.remove("/tmp/m3e2e/pid".clone())? }
+        let src = ""
+        src = "${src}let w = fs.write(\"m3e2e/a.txt\", \"real bytes\")\n"
+        src = "${src}let r = fs.read(\"m3e2e/a.txt\") ?? \"missing\"\n"
+        src = "${src}print(\"read: $${r}\")\n"
+        src = "${src}let bad = fs.read(\"m3e2e_other/b.txt\") ?? \"denied\"\n"
+        src = "${src}print(\"outside: $${bad}\")\n"
+        src = "${src}let esc = fs.read(\"m3e2e/../m3e2e_other/b.txt\") ?? \"denied\"\n"
+        src = "${src}print(\"escape: $${esc}\")\n"
+        src = "${src}let nope = process.run(\"/usr/bin/id\", [\"x\"], 2s) ?? \"denied\"\n"
+        src = "${src}print(\"ungranted: $${nope}\")\n"
+        src = "${src}let ok = process.run(\"/bin/echo\", [\"real\", \"tick\"], 2s) ?? \"failed\"\n"
+        src = "${src}print(\"echo: $${ok.trim()}\")\n"
+        src = "${src}let killed = process.run(\"/bin/sh\", [\"-c\", \"echo $$$$ > /tmp/m3e2e/pid; sleep 30\"], 300ms) ?? \"timeout\"\n"
+        src = "${src}print(\"timeout: $${killed}\")\n"
+        let grants: Vec<str> = ["fs.write(\"m3e2e/**\")".clone(), "fs.read(\"m3e2e/**\")".clone(), "process.spawn(\"/bin/echo\")".clone(), "process.spawn(\"/bin/sh\")".clone(), "process.spawn(\"/bin/sleep\")".clone()]
+        let program = real_check(src.clone(), grants.clone())?
+        let host = host_real_env(PathOs.Linux, "/tmp".clone(), "".clone(), 0u64, Vec.new())
+        let rep = run_program_host(program, grants, host)
+        let out = concat_lines(rep.output.clone())
+        assert rep.ok
+        assert out.contains("read: real bytes\n")
+        assert out.contains("outside: denied\n")
+        assert out.contains("escape: denied\n")
+        assert out.contains("ungranted: denied\n")
+        assert out.contains("echo: real tick\n")
+        assert out.contains("timeout: timeout\n")
+        let pid_text: str = std.sys.Fs.read_text("/tmp/m3e2e/pid".clone())?
+        let spid = std.text.parse_u64(pid_text.trim()) ?? 0u64
+        assert spid > 0u64
+        assert worker_pid_gone(spid)
+        let _ = try { std.sys.Fs.remove("/tmp/m3e2e/a.txt".clone())? }
+    }
+}

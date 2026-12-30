@@ -26,14 +26,14 @@ priv fn bc_checked(src: str) -> Program {
 
 priv fn bc_vm(src: str) -> RunReport {
     let p = bc_checked(src.clone())
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         run_program_auto(p, true)
     }
 }
 
 priv fn bc_walk(src: str) -> RunReport {
     let p = bc_checked(src.clone())
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         run_program_auto(p, false)
     }
 }

@@ -22,7 +22,7 @@ priv fn m3_run_host(src: str, grants: Vec<str>) -> RunReport {
             return RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}".clone(), error_line: 0u64, error_col: 0u64, engine: "none".clone(), fallback: "" }
         },
     }
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         run_program_host_auto(p, grants.clone(), host_sim_workflow(), true)
     }
 }
@@ -193,7 +193,7 @@ test "m3 eval: task type errors are static" {
 }
 
 test "m3 eval: tempo run --report prints spans and the JSON report" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
     let r = cmd_run_opts("pure.tempo".clone(), "let x = 1 + 2\nprint(x)\n\"done\"\n".clone(), true, true)
     assert r.code == 0u8
     assert r.err == ""
@@ -255,7 +255,7 @@ test "m3 eval: the workflow package checks with its grants and runs" {
     }
     let lock = "tempo.lock v1\npackage workflow 0.1.0 src/main.tempo\n"
     let pf = PkgFiles { manifest: m, main_files: [("src/main.tempo".clone(), wf_main_src())].clone(), dep_files: Vec.new(), lock_src: .Some(lock.clone()) }
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let r = cmd_run_pkg_opts(pf, true, true)
         assert r.code == 0u8
         assert r.err == ""

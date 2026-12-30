@@ -730,6 +730,9 @@ pub fn check_raise_ty(vt: Ty, line: u64, col: u64) -> () fails { Raised } {
 // ---------------------------------------------------------------------------
 
 pub fn check_cap_atom_of(module: str, method: str) -> str {
+    if module == "fs" && method == "delete" {
+        return "fs.write".clone()
+    }
     if module == "fs" && (method == "read" || method == "write" || method == "list" || method == "exists") {
         return "fs.${method}"
     }
@@ -764,12 +767,20 @@ pub fn check_cap_call_ty(ctx: Ctx, module: str, method: str, atom: str, atys: Ve
     if module == "fs" && method == "write" {
         want = 2u64
         is_write = true
+    } else if module == "fs" && method == "delete" {
+        want = 1u64
+        is_write = true
     } else if module == "net" && method == "post" {
         want = 2u64
     } else if module == "clock" && method == "now" {
         want = 0u64
     } else if module == "random" && method == "next" {
         want = 0u64
+    } else if module == "process" && method == "run" {
+        want = 1u64
+        if atys.len() == 3u64 {
+            want = 3u64
+        }
     } else {
         want = 1u64
         if module == "env" && method == "read" {
@@ -777,12 +788,30 @@ pub fn check_cap_call_ty(ctx: Ctx, module: str, method: str, atom: str, atys: Ve
         }
     }
     if atys.len() != want {
+        if module == "process" && method == "run" {
+            fail cerr("E_ARITY", "'${module}.${method}' takes 1 or 3 arguments (program[, args, deadline]), got ${atys.len()}", line, col)
+        }
         fail cerr("E_ARITY", "'${module}.${method}' takes ${want} argument(s), got ${atys.len()}", line, col)
     }
     let i = 0u64
     while i < atys.len() {
         let a = atys[i].clone()
-        if !compat(a.ty.clone(), Ty.Text) {
+        if module == "process" && method == "run" && i == 1u64 {
+            match a.ty.clone() {
+                Ty.List(inner) => {
+                    if !compat(inner.clone(), Ty.Text) {
+                        fail cerr("E_TYPE", "argument 2 of 'process.run' expects list<text>, got ${ty_str(a.ty)}", a.line, a.col)
+                    }
+                },
+                other => {
+                    fail cerr("E_TYPE", "argument 2 of 'process.run' expects list<text>, got ${ty_str(other)}", a.line, a.col)
+                },
+            }
+        } else if module == "process" && method == "run" && i == 2u64 {
+            if !compat(a.ty.clone(), Ty.Dur) {
+                fail cerr("E_TYPE", "argument 3 of 'process.run' expects duration, got ${ty_str(a.ty)}", a.line, a.col)
+            }
+        } else if !compat(a.ty.clone(), Ty.Text) {
             let got = ty_str(a.ty)
             fail cerr("E_TYPE", "argument ${i + 1u64} of '${module}.${method}' expects text, got ${got}", a.line, a.col)
         }

@@ -90,7 +90,7 @@ test "m2 cli: package check, run, test, and tool schema" {
     let ck = pcmd_check_pkg(pf.clone())
     assert ck.code == 0u8
     assert ck.err == ""
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let run = pcmd_run_pkg(pf.clone())
         assert run.code == 0u8
         assert run.out == "42 USD\ntrue\n"
@@ -117,7 +117,7 @@ test "m2 cli: package rejects an ungranted capability before running" {
     assert ck.code == 2u8
     assert ck.err.contains("error[E_CAP]")
     assert ck.err.contains("fs.read")
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let run = pcmd_run_pkg(pf.clone())
         assert run.code == 2u8
         assert run.out == ""

@@ -64,16 +64,16 @@ pub fn check_expr(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, e: Expr) 
             fail cerr("E_TYPE", "unknown unary operator '${op}'", line, col)
         },
         .Binary { op, left, right, line, col } => {
-            let lt = check_expr(mut s, ctx.clone(), fr.clone(), mut reqs, left)?;
-            let rt = check_expr(mut s, ctx.clone(), fr.clone(), mut reqs, right)?;
+            let lt = check_expr(mut s, ctx.clone(), fr.clone(), mut reqs, left)?
+            let rt = check_expr(mut s, ctx.clone(), fr.clone(), mut reqs, right)?
             let lp = match lt.clone() {
                 .Param(n) => n,
                 _ => "".clone(),
-            };
+            }
             let rp = match rt.clone() {
                 .Param(n) => n,
                 _ => "".clone(),
-            };
+            }
             if op == "<" || op == "<=" || op == ">" || op == ">=" {
                 if lp != "" || rp != "" {
                     if (lp != "" && rp == "") || (lp == "" && rp != "") {
@@ -110,8 +110,8 @@ pub fn check_expr(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, e: Expr) 
         },
         .Fallback { left, right, line, col } => {
             let ctx_h = chk_ctx_handled(ctx.clone())
-            let lt = check_expr(mut s, ctx_h, fr.clone(), mut reqs, left)?;
-            let rt = check_expr(mut s, ctx, fr, mut reqs, right)?;
+            let lt = check_expr(mut s, ctx_h, fr.clone(), mut reqs, left)?
+            let rt = check_expr(mut s, ctx, fr, mut reqs, right)?
             match lt.clone() {
                 .Outcome(t, _) => {
                     if compat(rt.clone(), t.clone()) {
@@ -146,16 +146,16 @@ pub fn check_expr(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, e: Expr) 
         },
         .Is { value, pattern, line, col } => {
             let ctx_h = chk_ctx_handled(ctx.clone())
-            let vt = check_expr(mut s, ctx_h, fr, mut reqs, value)?;
+            let vt = check_expr(mut s, ctx_h, fr, mut reqs, value)?
             let is_out = match vt.clone() {
                 .Outcome(_, _) => true,
                 _ => false,
-            };
+            }
             let out_pat = match pattern.clone() {
                 .OkT(_) => true,
                 .ErrT(_) => true,
                 _ => false,
-            };
+            }
             if out_pat && !is_out {
                 // `f() is err(Kind)` tests a raised failure without propagating it.
                 check_test_pattern(ctx, Ty.Outcome(Ty.Any, Ty.Fail), pattern, line, col)?
@@ -165,25 +165,25 @@ pub fn check_expr(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, e: Expr) 
             Ty.Bool
         },
         .Try { expr, line, col } => {
-            let inner_e = expr.clone();
-            let ctx_h = chk_ctx_handled(ctx.clone());
-            let t = check_expr(mut s, ctx_h, fr.clone(), mut reqs, inner_e.clone())?;
+            let inner_e = expr.clone()
+            let ctx_h = chk_ctx_handled(ctx.clone())
+            let t = check_expr(mut s, ctx_h, fr.clone(), mut reqs, inner_e.clone())?
             match t.clone() {
                 .Outcome(ok, e) => {
-                    chk_try_cover(ctx.clone(), fr.clone(), ChkRaises.ErrR(e.clone()), line, col)?;
+                    chk_try_cover(ctx.clone(), fr.clone(), ChkRaises.ErrR(e.clone()), line, col)?
                     ok
                 },
                 .Maybe(inner) => inner,
                 .Any => Ty.Any,
                 other => {
-                    let cr = chk_call_raises_of_expr(ctx.clone(), inner_e.clone())?;
+                    let cr = chk_call_raises_of_expr(ctx.clone(), inner_e.clone())?
                     match cr.clone() {
                         .NoneR => {
                             let ts = ty_str(other)
                             fail cerr("E_OUTCOME", "dead error handling: '?' on value of type ${ts} (no failure can reach it)", line, col)
                         },
                         _ => {
-                            chk_try_cover(ctx.clone(), fr.clone(), cr.clone(), line, col)?;
+                            chk_try_cover(ctx.clone(), fr.clone(), cr.clone(), line, col)?
                             other
                         },
                     }
@@ -192,12 +192,12 @@ pub fn check_expr(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, e: Expr) 
         },
         .Call { callee, type_args, args, line, col } => check_call(mut s, ctx, fr, mut reqs, callee, type_args, args, line, col)?,
         .Field { base, name, line, col } => {
-            let bt = check_expr(mut s, ctx, fr, mut reqs, base)?;
+            let bt = check_expr(mut s, ctx, fr, mut reqs, base)?
             field_type(ctx, bt, name, line, col)?
         },
         .Index { base, index, line, col } => {
-            let bt = check_expr(mut s, ctx, fr.clone(), mut reqs, base)?;
-            let it = check_expr(mut s, ctx, fr, mut reqs, index)?;
+            let bt = check_expr(mut s, ctx, fr.clone(), mut reqs, base)?
+            let it = check_expr(mut s, ctx, fr, mut reqs, index)?
             match bt.clone() {
                 .List(t) => {
                     if compat(it.clone(), Ty.Int) {
@@ -224,7 +224,7 @@ pub fn check_expr(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, e: Expr) 
             }
         },
         .If { cond, yes, no, line, col } => {
-            let ct = check_expr(mut s, ctx, fr.clone(), mut reqs, cond)?;
+            let ct = check_expr(mut s, ctx, fr.clone(), mut reqs, cond)?
             if !compat(ct.clone(), Ty.Bool) {
                 let ts = ty_str(ct)
                 fail cerr("E_TYPE", "if condition must be bool, got ${ts}", line, col)
@@ -232,7 +232,7 @@ pub fn check_expr(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, e: Expr) 
             let yty = {
                 let inner = Scope { vars: s.vars.clone() }
                 check_block(mut inner, ctx, fr.clone(), mut reqs, yes.clone())?
-            };
+            }
             match no {
                 .Some(eb) => {
                     let nty = match eb {
@@ -244,7 +244,7 @@ pub fn check_expr(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, e: Expr) 
                             let inner3 = Scope { vars: s.vars.clone() }
                             check_expr(mut inner3, ctx, fr, mut reqs, e2)?
                         },
-                    };
+                    }
                     unify_or(yty, nty, "branches of if", line, col)?
                 },
                 .None => {
@@ -252,7 +252,7 @@ pub fn check_expr(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, e: Expr) 
                         .Unit => true,
                         .Any => true,
                         _ => false,
-                    };
+                    }
                     if !ok {
                         let ys = ty_str(yty)
                         fail cerr("E_TYPE", "if without else must have type unit, got ${ys}", line, col)
@@ -262,18 +262,18 @@ pub fn check_expr(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, e: Expr) 
             }
         },
         .When { subject, arms, line, col } => {
-            let st = check_expr(mut s, ctx, fr.clone(), mut reqs, subject)?;
-            let res = Ty.Unit;
-            let have = false;
-            let i = 0u64;
+            let st = check_expr(mut s, ctx, fr.clone(), mut reqs, subject)?
+            let res = Ty.Unit
+            let have = false
+            let i = 0u64
             while i < arms.len() {
-                let a = arms[i].clone();
-                let inner = Scope { vars: s.vars.clone() };
-                bind_pattern(mut inner, ctx, a.pat.clone(), st.clone())?;
+                let a = arms[i].clone()
+                let inner = Scope { vars: s.vars.clone() }
+                bind_pattern(mut inner, ctx, a.pat.clone(), st.clone())?
                 match a.guard.clone() {
                     .Some(g) => {
-                        let inner_g = Scope { vars: inner.vars.clone() };
-                        let gt = check_expr(mut inner_g, ctx, fr.clone(), mut reqs, g)?;
+                        let inner_g = Scope { vars: inner.vars.clone() }
+                        let gt = check_expr(mut inner_g, ctx, fr.clone(), mut reqs, g)?
                         if !compat(gt.clone(), Ty.Bool) {
                             let ts = ty_str(gt)
                             fail cerr("E_TYPE", "when guard must be bool, got ${ts}", a.line, a.col)
@@ -513,7 +513,7 @@ pub fn check_stmt(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, st: Stmt)
             }
             match value {
                 .Some(e) => {
-                    let vt = check_expr(mut s, ctx, fr.clone(), mut reqs, e)?;
+                    let vt = check_expr(mut s, ctx, fr.clone(), mut reqs, e)?
                     if !compat(vt.clone(), fr.ret.clone()) {
                         let got = ty_str(vt)
                         let want = ty_str(fr.ret)
@@ -544,8 +544,8 @@ pub fn check_stmt(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, st: Stmt)
             match otherwise {
                 .NoneE => {}
                 .RaiseE { value } => {
-                    let vt = check_expr(mut s, ctx, fr, mut reqs, value)?
-                    check_raise_ty(vt, line, col)?
+                    let vt = check_expr(mut s, ctx, fr, mut reqs, value)?;
+                    check_raise_ty(vt, line, col)?;
                 },
                 .BlockE { body } => {
                     let inner = Scope { vars: s.vars.clone() }
@@ -566,23 +566,23 @@ pub fn check_stmt(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, st: Stmt)
                     let ts = ty_str(other)
                     fail cerr("E_TYPE", "for loop needs a list, got ${ts}", line, col)
                 },
-            };
+            }
             let inner = Scope { vars: s.vars.clone() }
-            bind_pattern(mut inner, ctx, pat, elem)?;
+            bind_pattern(mut inner, ctx, pat, elem)?
             let inner_b = Scope { vars: inner.vars.clone() }
             let fr2 = Frame { ret: fr.ret.clone(), has_ret: fr.has_ret, loops: fr.loops + 1u64 }
-            let _bt = check_block(mut inner_b, ctx, fr2, mut reqs, body)?;
+            let _bt = check_block(mut inner_b, ctx, fr2, mut reqs, body)?
             Ty.Unit
         },
         .While { cond, body, line, col } => {
-            let ct = check_expr(mut s, ctx, fr.clone(), mut reqs, cond)?;
+            let ct = check_expr(mut s, ctx, fr.clone(), mut reqs, cond)?
             if !compat(ct.clone(), Ty.Bool) {
                 let ts = ty_str(ct)
                 fail cerr("E_TYPE", "while condition must be bool, got ${ts}", line, col)
             }
             let inner = Scope { vars: s.vars.clone() }
             let fr2 = Frame { ret: fr.ret.clone(), has_ret: fr.has_ret, loops: fr.loops + 1u64 }
-            let _bt = check_block(mut inner, ctx, fr2, mut reqs, body)?;
+            let _bt = check_block(mut inner, ctx, fr2, mut reqs, body)?
             Ty.Unit
         },
         .Break { line, col } => {

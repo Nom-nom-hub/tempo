@@ -144,7 +144,7 @@ pub fn eval_binary_vals(op: str, lv: Value, rv: Value, line: u64, col: u64) -> V
     }
 }
 
-pub fn eval_record_lit(ev: Ev, mut env: Env, name: str, fields: Vec<(str, Expr)>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_record_lit(ev: Ev, mut env: Env, name: str, fields: Vec<(str, Expr)>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
     if name == "" {
         let out_fields: Vec<(str, Value)> = Vec.new()
@@ -238,7 +238,7 @@ pub fn eval_record_lit(ev: Ev, mut env: Env, name: str, fields: Vec<(str, Expr)>
     fail throw_fail("Internal", "unknown record or case '${name}'", line, col)
 }
 
-pub fn eval_args(ev: Ev, mut env: Env, args: Vec<Arg>) -> ArgEval needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_args(ev: Ev, mut env: Env, args: Vec<Arg>) -> ArgEval needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let names: Vec<Option<str>> = Vec.new()
     let vals: Vec<Value> = Vec.new()
     let out: Vec<str> = Vec.new()
@@ -272,7 +272,7 @@ pub fn merge_out_simple(mut out: Vec<str>, more: Vec<str>) {
     }
 }
 
-pub fn eval_call(ev: Ev, mut env: Env, callee: Expr, args: Vec<Arg>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_call(ev: Ev, mut env: Env, callee: Expr, args: Vec<Arg>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     match callee {
         .Field { base, name, .. } => {
             let cap_mod: Option<str> = match base.clone() {
@@ -410,7 +410,7 @@ pub fn eval_unary(op: str, v: Value, line: u64, col: u64) -> Value fails { Throw
     }
 }
 
-pub fn eval_expr(mut env: Env, ev: Ev, e: Expr) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_expr(mut env: Env, ev: Ev, e: Expr) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     match e {
         .UnitLit { .. } => mk_eval(Value.Unit, 1u64),
         .BoolLit { value, .. } => mk_eval(Value.Bool(value), 1u64),
@@ -686,7 +686,7 @@ pub fn eval_expr(mut env: Env, ev: Ev, e: Expr) -> Evaluated needs { std.tasks.T
     }
 }
 
-pub fn eval_if_branches(ev: Ev, mut env: Env, yes: Vec<Stmt>, no: Option<ElseBranch>, b: bool) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_if_branches(ev: Ev, mut env: Env, yes: Vec<Stmt>, no: Option<ElseBranch>, b: bool) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     if b {
         return eval_block(mut env, ev, yes)?
     }
@@ -699,7 +699,7 @@ pub fn eval_if_branches(ev: Ev, mut env: Env, yes: Vec<Stmt>, no: Option<ElseBra
     }
 }
 
-pub fn eval_block(mut env: Env, ev: Ev, stmts: Vec<Stmt>) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_block(mut env: Env, ev: Ev, stmts: Vec<Stmt>) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let mark = env.vars.len()
     let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
     let i = 0u64
@@ -731,7 +731,7 @@ pub fn eval_block(mut env: Env, ev: Ev, stmts: Vec<Stmt>) -> Evaluated needs { s
     acc
 }
 
-pub fn eval_stmt(ev: Ev, mut env: Env, st: Stmt) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_stmt(ev: Ev, mut env: Env, st: Stmt) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     match st {
         .Let { pat, value, line, col, .. } => {
             let ve = eval_expr(mut env, ev, value)?

@@ -296,7 +296,7 @@ pub fn make_report(ok: bool, verified: bool, steps: u64, duration_ns: i64, faile
         ("capabilities_used", Value.List(caps)),
         ("failed_step", fs),
     ]
-    Value.Rec { ty: "Report".clone(), fields: fields }
+    Value.Rec { ty: "Report", fields: fields }
 }
 
 pub fn plain_outcome(v: Value) -> Value {
@@ -334,7 +334,7 @@ pub fn to_failure(v: Value) -> Value {
         other => {
             let s = show(other)
             mk_fail("Internal", s, false)
-        },
+        }
     }
 }
 

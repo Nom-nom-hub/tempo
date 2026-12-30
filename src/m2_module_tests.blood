@@ -2,7 +2,7 @@ namespace tempo
 
 // M2 module and import tests: linking, qualified access, types, errors.
 
-priv fn m2m_run(entry: str, files: Vec<(str, str)>) -> RunReport needs { std.tasks.Tasks } {
+priv fn m2m_run(entry: str, files: Vec<(str, str)>) -> RunReport needs {  std.tasks.Tasks , HostOps } {
     match mod_link_files(entry.clone(), files) {
         .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col, engine: "tree-walk".clone(), fallback: "" },
         .Ok(p) => match check(p) {
@@ -61,7 +61,7 @@ print(prices.total(3) + u.double(TAX))
 print(u.pick(u.Fast))
 "#
     let files: Vec<(str, str)> = [("calc/prices.tempo", prices), ("util.tempo", util), ("main.tempo", main)]
-    let r = provide { std.tasks.Tasks.Deterministic } { m2m_run("main.tempo", files) }
+    let r = provide { std.tasks.Tasks.Deterministic, HostOps.Sim } { m2m_run("main.tempo", files) }
     assert r.ok
     assert concat_lines(r.output) == "x\n20\nfast\n"
 }
@@ -80,7 +80,7 @@ fn base() -> int { 20 }
 print(a.one())
 "#
     let files: Vec<(str, str)> = [("a.tempo", a), ("b.tempo", b), ("c.tempo", c), ("main.tempo", main)]
-    let r = provide { std.tasks.Tasks.Deterministic } { m2m_run("main.tempo", files) }
+    let r = provide { std.tasks.Tasks.Deterministic, HostOps.Sim } { m2m_run("main.tempo", files) }
     assert r.ok
     assert concat_lines(r.output) == "41\n"
 }
@@ -94,7 +94,7 @@ fn val() -> int { 7 }
 print("main ${helper.val()}")
 "#
     let files: Vec<(str, str)> = [("helper.tempo", dep), ("main.tempo", main)]
-    let r = provide { std.tasks.Tasks.Deterministic } { m2m_run("main.tempo", files) }
+    let r = provide { std.tasks.Tasks.Deterministic, HostOps.Sim } { m2m_run("main.tempo", files) }
     assert r.ok
     assert concat_lines(r.output) == "dep\nmain 7\n"
 }
@@ -107,7 +107,7 @@ fn twice(n: int) -> int { n * 2 }
 print(u.twice(21))
 "#
     let files: Vec<(str, str)> = [("dep:shared/util.tempo", dep), ("main.tempo", main)]
-    let r = provide { std.tasks.Tasks.Deterministic } { m2m_run("main.tempo", files) }
+    let r = provide { std.tasks.Tasks.Deterministic, HostOps.Sim } { m2m_run("main.tempo", files) }
     assert r.ok
     assert concat_lines(r.output) == "42\n"
 }
@@ -169,7 +169,7 @@ test "modules: type error in imported module keeps a checker code" {
 test "modules: module declaration of entry is accepted" {
     let main = "module main\nfn f() -> int { 3 }\nprint(f())\n"
     let files: Vec<(str, str)> = [("main.tempo", main)]
-    let r = provide { std.tasks.Tasks.Deterministic } { m2m_run("main.tempo", files) }
+    let r = provide { std.tasks.Tasks.Deterministic, HostOps.Sim } { m2m_run("main.tempo", files) }
     assert r.ok
     assert concat_lines(r.output) == "3\n"
 }

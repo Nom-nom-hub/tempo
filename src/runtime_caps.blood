@@ -503,10 +503,32 @@ pub struct HostSim {
     pub runaway: str
     pub now_ns: i64
     pub rng: u64
+    // Real-host settings. `real = false` keeps the deterministic Sim host.
+    pub real: bool
+    pub fs_root: str
+    pub prog_path: str
+    pub bin_path: str
+    pub task_mode: u64
 }
 
 pub fn host_sim_new(os: PathOs) -> HostSim {
-    HostSim { os: os.clone(), fs: Vec.new(), hosts: Vec.new(), programs: Vec.new(), env: Vec.new(), runaway: "", now_ns: 0i64, rng: 7u64 }
+    HostSim { os: os.clone(), fs: Vec.new(), hosts: Vec.new(), programs: Vec.new(), env: Vec.new(), runaway: "", now_ns: 0i64, rng: 7u64, real: false, fs_root: "", prog_path: "", bin_path: "", task_mode: 0u64 }
+}
+
+/// Host for native runs: real files, real programs, real sockets through HostOps.Real.
+pub fn host_real_new(os: PathOs, fs_root: str, prog_path: str) -> HostSim {
+    let h = host_sim_new(os)
+    h.real = true
+    h.fs_root = fs_root.clone()
+    h.prog_path = prog_path.clone()
+    h
+}
+
+/// Host for a replayed task child: `task_mode` is the 1-based spawn ordinal to run.
+pub fn host_real_task(os: PathOs, fs_root: str, prog_path: str, task_mode: u64) -> HostSim {
+    let h = host_real_new(os, fs_root, prog_path)
+    h.task_mode = task_mode
+    h
 }
 
 pub fn host_with_file(h: HostSim, path: str, text: str) -> HostSim {
@@ -688,7 +710,7 @@ pub fn cap_target(module: str, method: str, argv: Vec<Value>) -> str {
     ""
 }
 
-priv fn cap_sim_perform(host: HostSim, module: str, method: str, atom: str, target: str, argv: Vec<Value>) -> (Value, HostSim) {
+pub fn cap_sim_perform(host: HostSim, module: str, method: str, atom: str, target: str, argv: Vec<Value>) -> (Value, HostSim) {
     let _ = atom
     if module == "fs" {
         if method == "read" {

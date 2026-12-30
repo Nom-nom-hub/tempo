@@ -168,7 +168,7 @@ pub fn cmd_check(path: str, src: str) -> CliOut {
     }
 }
 
-pub fn cmd_run(path: str, src: str) -> CliOut needs { std.tasks.Tasks } {
+pub fn cmd_run(path: str, src: str) -> CliOut needs { std.tasks.Tasks, HostOps } {
     match load_checked(path.clone(), src) {
         .Err(co) => co,
         .Ok(program) => {
@@ -191,7 +191,7 @@ pub fn test_display(target: str, name: str) -> str {
     }
 }
 
-pub fn cmd_test_files(files: Vec<(str, str)>) -> CliOut needs { std.tasks.Tasks } {
+pub fn cmd_test_files(files: Vec<(str, str)>) -> CliOut needs { std.tasks.Tasks, HostOps } {
     let out = ""
     let err = ""
     let passed = 0u64
@@ -245,7 +245,7 @@ pub fn cmd_test_files(files: Vec<(str, str)>) -> CliOut needs { std.tasks.Tasks 
     CliOut { code: code, out: out, err: err }
 }
 
-pub fn cmd_test_file(path: str, src: str) -> CliOut needs { std.tasks.Tasks } {
+pub fn cmd_test_file(path: str, src: str) -> CliOut needs { std.tasks.Tasks, HostOps } {
     let one: Vec<(str, str)> = [(path.clone(), src.clone())]
     cmd_test_files(one)
 }
@@ -331,7 +331,7 @@ priv fn emit(co: CliOut) -> u8 needs { std.sys.Stdio } {
     co.code
 }
 
-priv fn cmd_run_file(path: str) -> CliOut needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn cmd_run_file(path: str) -> CliOut needs {  std.sys.Fs, std.tasks.Tasks , HostOps } {
     match read_guarded(path.clone()) {
         .None => CliOut { code: 2u8, out: "", err: "tempo: cannot read '${path}'\n" },
         .Some(src) => cmd_run(path, src),
@@ -362,7 +362,7 @@ priv fn read_all_pairs(files: Vec<str>) -> (Vec<(str, str)>, str) needs { std.sy
     (pairs, read_err)
 }
 
-priv fn cmd_test_path(path: str) -> CliOut needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn cmd_test_path(path: str) -> CliOut needs {  std.sys.Fs, std.tasks.Tasks , HostOps } {
     match collect_guarded(path.clone()) {
         .Some(files) => {
             let sorted = sort_strings(files)
@@ -544,7 +544,7 @@ priv fn cmd_check_path(path: str) -> CliOut needs { std.sys.Fs } {
     }
 }
 
-priv fn cmd_run_path(path: str) -> CliOut needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn cmd_run_path(path: str) -> CliOut needs {  std.sys.Fs, std.tasks.Tasks , HostOps } {
     if path.ends_with(".tempo") {
         return cmd_run_file(path)
     }
@@ -554,21 +554,42 @@ priv fn cmd_run_path(path: str) -> CliOut needs { std.sys.Fs, std.tasks.Tasks } 
     }
 }
 
-priv fn cmd_run_path_opts(path: str, report: bool, prefer_vm: bool) -> CliOut needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn cmd_run_path_opts(path: str, report: bool, prefer_vm: bool) -> CliOut needs {  std.sys.Fs, std.tasks.Tasks , HostOps, std.sys.Env } {
     if path.ends_with(".tempo") {
         match read_guarded(path.clone()) {
             .None => CliOut { code: 2u8, out: "", err: "tempo: cannot read '${path}'\n" },
-            .Some(src) => cmd_run_opts(path, src, report, prefer_vm),
+            .Some(src) => cmd_run_opts_real(path.clone(), src, report, prefer_vm, "".clone(), path.clone()),
         }
     } else {
         match read_pkg_dir(path.clone(), true) {
             .Err(co) => co,
-            .Ok(pf) => cmd_run_pkg_opts(pf, report, prefer_vm),
+            .Ok(pf) => cmd_run_pkg_real(pf, report, prefer_vm, "".clone(), path.clone()),
         }
     }
 }
 
-priv fn cmd_test_dir_pkg(path: str) -> CliOut needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn task_mode_env() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("TEMPO_TASK_SPAWN".clone()) {
+        .Some(v) => std.text.parse_u64(v.trim()) ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn cmd_run_task_path(path: str, task_mode: u64) -> CliOut needs { std.sys.Fs, std.tasks.Tasks, HostOps, std.sys.Env } {
+    if path.ends_with(".tempo") {
+        match read_guarded(path.clone()) {
+            .None => CliOut { code: 2u8, out: "", err: "tempo: cannot read '${path}'\n" },
+            .Some(src) => cmd_run_task_child(path.clone(), src, task_mode),
+        }
+    } else {
+        match read_pkg_dir(path.clone(), true) {
+            .Err(co) => co,
+            .Ok(pf) => cmd_run_pkg_task(pf, task_mode, "".clone(), path.clone()),
+        }
+    }
+}
+
+priv fn cmd_test_dir_pkg(path: str) -> CliOut needs {  std.sys.Fs, std.tasks.Tasks , HostOps } {
     match read_pkg_dir(path.clone(), true) {
         .Err(co) => co,
         .Ok(pf) => pcmd_test_pkg(pf),
@@ -657,7 +678,7 @@ priv fn cmd_pkg_add(root: str, name: str, source: str, version: str) -> CliOut n
     }
 }
 
-pub fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_cli() -> u8 needs {  std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks , HostOps } {
     let args = std.os.args()
     match parse_args(args) {
         .Err(msg) => {
@@ -673,8 +694,22 @@ pub fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks
                 std.sys.Stdio.write_out("${version_text()}\n") ?? ()
                 0u8
             }
-            .Run { path } => emit(cmd_run_path(path)),
-            .RunOpts { path, report, prefer_vm } => emit(cmd_run_path_opts(path, report, prefer_vm)),
+            .Run { path } => {
+                let tm = task_mode_env()
+                if tm > 0u64 {
+                    emit(cmd_run_task_path(path, tm))
+                } else {
+                    emit(cmd_run_path_opts(path, false, true))
+                }
+            },
+            .RunOpts { path, report, prefer_vm } => {
+                let tm = task_mode_env()
+                if tm > 0u64 {
+                    emit(cmd_run_task_path(path, tm))
+                } else {
+                    emit(cmd_run_path_opts(path, report, prefer_vm))
+                }
+            },
             .Check { path } => emit(cmd_check_path(path)),
             .Test { path } => {
                 if is_pkg_dir(path.clone()) {
@@ -693,7 +728,7 @@ pub fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks
 
 /// Native entry point. Provide the host services and the worker pool.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, HostOps.Real } {
         run_cli()
     }
 }
