@@ -21,6 +21,32 @@ pub enum Ty {
     RecAnon(Vec<(str, Ty)>)
     Enum(str)
     Report
+    Param(str)
+    App(str, Vec<Ty>)
+}
+
+pub struct CheckOpts {
+    pub grants: Vec<str>
+    pub enforce_grants: bool
+}
+
+/// Summary of a declaration's raises clause.
+pub enum ChkRaises {
+    NoneR
+    KindR(str)
+    ErrR(Ty)
+}
+
+/// Built-in constraint requirements collected for a generic declaration.
+/// Each entry is (type parameter, constraint name, operation text).
+pub struct ChkGenReq {
+    pub name: str
+    pub tparams: Vec<str>
+    pub reqs: Vec<(str, str, str)>
+}
+
+pub struct ReqLog {
+    pub reqs: Vec<(str, str, str)>
 }
 
 pub struct Ctx {
@@ -29,6 +55,15 @@ pub struct Ctx {
     pub enums: Vec<EnumDecl>
     pub aliases: Vec<AliasDecl>
     pub consts: Vec<(str, Ty)>
+    pub grants: Vec<str>
+    pub enforce_grants: bool
+    pub tparams: Vec<str>
+    pub generic_reqs: Vec<ChkGenReq>
+    pub cur_fn: str
+    pub cur_kind: str
+    pub cur_uses: Vec<str>
+    pub cur_raises: ChkRaises
+    pub handled: bool
 }
 
 pub struct Scope {
@@ -97,6 +132,24 @@ pub fn ty_str(t: Ty) -> str {
             "${s} }"
         },
         .Enum(name) => name.clone(),
+        .Param(name) => name,
+        .App(name, args) => {
+            if args.len() == 0u64 {
+                name.clone()
+            } else {
+                let s = name.clone()
+                let i = 0u64
+                while i < args.len() {
+                    let a = ty_str(args[i].clone())
+                    if i > 0u64 {
+                        s = "${s}, "
+                    }
+                    s = "${s}${a}"
+                    i = i + 1u64
+                }
+                "${name}<${s}>"
+            }
+        },
     }
 }
 
@@ -104,6 +157,30 @@ pub fn ty_str(t: Ty) -> str {
 pub fn compat(a: Ty, b: Ty) -> bool {
     match a {
         .Any => true,
+        .Param(p) => match b {
+            .Param(q) => p == q,
+            .Any => true,
+            _ => false,
+        },
+        .App(n1, a1) => match b {
+            .App(n2, a2) => {
+                if n1 != n2 || a1.len() != a2.len() {
+                    false
+                } else {
+                    let ok = true
+                    let i = 0u64
+                    while i < a1.len() {
+                        if !compat(a1[i].clone(), a2[i].clone()) || !compat(a2[i].clone(), a1[i].clone()) {
+                            ok = false
+                        }
+                        i = i + 1u64
+                    }
+                    ok
+                }
+            },
+            .Any => true,
+            _ => false,
+        },
         .Unit => match b {
             .Unit => true,
             .Any => true,
@@ -349,6 +426,16 @@ pub fn resolve_type(ctx: Ctx, te: TypeExpr, depth: u64) -> Ty fails { Raised } {
 }
 
 pub fn resolve_named(ctx: Ctx, name: str, args: Vec<TypeExpr>, line: u64, col: u64, depth: u64) -> Ty fails { Raised } {
+    let ti = 0u64
+    while ti < ctx.tparams.len() {
+        if ctx.tparams[ti] == name {
+            if args.len() > 0u64 {
+                fail cerr("E_TYPE", "type parameter '${name}' takes no type arguments", line, col)
+            }
+            return Ty.Param(name.clone())
+        }
+        ti = ti + 1u64
+    }
     if name == "bool" || name == "int" || name == "uint" || name == "float" || name == "duration"
         || name == "text" || name == "unit" || name == "bytes" {
         if args.len() > 0u64 {
@@ -396,6 +483,11 @@ pub fn resolve_named(ctx: Ctx, name: str, args: Vec<TypeExpr>, line: u64, col: u
             .Int => true,
             .Enum(_) => true,
             .Any => true,
+            .Param(_) => true,
+            .App(en, _) => match ctx_enum(ctx.clone(), en) {
+                .Some(_) => true,
+                .None => false,
+            },
             _ => false,
         }
         if !key_ok {
@@ -408,18 +500,11 @@ pub fn resolve_named(ctx: Ctx, name: str, args: Vec<TypeExpr>, line: u64, col: u
         if args.len() < 1u64 || args.len() > 2u64 {
             fail cerr("E_ARITY", "type 'Outcome' takes 1 or 2 type arguments, got ${args.len()}", line, col)
         }
-        let ok = resolve_type(ctx, args[0u64].clone(), depth)?
+        let ok = resolve_type(ctx.clone(), args[0u64].clone(), depth)?
         if args.len() == 2u64 {
             let et = resolve_type(ctx, args[1u64].clone(), depth)?
-            let is_fail = match et.clone() {
-                .Fail => true,
-                .Any => true,
-                _ => false,
-            }
-            if !is_fail {
-                let es = ty_str(et)
-                fail cerr("E_UNSUPPORTED", "Outcome error type '${es}' is not supported in M1; use Failure", line, col)
-            }
+            chk_valid_error_type(ctx.clone(), et.clone(), line, col)?
+            return Ty.Outcome(ok, et)
         }
         return Ty.Outcome(ok, Ty.Fail)
     }
@@ -429,39 +514,78 @@ pub fn resolve_named(ctx: Ctx, name: str, args: Vec<TypeExpr>, line: u64, col: u
         }
         return Ty.Report
     }
-    if name == "Task" || name == "Channel" || name == "Stream" || name == "Tool" || name == "Agent"
-        || name == "Memory" || name == "Session" || name == "Table" || name == "any" {
-        fail cerr("E_UNSUPPORTED", "type '${name}' is not supported in M1", line, col)
+    if name == "Memory" {
+        fail cerr("E_REF", "unknown memory (memory declarations arrive in M3)", line, col)
+    }
+    if name == "Agent" {
+        let an = "agent".clone()
+        if args.len() > 0u64 {
+            match args[0u64].clone() {
+                .Named { name: n, .. } => {
+                    an = n.clone()
+                },
+                _ => {}
+            }
+        }
+        fail cerr("E_REF", "unknown agent '${an}' (agent declarations arrive in M5)", line, col)
+    }
+    if name == "Task" || name == "Channel" || name == "Stream" || name == "Tool"
+        || name == "Session" || name == "Table" || name == "any" {
+        fail cerr("E_UNSUPPORTED", "type '${name}' is not supported in M2", line, col)
     }
     if is_error_kind(name.clone()) {
         // Error kinds are values; accept them as a Failure annotation.
         return Ty.Fail
     }
-    let en = ctx_enum(ctx, name.clone())
+    let en = ctx_enum(ctx.clone(), name.clone())
     match en {
-        .Some(_) => {
-            if args.len() > 0u64 {
-                fail cerr("E_UNSUPPORTED", "generic enum '${name}' is not supported in M1", line, col)
+        .Some(d) => {
+            if d.type_params.len() == 0u64 {
+                if args.len() > 0u64 {
+                    fail cerr("E_ARITY", "type '${name}' takes no type arguments", line, col)
+                }
+                return Ty.Enum(name.clone())
             }
-            return Ty.Enum(name.clone())
+            if args.len() != d.type_params.len() {
+                fail cerr("E_ARITY", "type '${name}' takes ${d.type_params.len()} type argument(s), got ${args.len()}", line, col)
+            }
+            let targs: Vec<Ty> = Vec.new()
+            let ai = 0u64
+            while ai < args.len() {
+                targs.push(resolve_type(ctx.clone(), args[ai].clone(), depth)?)
+                ai = ai + 1u64
+            }
+            return Ty.App(name.clone(), targs)
         },
         .None => {}
     }
-    let rec = ctx_record(ctx, name.clone())
+    let rec = ctx_record(ctx.clone(), name.clone())
     match rec {
-        .Some(_) => {
-            if args.len() > 0u64 {
-                fail cerr("E_UNSUPPORTED", "generic record '${name}' is not supported in M1", line, col)
+        .Some(d) => {
+            if d.type_params.len() == 0u64 {
+                if args.len() > 0u64 {
+                    fail cerr("E_ARITY", "type '${name}' takes no type arguments", line, col)
+                }
+                return Ty.RecNamed(name.clone())
             }
-            return Ty.RecNamed(name.clone())
+            if args.len() != d.type_params.len() {
+                fail cerr("E_ARITY", "type '${name}' takes ${d.type_params.len()} type argument(s), got ${args.len()}", line, col)
+            }
+            let targs: Vec<Ty> = Vec.new()
+            let ai = 0u64
+            while ai < args.len() {
+                targs.push(resolve_type(ctx.clone(), args[ai].clone(), depth)?)
+                ai = ai + 1u64
+            }
+            return Ty.App(name.clone(), targs)
         },
         .None => {}
     }
-    let al = ctx_alias(ctx, name.clone())
+    let al = ctx_alias(ctx.clone(), name.clone())
     match al {
         .Some(a) => {
             if args.len() > 0u64 {
-                fail cerr("E_UNSUPPORTED", "generic type alias '${name}' is not supported in M1", line, col)
+                fail cerr("E_ARITY", "type alias '${name}' takes no type arguments", line, col)
             }
             if depth >= 32u64 {
                 fail cerr("E_TYPE", "type alias cycle at '${name}'", line, col)
@@ -494,10 +618,11 @@ pub fn record_field(ctx: Ctx, rname: str, field: str, line: u64, col: u64) -> Ty
 /// Resolved parameter list: (name, type, has_default).
 pub fn fn_param_types(ctx: Ctx, d: FnDecl) -> Vec<(str, Ty, bool)> fails { Raised } {
     let out: Vec<(str, Ty, bool)> = Vec.new()
+    let ctx_d = chk_ctx_tparams(ctx, d.type_params.clone())
     let i = 0u64
     while i < d.params.len() {
         let p = d.params[i].clone()
-        let t = resolve_type(ctx, p.ty, 0u64)?
+        let t = resolve_type(ctx_d.clone(), p.ty, 0u64)?
         let has = match p.default {
             .Some(_) => true,
             .None => false,
@@ -528,579 +653,4 @@ pub fn enum_case_ty(ctx: Ctx, ename: str, c: CaseDecl, line: u64, col: u64) -> (
     let _ = line
     let _ = col
     (named, positional)
-}
-
-/// Bind the names in a pattern and check that the pattern matches `ty`.
-pub fn bind_pattern(mut s: Scope, ctx: Ctx, pat: Pattern, ty: Ty) -> () fails { Raised } {
-    let pat_b = pat.clone()
-    match pat_b {
-        .Wild { .. } => {}
-        .Ident { name, .. } => {
-            s.vars.push((name, ty.clone()))
-        },
-        .Lit { lit, line, col } => {
-            let lt = lit_ty(lit)
-            let ok = match ty.clone() {
-                .Any => true,
-                .Fail => match lt.clone() {
-                    .Text => true,
-                    _ => false,
-                },
-                _ => compat(lt.clone(), ty.clone()),
-            }
-            if !ok {
-                let ls = ty_str(lt)
-                let ts = ty_str(ty)
-                fail cerr("E_TYPE", "pattern of type ${ls} cannot match ${ts}", line, col)
-            }
-        },
-        .NoneP { line, col } => {
-            let t0 = ty.clone()
-            let ok = match t0 {
-                .Maybe(_) => true,
-                .Any => true,
-                .Outcome(_, _) => true,
-                _ => false,
-            }
-            if !ok {
-                let ts = ty_str(ty)
-                fail cerr("E_TYPE", "pattern 'none' cannot match ${ts}", line, col)
-            }
-        },
-        .SomeP { inner, line, col } => {
-            let t0 = ty.clone()
-            match t0 {
-                .Maybe(t) => bind_pattern(mut s, ctx, inner, t)?,
-                .Any => bind_pattern(mut s, ctx, inner, Ty.Any)?,
-                other => {
-                    let ts = ty_str(other)
-                    fail cerr("E_TYPE", "pattern 'some(...)' cannot match ${ts}", line, col)
-                },
-            }
-        },
-        .OkP { inner, line, col } => {
-            let t0 = ty.clone()
-            match t0 {
-                .Outcome(t, _) => bind_pattern(mut s, ctx, inner, t)?,
-                .Any => bind_pattern(mut s, ctx, inner, Ty.Any)?,
-                other => {
-                    let ts = ty_str(other)
-                    fail cerr("E_TYPE", "pattern 'ok(...)' cannot match ${ts}", line, col)
-                },
-            }
-        },
-        .ErrP { inner, line, col } => {
-            let t0 = ty.clone()
-            match t0 {
-                .Outcome(_, e) => bind_pattern(mut s, ctx, inner, e)?,
-                .Any => bind_pattern(mut s, ctx, inner, Ty.Any)?,
-                other => {
-                    let ts = ty_str(other)
-                    fail cerr("E_TYPE", "pattern 'err(...)' cannot match ${ts}", line, col)
-                },
-            }
-        },
-        .Ctor { name, args, fields, line, col } => {
-            let t0 = ty.clone()
-            match t0 {
-                .Any => {
-                    let i = 0u64
-                    while i < args.len() {
-                        bind_pattern(mut s, ctx, args[i].clone(), Ty.Any)?
-                        i = i + 1u64
-                    }
-                    let j = 0u64
-                    while j < fields.len() {
-                        let f = fields[j].clone()
-                        bind_pattern(mut s, ctx, f.1, Ty.Any)?
-                        j = j + 1u64
-                    }
-                },
-                .Enum(ename) => {
-                    let en = ctx_enum(ctx.clone(), ename.clone())
-                    match en {
-                        .Some(d) => {
-                            let found: Option<CaseDecl> = .None
-                            let i = 0u64
-                            while i < d.cases.len() {
-                                if d.cases[i].name == name {
-                                    found = .Some(d.cases[i].clone())
-                                }
-                                i = i + 1u64
-                            }
-                            match found {
-                                .Some(c) => {
-                                    let (named_tys, pos_tys) = enum_case_ty(ctx.clone(), ename.clone(), c.clone(), line, col)?
-                                    if named_tys.len() > 0u64 {
-                                        if args.len() > 0u64 {
-                                            fail cerr("E_TYPE", "case '${name}' has named fields; use ${name} { ... } in a pattern", line, col)
-                                        }
-                                        let j = 0u64
-                                        while j < fields.len() {
-                                            let pf = fields[j].clone()
-                                            let ft: Option<Ty> = .None
-                                            let k = 0u64
-                                            while k < named_tys.len() {
-                                                if named_tys[k].0 == pf.0 {
-                                                    ft = .Some(named_tys[k].1.clone())
-                                                }
-                                                k = k + 1u64
-                                            }
-                                            match ft {
-                                                .Some(t) => bind_pattern(mut s, ctx, pf.1, t)?,
-                                                .None => fail cerr("E_TYPE", "case '${name}' has no field '${pf.0}'", line, col),
-                                            }
-                                            j = j + 1u64
-                                        }
-                                    } else {
-                                        if fields.len() > 0u64 {
-                                            fail cerr("E_TYPE", "case '${name}' takes positional values; use ${name}(...) in a pattern", line, col)
-                                        }
-                                        if args.len() != pos_tys.len() {
-                                            fail cerr("E_ARITY", "case '${name}' takes ${pos_tys.len()} value(s), got ${args.len()}", line, col)
-                                        }
-                                        let j = 0u64
-                                        while j < args.len() {
-                                            bind_pattern(mut s, ctx, args[j].clone(), pos_tys[j].clone())?
-                                            j = j + 1u64
-                                        }
-                                    }
-                                },
-                                .None => {
-                                    fail cerr("E_TYPE", "enum '${ename}' has no case '${name}'", line, col)
-                                },
-                            }
-                        },
-                        .None => fail cerr("E_TYPE", "unknown enum '${ename}'", line, col),
-                    }
-                },
-                .Fail => {
-                    if !is_error_kind(name.clone()) {
-                        fail cerr("E_TYPE", "unknown error kind '${name}'", line, col)
-                    }
-                    if args.len() > 1u64 {
-                        fail cerr("E_ARITY", "error pattern '${name}' takes 0 or 1 value", line, col)
-                    }
-                    if args.len() == 1u64 {
-                        bind_pattern(mut s, ctx, args[0u64].clone(), Ty.Text)?
-                    }
-                    let j = 0u64
-                    while j < fields.len() {
-                        let f = fields[j].clone()
-                        if f.0 == "message" || f.0 == "kind" {
-                            bind_pattern(mut s, ctx, f.1, Ty.Text)?
-                        } else if f.0 == "retryable" {
-                            bind_pattern(mut s, ctx, f.1, Ty.Bool)?
-                        } else {
-                            fail cerr("E_TYPE", "Failure has no field '${f.0}'", line, col)
-                        }
-                        j = j + 1u64
-                    }
-                },
-                other => {
-                    let ts = ty_str(other)
-                    fail cerr("E_TYPE", "pattern '${name}' does not match type ${ts}", line, col)
-                },
-            }
-        },
-        .RecordP { name, fields, line, col } => {
-            let t0 = ty.clone()
-            match t0 {
-                .RecNamed(rname) => {
-                    if name != "" && name != rname {
-                        fail cerr("E_TYPE", "pattern for '${name}' cannot match ${rname}", line, col)
-                    }
-                    let j = 0u64
-                    while j < fields.len() {
-                        let pf = fields[j].clone()
-                        let ft = record_field(ctx.clone(), rname.clone(), pf.0.clone(), line, col)?
-                        bind_pattern(mut s, ctx, pf.1, ft)?
-                        j = j + 1u64
-                    }
-                },
-                .RecAnon(afs) => {
-                    if name != "" {
-                        let ts = ty_str(ty.clone())
-                        fail cerr("E_TYPE", "type ${ts} is not named '${name}'", line, col)
-                    }
-                    let j = 0u64
-                    while j < fields.len() {
-                        let pf = fields[j].clone()
-                        let ft: Option<Ty> = .None
-                        let k = 0u64
-                        while k < afs.len() {
-                            if afs[k].0 == pf.0 {
-                                ft = .Some(afs[k].1.clone())
-                            }
-                            k = k + 1u64
-                        }
-                        match ft {
-                            .Some(t) => bind_pattern(mut s, ctx, pf.1, t)?,
-                            .None => fail cerr("E_TYPE", "record has no field '${pf.0}'", line, col),
-                        }
-                        j = j + 1u64
-                    }
-                },
-                .Enum(ename) => {
-                    if name == "" {
-                        fail cerr("E_TYPE", "enum pattern needs a case name", line, col)
-                    }
-                    let en = ctx_enum(ctx.clone(), ename.clone())
-                    match en {
-                        .Some(d) => {
-                            let found: Option<CaseDecl> = .None
-                            let i = 0u64
-                            while i < d.cases.len() {
-                                if d.cases[i].name == name {
-                                    found = .Some(d.cases[i].clone())
-                                }
-                                i = i + 1u64
-                            }
-                            match found {
-                                .Some(c) => {
-                                    let (named_tys, pos_tys) = enum_case_ty(ctx.clone(), ename.clone(), c.clone(), line, col)?
-                                    let _ = pos_tys
-                                    if named_tys.len() == 0u64 && c.positional.len() > 0u64 {
-                                        fail cerr("E_TYPE", "case '${name}' has positional values; use ${name}(...) in a pattern", line, col)
-                                    }
-                                    let j = 0u64
-                                    while j < fields.len() {
-                                        let pf = fields[j].clone()
-                                        let ft: Option<Ty> = .None
-                                        let k = 0u64
-                                        while k < named_tys.len() {
-                                            if named_tys[k].0 == pf.0 {
-                                                ft = .Some(named_tys[k].1.clone())
-                                            }
-                                            k = k + 1u64
-                                        }
-                                        match ft {
-                                            .Some(t) => bind_pattern(mut s, ctx, pf.1, t)?,
-                                            .None => fail cerr("E_TYPE", "case '${name}' has no field '${pf.0}'", line, col),
-                                        }
-                                        j = j + 1u64
-                                    }
-                                },
-                                .None => {
-                                    fail cerr("E_TYPE", "enum '${ename}' has no case '${name}'", line, col)
-                                },
-                            }
-                        },
-                        .None => fail cerr("E_TYPE", "unknown enum '${ename}'", line, col),
-                    }
-                },
-                .Any => {
-                    let j = 0u64
-                    while j < fields.len() {
-                        let pf = fields[j].clone()
-                        bind_pattern(mut s, ctx, pf.1, Ty.Any)?
-                        j = j + 1u64
-                    }
-                },
-                other => {
-                    let ts = ty_str(other)
-                    fail cerr("E_TYPE", "pattern '${name}' does not match type ${ts}", line, col)
-                },
-            }
-        },
-    }
-}
-
-pub fn arm_has_no_guard(g: Option<Expr>) -> bool {
-    match g {
-        .None => true,
-        .Some(_) => false,
-    }
-}
-
-pub fn arms_have_case(arms: Vec<Arm>, cname: str) -> bool {
-    let found = false
-    let i = 0u64
-    while i < arms.len() {
-        let a = arms[i].clone()
-        if arm_has_no_guard(a.guard) {
-            match a.pat {
-                .Ctor { name, .. } => {
-                    if name == cname {
-                        found = true
-                    }
-                },
-                .RecordP { name, .. } => {
-                    if name == cname {
-                        found = true
-                    }
-                },
-                _ => {}
-            }
-        }
-        i = i + 1u64
-    }
-    found
-}
-
-pub fn arms_have_bool(arms: Vec<Arm>, v: bool) -> bool {
-    let found = false
-    let i = 0u64
-    while i < arms.len() {
-        let a = arms[i].clone()
-        if arm_has_no_guard(a.guard) {
-            match a.pat {
-                .Lit { lit, .. } => match lit {
-                    .Bool(b) => {
-                        if b == v {
-                            found = true
-                        }
-                    },
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-        i = i + 1u64
-    }
-    found
-}
-
-/// True when the arms cover every value of the subject type.
-pub fn when_exhaustive(ctx: Ctx, subj: Ty, arms: Vec<Arm>) -> bool {
-    let i = 0u64
-    while i < arms.len() {
-        let a = arms[i].clone()
-        if arm_has_no_guard(a.guard) {
-            match a.pat {
-                .Wild { .. } => return true,
-                .Ident { .. } => return true,
-                _ => {}
-            }
-        }
-        i = i + 1u64
-    }
-    match subj {
-        .Maybe(_) => {
-            let some = false
-            let none = false
-            let j = 0u64
-            while j < arms.len() {
-                let a = arms[j].clone()
-                if arm_has_no_guard(a.guard) {
-                    match a.pat {
-                        .SomeP { .. } => {
-                            some = true
-                        },
-                        .NoneP { .. } => {
-                            none = true
-                        },
-                        _ => {}
-                    }
-                }
-                j = j + 1u64
-            }
-            some && none
-        },
-        .Outcome(_, _) => {
-            let ok = false
-            let er = false
-            let j = 0u64
-            while j < arms.len() {
-                let a = arms[j].clone()
-                if arm_has_no_guard(a.guard) {
-                    match a.pat {
-                        .OkP { .. } => {
-                            ok = true
-                        },
-                        .ErrP { .. } => {
-                            er = true
-                        },
-                        _ => {}
-                    }
-                }
-                j = j + 1u64
-            }
-            ok && er
-        },
-        .Enum(ename) => {
-            let en = ctx_enum(ctx, ename)
-            match en {
-                .Some(d) => {
-                    let all = true
-                    let j = 0u64
-                    while j < d.cases.len() {
-                        if !arms_have_case(arms.clone(), d.cases[j].name.clone()) {
-                            all = false
-                        }
-                        j = j + 1u64
-                    }
-                    all && d.cases.len() > 0u64
-                },
-                .None => false,
-            }
-        },
-        .Bool => arms_have_bool(arms.clone(), true) && arms_have_bool(arms.clone(), false),
-        _ => false,
-    }
-}
-
-pub fn check_test_pattern(ctx: Ctx, subj: Ty, tp: TestPattern, line: u64, col: u64) -> () fails { Raised } {
-    match tp {
-        .Wild => {}
-        .Lit(lit) => {
-            let lt = lit_ty(lit)
-            let ok = match subj.clone() {
-                .Any => true,
-                .Fail => match lt.clone() {
-                    .Text => true,
-                    _ => false,
-                },
-                _ => compat(lt.clone(), subj.clone()),
-            }
-            if !ok {
-                let ls = ty_str(lt)
-                let ts = ty_str(subj)
-                fail cerr("E_TYPE", "pattern of type ${ls} does not match ${ts}", line, col)
-            }
-        },
-        .NoneT => {
-            let ok = match subj.clone() {
-                .Maybe(_) => true,
-                .Outcome(_, _) => true,
-                .Any => true,
-                _ => false,
-            }
-            if !ok {
-                let ts = ty_str(subj)
-                fail cerr("E_TYPE", "pattern 'none' does not match ${ts}", line, col)
-            }
-        },
-        .SomeT(inner) => {
-            match subj.clone() {
-                .Maybe(t) => check_test_pattern(ctx, t, inner, line, col)?,
-                .Any => check_test_pattern(ctx, Ty.Any, inner, line, col)?,
-                other => {
-                    let ts = ty_str(other)
-                    fail cerr("E_TYPE", "pattern 'some(...)' does not match ${ts}", line, col)
-                },
-            }
-        },
-        .OkT(inner) => {
-            match subj.clone() {
-                .Outcome(t, _) => check_test_pattern(ctx, t, inner, line, col)?,
-                .Any => check_test_pattern(ctx, Ty.Any, inner, line, col)?,
-                other => {
-                    let ts = ty_str(other)
-                    fail cerr("E_TYPE", "pattern 'ok(...)' does not match ${ts}", line, col)
-                },
-            }
-        },
-        .ErrT(inner) => {
-            match subj.clone() {
-                .Outcome(_, e) => check_test_pattern(ctx, e, inner, line, col)?,
-                .Fail => check_test_pattern(ctx, Ty.Fail, inner, line, col)?,
-                .Any => check_test_pattern(ctx, Ty.Any, inner, line, col)?,
-                other => {
-                    let ts = ty_str(other)
-                    fail cerr("E_TYPE", "pattern 'err(...)' does not match ${ts}", line, col)
-                },
-            }
-        },
-        .OrT(items) => {
-            let i = 0u64
-            while i < items.len() {
-                check_test_pattern(ctx, subj.clone(), items[i].clone(), line, col)?
-                i = i + 1u64
-            }
-        },
-        .IdentT(name) => {
-            if is_error_kind(name.clone()) {
-                let ok = match subj.clone() {
-                    .Fail => true,
-                    .Any => true,
-                    _ => false,
-                }
-                if !ok {
-                    let ts = ty_str(subj)
-                    fail cerr("E_TYPE", "error pattern '${name}' does not match ${ts}", line, col)
-                }
-                return ()
-            }
-            match subj.clone() {
-                .Enum(ename) => {
-                    let en = ctx_enum(ctx, ename.clone())
-                    match en {
-                        .Some(d) => {
-                            let found = false
-                            let i = 0u64
-                            while i < d.cases.len() {
-                                let c = d.cases[i].clone()
-                                if c.name == name {
-                                    if c.positional.len() > 0u64 || c.named.len() > 0u64 {
-                                        fail cerr("E_ARITY", "case '${name}' takes values; write ${name}(...)", line, col)
-                                    }
-                                    found = true
-                                }
-                                i = i + 1u64
-                            }
-                            if !found {
-                                fail cerr("E_TYPE", "enum '${ename}' has no case '${name}'", line, col)
-                            }
-                        },
-                        .None => fail cerr("E_TYPE", "unknown enum '${ename}'", line, col),
-                    }
-                },
-                .Any => {}
-                other => {
-                    let ts = ty_str(other)
-                    fail cerr("E_TYPE", "unknown pattern '${name}' for ${ts}", line, col)
-                },
-            }
-        },
-        .CtorT { name, args } => {
-            if is_error_kind(name.clone()) {
-                let ok = match subj.clone() {
-                    .Fail => true,
-                    .Any => true,
-                    _ => false,
-                }
-                if !ok {
-                    let ts = ty_str(subj)
-                    fail cerr("E_TYPE", "error pattern '${name}' does not match ${ts}", line, col)
-                }
-                let i = 0u64
-                while i < args.len() {
-                    check_test_pattern(ctx, Ty.Text, args[i].clone(), line, col)?
-                    i = i + 1u64
-                }
-                return ()
-            }
-            let found_case = find_case(ctx, name.clone())
-            match found_case {
-                .Some((ename, c)) => {
-                    match subj.clone() {
-                        .Enum(sname) => {
-                            if sname != ename {
-                                fail cerr("E_TYPE", "case '${name}' belongs to enum '${ename}', got ${sname}", line, col)
-                            }
-                        },
-                        .Any => {}
-                        other => {
-                            let ts = ty_str(other)
-                            fail cerr("E_TYPE", "pattern '${name}' does not match ${ts}", line, col)
-                        },
-                    }
-                    let (named_tys, pos_tys) = enum_case_ty(ctx, ename, c, line, col)?
-                    if named_tys.len() > 0u64 {
-                        fail cerr("E_TYPE", "case '${name}' has named fields; use ${name} { ... }", line, col)
-                    }
-                    if args.len() != pos_tys.len() {
-                        fail cerr("E_ARITY", "case '${name}' takes ${pos_tys.len()} value(s), got ${args.len()}", line, col)
-                    }
-                    let i = 0u64
-                    while i < args.len() {
-                        check_test_pattern(ctx, pos_tys[i].clone(), args[i].clone(), line, col)?
-                        i = i + 1u64
-                    }
-                },
-                .None => fail cerr("E_TYPE", "unknown pattern '${name}'", line, col),
-            }
-        },
-    }
 }
