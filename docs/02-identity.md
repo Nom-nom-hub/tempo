@@ -110,9 +110,14 @@ literal, vendor-flavoured), *Bloodscript* (confuses Tempo with Blood).
 ## 2.5 Developer experience
 
 - `tempo new`, `tempo run`, `tempo test`, `tempo check`, `tempo fmt` (later),
-  `tempo tool list|show|test|bench|revise`, `tempo agent list|show`,
+  `tempo tool list|show|test|bench|revise|approve|canary`, `tempo agent list|show`,
   `tempo memory list|show`, `tempo workflow list|show`, `tempo trace`,
   `tempo doctor`, `tempo cap`.
+- M6 implements `tempo tool revise <name> [--dry-run] [--candidate <label>]
+  [path]`, `tempo tool approve <name> <version> <reviewer> [reason]`,
+  `tempo tool canary <name> <signal>`, and `tempo m6-bench`; `model.ask`
+  is local-first (fake local provider tested) and remote only behind an
+  explicit `model.use` grant and secret.
 - Machine-readable output everywhere: `--json` on every verb, with diagnostics
   that carry codes, spans, and hints (agent-readable first, human-readable
   second).

@@ -174,7 +174,7 @@ end to end. A stage 1 proof already runs on Blood's VM engine (`proof/`).
 - Benchmarks: agent task spawn/await, mailbox throughput, memory put/get
   throughput per backend.
 
-### M6 — Tool evolution, verification polish, optional models
+### M6 — Tool evolution, verification polish, optional models (done, see M6 status)
 
 - `revise` blocks with gates (`tests`, `bench`, `verified`, `permissions`,
   `review_approved`, canary), candidate isolation, promotion audit, rollback;
@@ -220,15 +220,15 @@ end to end. A stage 1 proof already runs on Blood's VM engine (`proof/`).
 | Runtime spec | `docs/04-semantics.md`, `docs/11-runtime.md` | bytecode VM M3 |
 | Compiler | proof lexer/parser/evaluator (`proof/`) | M1 grammar, checker, evaluator (`src/`); M2 rows/generics/modules/packages/tools; bytecode M3 |
 | Parallel engine | proof `parallel`/`all`/`race`/`timeout`/`sequence` | full scheduler M3 |
-| Native tool system | spec `docs/07-tools.md`, sample `docs/samples/tool.tempo` | M2 (declared), M4 (registry/workers/MCP) done |
-| Agent primitives | spec `docs/08-agents.md`, sample `docs/samples/agent.tempo` | M5 done (subset, see M5 status) |
+| Native tool system | spec `docs/07-tools.md`, sample `docs/samples/tool.tempo` | M2 (declared), M4 (registry/workers/MCP), M6 (gated `revise`, audit, rollback) done |
+| Agent primitives | spec `docs/08-agents.md`, sample `docs/samples/agent.tempo` | M5 done (subset), M6 `model.ask` adapter (fake local + gated remote stub), see M6 status |
 | Memory subsystem | spec `docs/09-memory.md`, sample `docs/samples/memory.tempo` | M3 (kv/file), M4 (table field queries + path/prefix config), M5 (session/migrations) |
 | Security model | `docs/10-security.md` | enforcement M3, hardening M7 |
 | Stdlib | spec `docs/11-runtime.md` §11.6 | M1 onward |
 | CLI | proof runner (test-based) | M1 `tempo run/check/test`; M2 `tool schema`, `pkg add/fetch/lock`; native binary per milestone |
 | Examples and docs | `examples/` (M1 runnable), `examples/package/` (M2 package), `docs/samples/` (approved samples), `docs/`, `proof/examples/` | expanded each milestone |
-| Test suite | `proof/tempo_tests.blood` (14 tests), `src/*_tests.blood` (29 M1 tests), `src/m2_*_tests.blood` (M2 tests; 93 total on VM) | unit/integration/failure tests per milestone |
-| Benchmark suite | measurement plan `docs/06-parallel.md` §6.12 | M2 parse/check corpus in `src/bench_lib.blood` (numbers in M2 status), M3 scheduler, M4 tool/memory |
+| Test suite | `proof/tempo_tests.blood` (14 tests), `src/*_tests.blood` (29 M1 tests), `src/m2_*_tests.blood` (M2 tests; 93 total on VM) | unit/integration/failure tests per milestone; M6 adds 11 unit + 6 native tests (191 picked, 166 VM executed, 134 native executed) |
+| Benchmark suite | measurement plan `docs/06-parallel.md` §6.12 | M2 parse/check corpus in `src/bench_lib.blood`, M3 scheduler, M4 tool/memory, M5 agent/mailbox/memory, M6 gate/model wrapper (`tempo m6-bench`) |
 | Cross-platform build instructions | `docs/12-platform.md`, `docs/01` §1.7 | verified per OS each milestone |
 
 
@@ -474,6 +474,111 @@ VM engine (pure unit tests and tree-walk fallback), and the native build
   migration literals are JSON text; the shared VM's parallel test run showed
   one flaky failure once (a re-run and the full run passed 117/117) in an
   existing real test.
+
+### M6 status (2026-12-30)
+
+M6 tool evolution, verification polish, and optional model adapter that run on
+`blood check`, the Blood VM engine (pure logic; `examples/m6` runs), and the
+native build (Linux):
+
+- **`revise` and gates** (`src/m6.blood`, `src/m6_disk.blood`,
+  `src/parser_expr.blood`, `src/checker_walk2.blood`): `revise <tool>` blocks
+  are parsed and checked (`E_REVISE`) and evaluated by `tempo tool revise
+  <name> [--dry-run] [--candidate <label>] [path]`. Every gate uses real
+  evidence: `tests("suite")` and `verified("suite")` run the candidate suite in
+  a sandboxed child `tempo m6-suite` process (verified also requires at least
+  one contract on the candidate tool), `bench("suite")` compares measured
+  candidate sandboxed-worker wall time against the trusted worker pipeline
+  (1 warmup + 5 samples, nearest-rank p50/p95/p99), `permissions(c) within
+  permissions(t)` compares declared `uses`, `review_approved` reads an
+  approval bound to name+version+fingerprint from `tempo tool approve`, and
+  `canary("name")` computes `error_rate`, `latency_p95`, `verified_rate` from
+  signals recorded by `tempo tool canary <name> <ok|fail|unverified|latency:ms>`.
+  Gate evaluation has unit tests for pass and fail on each evidence type.
+- **Candidate isolation:** candidate suites run in
+  `<registry>/candidates/<tool>/<version>/{mem,state,fs}` with those dirs as
+  `TEMPO_MEMORY_DIR`, `TEMPO_STATE_DIR`, `TEMPO_M4_FS_ROOT`,
+  `TEMPO_WORKFLOW_RUN=candidate`, empty grants, and in-process candidate tool
+  calls; candidate bench workers use separate directories under
+  `/tmp/tempo-m6-cand-workers/`. Native test `m6 real: candidate runs isolated
+  and cannot read production memory` writes a production memory value, runs a
+  candidate whose tool tries to read it, gets `isolated` (suite passes and
+  candidate promotes), confirms the value is absent from the candidate sandbox,
+  and confirms production memory still holds it.
+- **Promotion, rejection, rollback, audit:** failed gate -> `rejected` JSON
+  line in `<registry>/audit.log` with gate results/bench/schema diff/reason,
+  trusted active version unchanged, CLI exit 1. Passing candidate + promote
+  condition -> candidate activated (`promoted` audit line) and rollback armed
+  in `<registry>/revise-state.txt`. `tempo tool canary <name> fail` for an
+  armed tool -> activates trusted version, appends `rolled_back` audit line,
+  clears the armed line; the log shows both moves. Native tests assert the
+  audit actions, active tool call outputs before/after, and the armed line.
+- **Dry-run:** `tempo tool revise <name> --dry-run` prints trusted version,
+  candidate, each gate, promote/else/rollback lines, and `dry-run: no changes
+  made`; native test asserts the registry file is byte-identical and no audit,
+  candidate, or state files are created.
+- **Verification polish:** `verified` reports fill `checks` with
+  `verify@L<line>:C<col>` and `tool:<name>` entries carrying `passed`; unit
+  tests cover success and first-failed-check marking; native test runs a
+  program whose report contains `verify@L...`, `tool:ping`, and
+  `passed: true`. `retry(attempts:, backoff:, base:, on:) { ... }` returns an
+  `Outcome` and retries retryable/`on: "all"` failures; `retry_delay` and
+  `is_retryable` are typed built-ins usable from Tempo code (unit + native
+  retry test proves a fail-once function succeeds on attempt 2 and prints
+  delays `10ms 20ms 0ns`).
+- **Model adapter:** `model.ask(prompt, output: Type [, provider: ...])` uses
+  the local fake provider by default, generates/accepts a JSON answer, and
+  validates it against the declared output type before the program sees it;
+  invalid JSON, missing/unknown fields, and wrong types return
+  `Err(InvalidOutput(...))` (unit failure tests + native program test).
+  Remote providers require `model.use` in uses/package grants (`E_MODEL`
+  checks, `Err(Denied)` without it or without non-empty `TEMPO_MODEL_SECRET`)
+  and are off by default; remote transport is not implemented (with the
+  secret, `TEMPO_FAKE_MODEL_OUTPUT` is validated, else
+  `Err(Unavailable(... no endpoint configured))`). Agent `model` clauses are
+  checked; `examples/m6` runs an agent task that calls the checked tool and
+  `model.ask` and prints `agent: trusted/ok/1`.
+- **Example:** `examples/m6/` (`tempo run examples/m6` with scratch state/mem;
+  registry demo with `TEMPO_REGISTRY_DIR`): `tool register` -> `revise
+  --dry-run` -> rejected bad candidate (active stays 1.0.0) -> first good
+  revise registers candidate but fails `review_approved` -> `tool approve` ->
+  good revise promotes 2.0.0-rc.2 -> `tool call` returns `"candidate"` ->
+  `tool canary classify fail` rolls back -> `tool call` returns `"trusted"`.
+- **Tests:** `src/m6_tests.blood` 11 unit tests, `src/m6_real_tests.blood` 6
+  native tests. New diagnostic codes `E_REVISE` and `E_MODEL` each have
+  failure tests (8 and 6 invalid-source cases respectively). Full VM run: 191
+  picked, 166 executed, 166 passed, 0 failed, 25 native-only refused. Full
+  native run: 191 picked, 134 executed, 134 passed, 0 failed, 57 VM-fiber
+  refused. `-k "m6 unit"` 11/11 (VM), `-k "m6 real"` 6/6 (native).
+- **Benchmarks** (`tempo m6-bench`, code commit `ed322558c7f64ed0d25f0d415fb500ba9a4eed6f`, Linux x86_64,
+  AMD Ryzen 7 3800X, 2 vCPUs, 3.8 GiB RAM, Blood 0.0.26, Clang 22.1.8, three
+  runs on a shared VM):
+
+  | Metric | Measured | Method |
+  | --- | --- | --- |
+  | Gate expression evaluation | 0.86–1.23 µs/gate | 2000 evaluations of `tests("bench_cases").all_pass` over `M6GateCtx` |
+  | Model validation | 3.24–3.66 µs/call | 1000 `m4_json_parse` + `m4_jval_to_value` runs on a generated record answer |
+  | `Outcome` construction | 3.11–3.53 µs/call | 1000 success/error outcome builds |
+  | Model wrapper overhead (model time excluded) | 6.47–7.19 µs/call | validation + outcome, excluding provider answer synthesis |
+  | Fake provider answer synthesis | 2.22–2.44 µs/call | 1000 `m6_fake_answer_json` calls |
+  | Model call total (fake provider) | 8.72–9.50 µs/call | wrapper + fake provider |
+
+  The fake provider has no real model latency; the wrapper overhead is the
+  number to compare when a real provider is added. Absolute values vary with
+  host load; the code commit above produced them.
+- **Providers tested / not tested:** fake local provider (default; generated
+  answer and `TEMPO_FAKE_MODEL_OUTPUT` override) is tested; the remote gate is
+  tested with `TEMPO_MODEL_SECRET` and a fake answer. No real local model was
+  reachable (`ollama`/`llama-server` absent; `127.0.0.1:11434` refused), and no
+  remote provider transport is implemented. Windows and macOS native builds
+  were not tested here.
+- **Limits:** one candidate evaluated per `revise` invocation (select with
+  `--candidate`, default first); competing candidates are not ranked;
+  registry-backed `tool revise/approve/canary` need the native build (VM tests
+  cover pure logic and the example runs on the VM engine); `bench` gate input
+  is synthesized from parameter types; `canary` signals are recorded by CLI
+  command (no live traffic router); model output validation supports declared
+  records, enums, aliases, and primitive types (no anonymous record schemas).
 
 ## 13.3 Risks and mitigations
 

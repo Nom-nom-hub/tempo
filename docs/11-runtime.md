@@ -379,3 +379,53 @@ All M3 runtime modules are pure Blood in `src/` (`runtime_caps.blood`,
   streaming need the native build) except for pure unit tests; model
   providers; drain/cancel/wall budgets; kv/sqlite/remote memory backends;
   MCP methods other than the five implemented; long-running concurrent load.
+
+## M6 implementation notes (2026-12-30)
+
+- **Modules:** `src/m6.blood` (pure gate evaluation on `M6GateCtx`, promote and
+  rollback spec checks, bench/canary statistics, audit JSON, fake model answer
+  generation and schema validation, static `revise` checks), `src/m6_check.blood`
+  (`model.ask` static checks), `src/m6_eval.blood` (`model.ask` evaluation,
+  `retry` policy block, verified check collection and report building),
+  `src/m6_disk.blood` (CLI `tool revise`, `tool approve`, `tool canary`,
+  `m6-bench`, hidden `m6-suite`, candidate sandbox suite runner and
+  sandboxed candidate worker, audit/approval/canary/armed state files).
+  Checker/evaluator hooks are in `src/checker_walk*.blood`,
+  `src/checker_lib.blood`, `src/eval_core.blood`, `src/eval_ops.blood`,
+  `src/eval_run.blood`, with AST/parser support in `src/ast.blood` and
+  `src/parser_expr.blood`. The package source walk skips a `candidates/`
+  directory so candidate files are not merged into the main package program.
+- **CLI:** `tempo tool revise <name> [--dry-run] [--candidate <label>] [path]`,
+  `tempo tool approve <name> <version> <reviewer> [reason]`, `tempo tool
+  canary <name> <ok|fail|unverified|latency:ms>`, `tempo m6-bench`, hidden
+  `tempo m6-suite <path> <suite>`. Registry state adds `audit.log`,
+  `approvals.txt`, `canary-<tool>.txt`, `revise-state.txt`, and
+  `candidates/<tool>/<version>/{mem,state,fs}` under `$TEMPO_REGISTRY_DIR`.
+- **Tests:** `src/m6_tests.blood` has 11 VM/native unit tests (gate
+  pass/fail on evidence, rollback conditions, stats, audit JSON/schema diff,
+  fake model answer + validation failures, retry helpers, verified report
+  checks, parser/checker acceptance, CLI parsing, E_REVISE and E_MODEL failure
+  cases). `src/m6_real_tests.blood` has 6 native tests (dry-run no writes;
+  rejected gate keeps trusted active + reason; approval + promotion audit;
+  canary rollback audit with both moves; candidate isolation from production
+  memory; fake local model valid/invalid/remote gate; verified report + retry;
+  m6-bench keys). Full runs: VM 191 picked, 166 executed, 166 passed, 0
+  failed, 25 native-only refused; native 191 picked, 134 executed, 134 passed,
+  0 failed, 57 VM-fiber refused. `-k "m6 unit"` 11/11; `-k "m6 real"` 6/6.
+- **Benchmarks** (`tempo m6-bench`, code commit `ed322558c7f64ed0d25f0d415fb500ba9a4eed6f`, Linux x86_64,
+  AMD Ryzen 7 3800X, 2 vCPUs, 3.8 GiB RAM, Blood 0.0.26, Clang 22.1.8, three
+  runs): gate expression evaluation 0.86–1.23 µs/gate; model validation
+  3.24–3.66 µs, `Outcome` construction 3.11–3.53 µs, model wrapper overhead
+  (validation + outcome, fake provider time excluded) 6.47–7.19 µs/call;
+  fake provider answer synthesis 2.22–2.44 µs; total 8.72–9.50 µs.
+- **Providers tested:** fake local provider (deterministic answer derived from
+  the output type and `TEMPO_FAKE_MODEL_OUTPUT` override) is tested, plus the
+  remote grant/secret gate using `TEMPO_MODEL_SECRET` and a fake answer. No
+  real local model endpoint was reachable in this sandbox (no `ollama` or
+  `llama-server`; `127.0.0.1:11434` refused). No remote transport is
+  implemented.
+- **Not tested:** Windows/macOS native builds; real local or remote model
+  transport; registry-backed revise commands on the VM engine (pure gate and
+  model logic is unit-tested on VM, and `examples/m6` runs on VM, but the
+  `tool revise/approve/canary` commands that touch the registry need the
+  native host).

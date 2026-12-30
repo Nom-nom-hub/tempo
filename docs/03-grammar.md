@@ -366,9 +366,9 @@ M5 adds the following syntax in `src/parser*.blood`, `src/m5.blood`, and
    remain valid field or argument names.
 2. **Agent declarations.** An `agent Name { ... }` body holds `task`
    declarations and `fn` helpers; clauses accepted before `{` are `purpose`,
-   `uses`, `raises`, and `model none` (a string model is recorded but no model
-   provider is implemented). `messages <type>` and `model <string>` parse and
-   check but are not enforced by the mailbox, which carries `text`.
+   `uses`, `raises`, and `model none` (M5; a string model is recorded and, since
+   M6, `model.ask` uses the local fake provider by default). `messages <type>`
+   and `model <string>` parse and check; the mailbox carries `text` only.
    `Name.start(name: "x", steps: 0)` returns an agent handle and registers it
    in `<state_dir>/agents.txt`. Task calls `inst.<task>(args)` execute the
    task synchronously and return a completed `Task` record (fields `id`,
@@ -385,3 +385,49 @@ M5 adds the following syntax in `src/parser*.blood`, `src/m5.blood`, and
    parse on `memory` declarations. Values are JSON strings for table fields;
    `add`/`set` write the literal text, `remove` deletes the field. The
    checker rejects non-forward chains and gaps with `E_MIGRATE`.
+
+## 3.8 M6 implementation notes
+
+M6 adds no new declaration kinds; it wires the existing `revise` grammar,
+adds the `model.ask` call form, and adds the `retry` policy block.
+
+1. **`revise` blocks** (`p_revise_decl` in `src/parser_expr.blood`): one or
+   more `candidate <label> from "<path>" as <version>` lines, one or more
+   `gate <expr>` lines, `promote <version> when <expr>`, `else keep current`
+   (required), and `rollback to <version> when <expr>`. Versions are read until
+   the next keyword (`when`, `else`, `gate`, ...), so prerelease labels such
+   as `2.0.0-rc.2` parse. `permissions(a) within permissions(b)` is parsed as
+   a `Binary` expression with operator `within`. `verified("suite")` in gate
+   position is parsed as an identifier call (not a `verified` block) when `(`
+   follows `verified`. The checker (`m6_check_revises`) rejects unknown tools,
+   missing candidates/gates, duplicate labels, unsupported gate expressions,
+   unknown promote names (only `all_gates_pass`, `review_approved`, `and`,
+   `or`, `not` are allowed), missing `else keep current`, missing rollback, and
+   unknown rollback metrics with `E_REVISE`; rollback conditions must be
+   `canary("<name>").<error_rate|latency_p95|verified_rate> <op> <number>`.
+2. **Gate expression grammar:** comparisons and arithmetic over
+   `tests("<suite>")` (`all_pass`, `passed`, `failed`, `total`, `coverage`),
+   `verified("<suite>")` (`all_pass`, `passed`, `failed`, `total`),
+   `bench("<suite>")` (`ok`, `p50`, `p95`, `p99`, `n`),
+   `current.bench("<suite>")` (same fields for the trusted version),
+   `canary("<name>")` (`n`, `error_rate`, `latency_p95`, `verified_rate`),
+   `permissions(<tool-label-or-current>)`, `review_approved`,
+   `all_gates_pass`, and `within` for permission subsets.
+3. **`retry` policy block:** `retry(attempts: <int>, backoff: "none" |
+   "fixed" | "exponential", base: <duration>, on: "retryable" | "all") { ... }`
+   parses to a `Call` to `retry` with a trailing block argument; `on` defaults
+   to `retryable`, `backoff` to `exponential`, `base` to 0, `attempts` to 1.
+   `retry_delay(attempt, backoff, base) -> duration` and
+   `is_retryable(value) -> bool` are ordinary built-in calls.
+4. **`model.ask(prompt, output: TypeName [, provider: "local" | "remote:..."])`:**
+   `output:` (or `schema:`) must name a declared type identifier and
+   `provider:` must be a text literal. `local` is the default; `remote...`
+   requires `uses model.use` in the enclosing function/task row, and an agent
+   declaration `model "remote:..."` requires `uses model.use` on the agent.
+   Violations fail with `E_MODEL`.
+5. **`test <tool> "<suite>"`:** naming a tool as the test target gives the
+   test body that tool's `uses` as capabilities (used by candidate suites);
+   an untargeted `test "<suite>"` has only package grants/stubs.
+6. **Verified check names:** `verified` blocks statically collect `verify`
+   statements as `verify@L<line>:C<col>` and tool calls as `tool:<name>`;
+   report `checks` carries `{ name, passed, span }` for each.
