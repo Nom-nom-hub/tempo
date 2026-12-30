@@ -1,0 +1,379 @@
+namespace tempo
+
+// Tempo M3 memory subsystem: typed namespaces with TTL, access policy,
+// per-key version counters, audit records, a `memory` backend (in-memory
+// state) and a `file` backend (line serialization + std.sys.Fs).
+
+pub struct MemDecl {
+    pub name: str
+    pub kind: str
+    pub ns: str
+    pub value_type: str
+    pub ttl_default_ns: i64
+    pub ttl_max_ns: i64
+    pub allow_read: Vec<str>
+    pub allow_write: Vec<str>
+    pub allow_delete: Vec<str>
+    pub allow_query: Vec<str>
+    pub version: u64
+}
+
+pub struct MemEntry {
+    pub key: str
+    pub value: str
+    pub version: u64
+    pub expires_at: i64
+}
+
+pub struct MemState {
+    pub ns: str
+    pub entries: Vec<MemEntry>
+    pub next_version: u64
+}
+
+pub struct MemError {
+    pub kind: str
+    pub message: str
+}
+
+pub struct MemAudit {
+    pub seq: u64
+    pub time_ns: i64
+    pub identity: str
+    pub ns: str
+    pub op: str
+    pub key: str
+    pub outcome: str
+}
+
+pub fn mem_decl_kv(name: str, ns: str, vtype: str, ttl_default_ns: i64, ttl_max_ns: i64) -> MemDecl {
+    MemDecl { name: name.clone(), kind: "kv".clone(), ns: ns.clone(), value_type: vtype.clone(), ttl_default_ns: ttl_default_ns, ttl_max_ns: ttl_max_ns, allow_read: Vec.new(), allow_write: Vec.new(), allow_delete: Vec.new(), allow_query: Vec.new(), version: 1u64 }
+}
+
+pub fn mem_state_new(ns: str) -> MemState {
+    MemState { ns: ns.clone(), entries: Vec.new(), next_version: 1u64 }
+}
+
+pub fn mem_audit_line(a: MemAudit) -> str {
+    "{\"seq\":${a.seq},\"time_ns\":${a.time_ns},\"identity\":\"${a.identity}\",\"namespace\":\"${a.ns}\",\"op\":\"${a.op}\",\"key\":\"${a.key}\",\"outcome\":\"${a.outcome}\"}"
+}
+
+pub fn mem_audit_new(identity: str, ns: str, op: str, key: str, outcome: str, now: i64) -> MemAudit {
+    MemAudit { seq: 1u64, time_ns: now, identity: identity.clone(), ns: ns.clone(), op: op.clone(), key: key.clone(), outcome: outcome.clone() }
+}
+
+/// Empty allow list means "no policy restriction"; a non-empty list must name
+/// the calling identity.
+pub fn mem_policy_allows(allow: Vec<str>, identity: str) -> bool {
+    if allow.len() == 0u64 {
+        return true
+    }
+    ev_name_in(allow, identity)
+}
+
+/// Effective TTL in nanoseconds (0 = never expires). Requests above `ttl max`
+/// fail `Usage`.
+pub fn mem_ttl_for(md: MemDecl, requested_ns: i64, has_requested: bool) -> Result<i64, MemError> {
+    let ttl = if has_requested { requested_ns } else { md.ttl_default_ns }
+    if ttl < 0i64 {
+        return .Err(MemError { kind: "Usage".clone(), message: "ttl must not be negative".clone() })
+    }
+    if md.ttl_max_ns > 0i64 && ttl > md.ttl_max_ns {
+        return .Err(MemError { kind: "Usage".clone(), message: "ttl ${ttl}ns exceeds ttl max ${md.ttl_max_ns}ns".clone() })
+    }
+    .Ok(ttl)
+}
+
+pub fn mem_is_live(e: MemEntry, now: i64) -> bool {
+    e.expires_at == 0i64 || now < e.expires_at
+}
+
+/// Drop expired entries (lazy purge; every operation calls it).
+pub fn mem_purge(st: MemState, now: i64) -> MemState {
+    let kept: Vec<MemEntry> = Vec.new()
+    let i = 0u64
+    while i < st.entries.len() {
+        let e = st.entries[i].clone()
+        if mem_is_live(e.clone(), now) {
+            kept.push(e)
+        }
+        i = i + 1u64
+    }
+    let out = st.clone()
+    out.entries = kept
+    out
+}
+
+pub fn mem_find_entry(st: MemState, key: str) -> Option<MemEntry> {
+    let found: Option<MemEntry> = .None
+    let i = st.entries.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if st.entries[i].key == key && found.is_none() {
+            found = .Some(st.entries[i].clone())
+        }
+    }
+    found
+}
+
+pub fn mem_get(md: MemDecl, st: MemState, key: str, now: i64, identity: str) -> (Result<Option<MemEntry>, MemError>, MemState, MemAudit) {
+    if !mem_policy_allows(md.allow_read.clone(), identity.clone()) {
+        return (.Err(MemError { kind: "Denied".clone(), message: "identity '${identity}' may not read '${md.ns}'".clone() }), st.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "read".clone(), key.clone(), "denied".clone(), now))
+    }
+    let fresh = mem_purge(st.clone(), now)
+    let found = mem_find_entry(fresh.clone(), key.clone())
+    let outcome = match found.clone() {
+        .Some(_) => "hit".clone(),
+        .None => "miss".clone(),
+    }
+    (.Ok(found), fresh, mem_audit_new(identity.clone(), md.ns.clone(), "read".clone(), key.clone(), outcome.clone(), now))
+}
+
+pub fn mem_put(md: MemDecl, st: MemState, key: str, value: str, now: i64, req_ttl: i64, has_ttl: bool, identity: str) -> (Result<MemState, MemError>, MemState, MemAudit) {
+    if !mem_policy_allows(md.allow_write.clone(), identity.clone()) {
+        return (.Err(MemError { kind: "Denied".clone(), message: "identity '${identity}' may not write '${md.ns}'".clone() }), st.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "write".clone(), key.clone(), "denied".clone(), now))
+    }
+    let ttl = match mem_ttl_for(md.clone(), req_ttl, has_ttl) {
+        .Ok(t) => t,
+        .Err(e) => return (.Err(e), st.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "write".clone(), key.clone(), "error".clone(), now)),
+    }
+    let expires = if ttl == 0i64 { 0i64 } else { now + ttl }
+    let fresh = mem_purge(st.clone(), now)
+    let ver = fresh.next_version
+    let kept: Vec<MemEntry> = Vec.new()
+    let i = 0u64
+    while i < fresh.entries.len() {
+        let e = fresh.entries[i].clone()
+        if e.key != key {
+            kept.push(e)
+        }
+        i = i + 1u64
+    }
+    let out = fresh.clone()
+    out.entries = kept
+    out.next_version = ver + 1u64
+    out.entries.push(MemEntry { key: key.clone(), value: value.clone(), version: ver, expires_at: expires })
+    let outcome = if ttl == 0i64 { "ok".clone() } else { "ok(ttl)".clone() }
+    let _ = outcome
+    (.Ok(out.clone()), out.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "write".clone(), key.clone(), "ok".clone(), now))
+}
+
+pub fn mem_put_if_absent(md: MemDecl, st: MemState, key: str, value: str, now: i64, identity: str) -> (Result<bool, MemError>, MemState, MemAudit) {
+    if !mem_policy_allows(md.allow_read.clone(), identity.clone()) {
+        return (.Err(MemError { kind: "Denied".clone(), message: "identity '${identity}' may not read '${md.ns}'".clone() }), st.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "read".clone(), key.clone(), "denied".clone(), now))
+    }
+    let fresh = mem_purge(st.clone(), now)
+    if mem_find_entry(fresh.clone(), key.clone()).is_some() {
+        return (.Ok(false), fresh.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "write".clone(), key.clone(), "conflict".clone(), now))
+    }
+    let r = mem_put(md.clone(), fresh.clone(), key.clone(), value, now, 0i64, false, identity.clone())
+    match r.0 {
+        .Ok(ns) => (.Ok(true), ns, mem_audit_new(identity.clone(), md.ns.clone(), "write".clone(), key.clone(), "ok".clone(), now)),
+        .Err(e) => (.Err(e), fresh.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "write".clone(), key.clone(), "error".clone(), now)),
+    }
+}
+
+pub fn mem_put_if_version(md: MemDecl, st: MemState, key: str, value: str, expected: u64, now: i64, identity: str) -> (Result<bool, MemError>, MemState, MemAudit) {
+    if !mem_policy_allows(md.allow_write.clone(), identity.clone()) {
+        return (.Err(MemError { kind: "Denied".clone(), message: "identity '${identity}' may not write '${md.ns}'".clone() }), st.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "write".clone(), key.clone(), "denied".clone(), now))
+    }
+    let fresh = mem_purge(st.clone(), now)
+    match mem_find_entry(fresh.clone(), key.clone()) {
+        .None => {
+            if expected != 0u64 {
+                return (.Ok(false), fresh.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "write".clone(), key.clone(), "conflict".clone(), now))
+            }
+        },
+        .Some(e) => {
+            if e.version != expected {
+                return (.Ok(false), fresh.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "write".clone(), key.clone(), "conflict".clone(), now))
+            }
+        },
+    }
+    let r = mem_put(md.clone(), fresh.clone(), key.clone(), value, now, 0i64, false, identity.clone())
+    match r.0 {
+        .Ok(ns) => (.Ok(true), ns, mem_audit_new(identity.clone(), md.ns.clone(), "write".clone(), key.clone(), "ok".clone(), now)),
+        .Err(e) => (.Err(e), fresh.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "write".clone(), key.clone(), "error".clone(), now)),
+    }
+}
+
+pub fn mem_remove(md: MemDecl, st: MemState, key: str, now: i64, identity: str) -> (Result<bool, MemError>, MemState, MemAudit) {
+    if !mem_policy_allows(md.allow_delete.clone(), identity.clone()) {
+        return (.Err(MemError { kind: "Denied".clone(), message: "identity '${identity}' may not delete from '${md.ns}'".clone() }), st.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "delete".clone(), key.clone(), "denied".clone(), now))
+    }
+    let fresh = mem_purge(st.clone(), now)
+    let kept: Vec<MemEntry> = Vec.new()
+    let found = false
+    let i = 0u64
+    while i < fresh.entries.len() {
+        let e = fresh.entries[i].clone()
+        if e.key == key {
+            found = true
+        } else {
+            kept.push(e)
+        }
+        i = i + 1u64
+    }
+    let out = fresh.clone()
+    out.entries = kept
+    (.Ok(found), out.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "delete".clone(), key.clone(), "ok".clone(), now))
+}
+
+pub fn mem_keys(md: MemDecl, st: MemState, prefix: str, now: i64, identity: str) -> (Result<Vec<str>, MemError>, MemState, MemAudit) {
+    if !mem_policy_allows(md.allow_query.clone(), identity.clone()) {
+        return (.Err(MemError { kind: "Denied".clone(), message: "identity '${identity}' may not query '${md.ns}'".clone() }), st.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "query".clone(), prefix.clone(), "denied".clone(), now))
+    }
+    let fresh = mem_purge(st.clone(), now)
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < fresh.entries.len() {
+        let k = fresh.entries[i].key.clone()
+        if prefix == "" || k.starts_with(prefix.clone()) {
+            out.push(k)
+        }
+        i = i + 1u64
+    }
+    (.Ok(out), fresh.clone(), mem_audit_new(identity.clone(), md.ns.clone(), "query".clone(), prefix.clone(), "ok".clone(), now))
+}
+
+pub fn mem_count(st: MemState, now: i64) -> u64 {
+    mem_purge(st, now).entries.len()
+}
+
+// ---------------------------------------------------------------------------
+// File backend serialization: header line, then one escaped line per entry
+// ---------------------------------------------------------------------------
+
+pub fn mem_esc(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 {
+            out = "${out}\\\\"
+        } else if b == 9u8 {
+            out = "${out}\\t"
+        } else if b == 10u8 {
+            out = "${out}\\n"
+        } else {
+            let one = s[i..i + 1u64].clone()
+            out = "${out}${one}"
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn mem_unesc(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1u64 < s.len() {
+            let n = s.byte(i + 1u64)
+            if n == 116u8 {
+                out = "${out}\t"
+            } else if n == 110u8 {
+                out = "${out}\n"
+            } else {
+                out = "${out}\\"
+            }
+            i = i + 2u64
+        } else {
+            let one = s[i..i + 1u64].clone()
+            out = "${out}${one}"
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn mem_serialize(st: MemState) -> str {
+    let out = "memfile v1\t${mem_esc(st.ns)}\t${st.next_version}\n"
+    let i = 0u64
+    while i < st.entries.len() {
+        let e = st.entries[i].clone()
+        out = "${out}e\t${mem_esc(e.key)}\t${mem_esc(e.value)}\t${e.version}\t${e.expires_at}\n"
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn mem_deserialize(text: str) -> Result<MemState, str> {
+    let lines = text.split("\n")
+    if lines.len() == 0u64 {
+        return .Err("empty memory file")
+    }
+    let head = lines[0u64].clone().split("\t")
+    if head.len() != 3u64 || head[0u64] != "memfile v1" {
+        return .Err("bad memory file header")
+    }
+    let nv = match text_parse_u64(head[2u64].clone()) {
+        .Some(v) => v,
+        .None => return .Err("bad memory version counter"),
+    }
+    let st = MemState { ns: mem_unesc(head[1u64].clone()), entries: Vec.new(), next_version: nv }
+    let i = 1u64
+    while i < lines.len() {
+        let ln = lines[i].clone()
+        if ln != "" {
+            let p = ln.split("\t")
+            if p.len() != 5u64 || p[0u64] != "e" {
+                return .Err("bad memory entry at line ${i + 1u64}")
+            }
+            let ver = match text_parse_u64(p[3u64].clone()) {
+                .Some(v) => v,
+                .None => return .Err("bad entry version at line ${i + 1u64}"),
+            }
+            let exp = match text_parse_i64(p[4u64].clone()) {
+                .Some(v) => v,
+                .None => return .Err("bad entry expiry at line ${i + 1u64}"),
+            }
+            st.entries.push(MemEntry { key: mem_unesc(p[1u64].clone()), value: mem_unesc(p[2u64].clone()), version: ver, expires_at: exp })
+        }
+        i = i + 1u64
+    }
+    .Ok(st)
+}
+
+pub fn mem_file_save(path: str, st: MemState) -> Result<(), str> needs { std.sys.Fs } {
+    let r: Result<(), str> = try {
+        std.sys.write_text(path.clone(), mem_serialize(st))?
+        .Ok(())
+    } catch {
+        _ => .Err("cannot write memory file '${path}'")
+    }
+    r
+}
+
+pub fn mem_file_load(path: str) -> Result<MemState, str> needs { std.sys.Fs } {
+    let r: Result<MemState, str> = try {
+        let text = std.sys.Fs.read_text(path.clone())?
+        mem_deserialize(text)
+    } catch {
+        _ => .Err("cannot read memory file '${path}'")
+    }
+    r
+}
+
+/// Owned in-memory file backend used by tests on the VM engine.
+pub fn mem_file_save_fs(mut fs: std.test.MemFs, path: str, st: MemState) -> Result<(), str> {
+    let r: Result<(), str> = try {
+        let bytes = std.bytes.Bytes.into_vec(std.text.into_bytes(mem_serialize(st.clone())))
+        std.test.MemFs.write(mut fs, path.clone(), bytes)?
+        .Ok(())
+    } catch {
+        _ => .Err("cannot write memory file '${path}'")
+    }
+    r
+}
+
+pub fn mem_file_load_fs(fs: std.test.MemFs, path: str) -> Result<MemState, str> {
+    let r: Result<MemState, str> = try {
+        let text = std.test.MemFs.read_text(fs.clone(), path.clone())?
+        mem_deserialize(text)
+    } catch {
+        _ => .Err("cannot read memory file '${path}'")
+    }
+    r
+}
