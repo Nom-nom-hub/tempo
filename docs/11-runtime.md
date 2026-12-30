@@ -175,7 +175,7 @@ The scheduler is described in `06-parallel.md`. Implementation shape:
   enabled tools, and grants for dependencies. `tempo.lock` pins resolved
   sources and fingerprints.
 - `tempo pkg add/remove/fetch/lock` manage dependencies; `tempo pkg vendor`
-  copies a dependency into the project for offline builds. No central registry
+  copies a dependency into the project for offline use. No central registry
   is required; a Git tag + lockfile is enough, as in Blood.
 - Tool packages are ordinary packages with `tool` declarations. Enabling a
   package's tools is an explicit manifest action because tools carry
@@ -198,7 +198,7 @@ tempo/
 ```
 
 M1 layout: `src/` is one Blood package `tempo` with `base.blood` (lexer),
-`ast.blood`, `parser.blood`, `checker*.blood`, `eval*.blood`, `cli.blood`
+`ast.blood`, `parser*.blood`, `checker*.blood`, `eval*.blood`, `cli.blood`
 (pure command functions plus a thin `std.sys` shell and `main`), and
 `*_tests.blood`. The `cmd/tempo/...` split above is the target layout from
 M3 on. M1 verbs are `run`, `check`, `test`, `version`, and `help`; `tempo
