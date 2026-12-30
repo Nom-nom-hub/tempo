@@ -1,0 +1,359 @@
+namespace tempo
+
+// Tests for the Tempo stage 1 proof slice.
+// Run with: cd proof && blood test --engine vm
+// All task code runs on Blood's deterministic engine: sleeps use virtual time.
+
+priv fn hello_src() -> str {
+    r#"# Tempo proof example: hello.
+fn greet(name: text) -> text {
+    "hello, ${name}"
+}
+
+print(greet("agent"))
+"#
+}
+
+priv fn parallel_src() -> str {
+    r#"# Tempo proof example: race, parallel, all, timeout, and sequence in one script.
+
+fn slow(tag: text, delay: duration) -> text {
+    sleep(delay)
+    tag
+}
+
+fn fetch_docs() -> text {
+    slow("docs", 20ms)
+}
+
+fn fetch_logs() -> text {
+    slow("logs", 10ms)
+}
+
+fn compose(a: text, b: text) -> text {
+    a + "+" + b
+}
+
+# race: both arms start; "fast" finishes at 5ms, "slow" is cancelled and joined.
+let winner = race {
+    slow("slow", 40ms),
+    slow("fast", 5ms),
+}?
+
+# parallel: independent arms run together; each field is an Outcome.
+let batch = parallel(limit: 2) {
+    docs: fetch_docs(),
+    logs: fetch_logs(),
+}
+
+# all: fail-fast; all arms must succeed to produce plain values.
+let merged = all {
+    left: batch.docs?,
+    right: batch.logs?,
+}
+
+# timeout: returns err(Timeout) when the body misses its deadline.
+let late = timeout(15ms) {
+    slow("never", 80ms)
+}
+
+# sequence: ordered, traced steps; ? stops at the first failure.
+let report = sequence {
+    let text = compose(merged.left, merged.right)
+    verify text == "docs+logs" else raise "unexpected merge order"
+    text
+}?
+
+print(report)
+print(batch.logs)
+print(late)
+print(winner)
+"#
+}
+
+priv fn tool_src() -> str {
+    r#"tool double(n: int) -> int
+    version 1.0.0
+    purpose "Double a number."
+    uses clock.now
+{
+    n * 2
+}
+
+print(double(21))
+"#
+}
+
+priv fn race_src() -> str {
+    r#"fn slow(tag: text, delay: duration) -> text {
+    sleep(delay)
+    tag
+}
+
+let w = race { first: slow("slow", 30ms), second: slow("fast", 5ms) }?
+print(w)
+"#
+}
+
+priv fn all_fail_src() -> str {
+    r#"let r = all {
+    slow: timeout(10ms) {
+        sleep(50ms)
+        "slow"
+    }?,
+    fast: "fast",
+}
+print(r)
+"#
+}
+
+priv fn sequence_fail_src() -> str {
+    r#"let r = sequence {
+    let x = timeout(10ms) {
+        sleep(50ms)
+        "x"
+    }?
+    print("not reached")
+    x
+}
+print(r)
+"#
+}
+
+priv fn verify_src() -> str {
+    r#"fn check() -> int {
+    verify 1 == 2 else raise "bad math"
+    3
+}
+print(check())
+"#
+}
+
+priv fn noisy_src() -> str {
+    r#"fn noisy(tag: text, delay: duration) -> text {
+    sleep(delay)
+    print(tag)
+    tag
+}
+
+let r = parallel(limit: 2) {
+    late: noisy("late", 20ms),
+    early: noisy("early", 5ms),
+}
+print(r.early)
+print(r.late)
+"#
+}
+
+priv fn values_src() -> str {
+    r#"fn fact(n: int) -> int {
+    if n <= 1 {
+        1
+    } else {
+        n * fact(n - 1)
+    }
+}
+
+let xs = [1, 2, 3]
+let row = { answer: fact(10), label: "n=" + str(len(xs)) }
+print(row.label)
+print(row.answer)
+print(xs[2])
+print(len(xs) == 3 and not (xs[0] == 9))
+"#
+}
+
+priv fn strings_src() -> str {
+    r#"let name = "agent"
+print("hello, ${name}!")
+print("a\tb")
+print("dollar: \$x ${1 + 2}")
+"#
+}
+
+test "hello example runs" {
+    let (report, elapsed): (RunReport, u64) = provide { std.tasks.Tasks.Deterministic } {
+        let t0 = std.tasks.fiber_now()
+        let r = run_script(hello_src())
+        let t1 = std.tasks.fiber_now()
+        (r, t1 - t0)
+    }
+    assert report.ok
+    assert report.output.len() == 1u64
+    assert report.output[0] == "hello, agent"
+    assert report.steps > 0i64
+    assert elapsed < 1_000_000u64
+}
+
+test "parallel example runs with virtual time" {
+    let (report, elapsed): (RunReport, u64) = provide { std.tasks.Tasks.Deterministic } {
+        let t0 = std.tasks.fiber_now()
+        let r = run_script(parallel_src())
+        let t1 = std.tasks.fiber_now()
+        (r, t1 - t0)
+    }
+    assert report.ok
+    assert report.output.len() == 4u64
+    assert report.output[0] == "docs+logs"
+    assert report.output[1] == "ok(logs)"
+    assert report.output[2] == "err(Timeout)"
+    assert report.output[3] == "fast"
+    // 5ms race + 20ms parallel + 15ms timeout = 40ms of virtual time.
+    // Without cancellation and timeout it would be 40 + 20 + 80 = 140ms.
+    assert elapsed >= 35_000_000u64
+    assert elapsed < 100_000_000u64
+}
+
+test "parse error reports its line" {
+    let report = provide { std.tasks.Tasks.Deterministic } { run_script("fn broken( {") }
+    assert !report.ok
+    assert report.error == "parse error at line 1: expected a name, found '{'"
+}
+
+test "tool definition runs and records its clauses" {
+    let report = provide { std.tasks.Tasks.Deterministic } { run_script(tool_src()) }
+    assert report.ok
+    assert report.output[0] == "42"
+    match parse(tool_src()) {
+        .Ok(prog) => {
+            assert prog.fns.len() == 1u64
+            assert prog.fns[0].is_tool
+            assert prog.fns[0].name == "double"
+            assert prog.fns[0].version == "1.0.0"
+            assert prog.fns[0].purpose == "Double a number."
+            assert prog.fns[0].uses == "clock.now"
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "race returns the fast arm" {
+    let (report, elapsed): (RunReport, u64) = provide { std.tasks.Tasks.Deterministic } {
+        let t0 = std.tasks.fiber_now()
+        let r = run_script(race_src())
+        let t1 = std.tasks.fiber_now()
+        (r, t1 - t0)
+    }
+    assert report.ok
+    assert report.output[0] == "fast"
+    assert elapsed >= 5_000_000u64
+    assert elapsed < 20_000_000u64
+}
+
+test "timeout returns err(Timeout) without waiting" {
+    let src = r#"let r = timeout(10ms) {
+    sleep(50ms)
+    "done"
+}
+print(r)
+"#
+    let (report, elapsed): (RunReport, u64) = provide { std.tasks.Tasks.Deterministic } {
+        let t0 = std.tasks.fiber_now()
+        let r = run_script(src)
+        let t1 = std.tasks.fiber_now()
+        (r, t1 - t0)
+    }
+    assert report.ok
+    assert report.output[0] == "err(Timeout)"
+    assert elapsed >= 10_000_000u64
+    assert elapsed < 40_000_000u64
+}
+
+test "timeout fast path keeps the value" {
+    let src = r#"let r = timeout(1s) {
+    sleep(5ms)
+    "done"
+}
+print(r)
+"#
+    let (report, elapsed): (RunReport, u64) = provide { std.tasks.Tasks.Deterministic } {
+        let t0 = std.tasks.fiber_now()
+        let r = run_script(src)
+        let t1 = std.tasks.fiber_now()
+        (r, t1 - t0)
+    }
+    assert report.ok
+    assert report.output[0] == "ok(done)"
+    assert elapsed >= 5_000_000u64
+    assert elapsed < 100_000_000u64
+}
+
+test "all fails fast on the first failing arm" {
+    let (report, elapsed): (RunReport, u64) = provide { std.tasks.Tasks.Deterministic } {
+        let t0 = std.tasks.fiber_now()
+        let r = run_script(all_fail_src())
+        let t1 = std.tasks.fiber_now()
+        (r, t1 - t0)
+    }
+    assert !report.ok
+    assert report.error == "timed out"
+    assert report.output.len() == 0u64
+    assert elapsed >= 10_000_000u64
+    assert elapsed < 40_000_000u64
+}
+
+test "sequence stops at the first failure" {
+    let (report, elapsed): (RunReport, u64) = provide { std.tasks.Tasks.Deterministic } {
+        let t0 = std.tasks.fiber_now()
+        let r = run_script(sequence_fail_src())
+        let t1 = std.tasks.fiber_now()
+        (r, t1 - t0)
+    }
+    assert report.ok
+    assert report.output.len() == 1u64
+    assert report.output[0] == "err(timed out)"
+    assert elapsed < 40_000_000u64
+}
+
+test "verify failure is reported with its message" {
+    let report = provide { std.tasks.Tasks.Deterministic } { run_script(verify_src()) }
+    assert !report.ok
+    assert report.error == "verification failed: bad math"
+    assert report.output.len() == 0u64
+}
+
+test "parallel arms buffer output in declaration order" {
+    let (report, elapsed): (RunReport, u64) = provide { std.tasks.Tasks.Deterministic } {
+        let t0 = std.tasks.fiber_now()
+        let r = run_script(noisy_src())
+        let t1 = std.tasks.fiber_now()
+        (r, t1 - t0)
+    }
+    assert report.ok
+    assert report.output.len() == 4u64
+    assert report.output[0] == "late"
+    assert report.output[1] == "early"
+    assert report.output[2] == "ok(early)"
+    assert report.output[3] == "ok(late)"
+    assert elapsed >= 15_000_000u64
+    assert elapsed < 60_000_000u64
+}
+
+test "lists, records, functions, and recursion" {
+    let report = provide { std.tasks.Tasks.Deterministic } { run_script(values_src()) }
+    assert report.ok
+    assert report.output.len() == 4u64
+    assert report.output[0] == "n=3"
+    assert report.output[1] == "3628800"
+    assert report.output[2] == "3"
+    assert report.output[3] == "true"
+}
+
+test "string escapes and interpolation" {
+    let report = provide { std.tasks.Tasks.Deterministic } { run_script(strings_src()) }
+    assert report.ok
+    assert report.output.len() == 3u64
+    assert report.output[0] == "hello, agent!"
+    assert report.output[1] == "a\tb"
+    assert report.output[2] == "dollar: $$x 3"
+}
+
+test "runtime failures are reported" {
+    let report = provide { std.tasks.Tasks.Deterministic } { run_script("print(nope)\n") }
+    assert !report.ok
+    assert report.error == "unknown name 'nope'"
+
+    let div = provide { std.tasks.Tasks.Deterministic } { run_script("print(1 / 0)\n") }
+    assert !div.ok
+    assert div.error == "division by zero"
+}

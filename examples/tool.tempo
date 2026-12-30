@@ -1,0 +1,38 @@
+# Tempo example: a native tool definition.
+# A tool is a first-class value: typed inputs and outputs, purpose text, version,
+# declared capabilities, contracts, and its own tests.
+
+record Issue {
+    number: int
+    title: text
+    state: text
+}
+
+## Read one issue from GitHub and verify that the remote answer matches the request.
+tool read_issue(repo: text, number: int) -> Issue
+    version 1.0.0
+    purpose "Read one issue from GitHub and verify its number."
+    uses net.get("api.github.com"), secret("github.token")
+    raises ToolError
+    ensures result.number == number
+{
+    let token = secret("github.token")?
+    let url = "https://api.github.com/repos/${repo}/issues/${number}"
+    let reply = timeout(10s) { net.get(url, headers: { "Authorization": "Bearer ${token}" }) }?
+    verify reply.status == 200 else raise ToolError("github answered ${reply.status}")
+    let issue: Issue = decode<Issue>(reply.body)?
+    verify issue.number == number else raise ToolError("expected #${number}, got #${issue.number}")
+    issue
+}
+
+# Calling a tool as a function uses the same pipeline as registry.call:
+# authorize -> validate input -> requires -> run -> validate output -> ensures.
+#   let issue = read_issue("acme/app", 42)
+
+# Tool tests run with stubbed capabilities and gate the tool's activation.
+test read_issue "rejects a mismatched issue number" {
+    with net.stub("api.github.com", reply: 200, body: r#"{"number": 7, "title": "other", "state": "open"}"#) {
+        let answer = read_issue("acme/app", 42)
+        verify answer is err(ToolError) else raise "a mismatched issue number must be rejected"
+    }
+}
