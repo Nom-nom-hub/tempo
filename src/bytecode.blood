@@ -1,0 +1,875 @@
+namespace tempo
+
+// Tempo M3 bytecode compiler and stack VM.
+//
+// The compiler covers a pure, effect-free subset of the language:
+// literals, text interpolation, lists, variables (let / assign / += / -=),
+// unary and binary operators, `??`, if/else, while, calls to compiled user
+// functions, and pure built-ins / pure methods. Anything else (records,
+// enums, when, loops with break/continue, tools, capabilities, parallel
+// blocks, verified, memory, spawn/await/cancel) makes the compiler return
+// `ok: false` with a reason, and the runner falls back to the tree-walking
+// evaluator (`run_program_auto` in eval_run.blood).
+
+pub enum Op {
+    PushInt(i64)
+    PushFloat(f64)
+    PushText(str)
+    PushBool(bool)
+    PushUnit
+    PushNone
+    PushDur(i64)
+    Load(str)
+    Decl(str)
+    Store(str)
+    Pop
+    Unary(str)
+    Binary(str)
+    MakeList(u64)
+    Interp(u64)
+    Index
+    Field(str)
+    Jump(u64)
+    JumpIfFalse(u64)
+    UnwrapOrJump(u64)
+    Call(str, u64)
+    CallBuiltin(str, u64)
+    Return
+    Fail(str)
+}
+
+pub struct BFn {
+    pub name: str
+    pub params: Vec<str>
+    pub body: Vec<Op>
+}
+
+pub struct BProgram {
+    pub fns: Vec<BFn>
+    pub main: Vec<Op>
+}
+
+pub struct CompileOut {
+    pub ok: bool
+    pub program: BProgram
+    pub reason: str
+}
+
+pub struct VmOut {
+    pub ok: bool
+    pub value: str
+    pub output: Vec<str>
+    pub steps: u64
+    pub error: str
+}
+
+fn vm_bad(msg: str) -> str {
+    "Internal".clone()
+}
+
+priv fn is_vm_builtin(name: str) -> bool {
+    name == "print" || name == "len" || name == "str" || name == "abs"
+        || name == "min" || name == "max" || name == "range" || name == "ok"
+        || name == "err" || name == "some"
+}
+
+priv fn is_vm_method(name: str) -> bool {
+    name == "len" || name == "is_empty" || name == "trim" || name == "to_text"
+        || name == "contains" || name == "starts_with" || name == "ends_with"
+        || name == "to_int" || name == "to_float" || name == "split" || name == "get"
+        || name == "join"
+}
+
+fn cerr_text(o: Option<Raised>) -> str {
+    match o {
+        .Some(c) => c.message,
+        .None => "".clone(),
+    }
+}
+
+fn vm_fail_reason(what: str) -> str {
+    "bytecode fallback: ${what} not covered by the VM"
+}
+
+fn scan_fail(ops: Vec<Op>) -> Option<str> {
+    let found: Option<str> = .None
+    let i = 0u64
+    while i < ops.len() {
+        match ops[i].clone() {
+            .Fail(m) => {
+                if found.is_none() {
+                    found = .Some(m)
+                }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+fn scan_unknown_call(ops: Vec<Op>, known: Vec<str>) -> Option<str> {
+    let found: Option<str> = .None
+    let i = 0u64
+    while i < ops.len() {
+        match ops[i].clone() {
+            .Call(name, _) => {
+                let hit = ev_name_in(known.clone(), name.clone())
+                if !hit && found.is_none() {
+                    found = .Some("call to unknown function '${name}'".clone())
+                }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn compile_program(p: Program) -> CompileOut {
+    let none_prog = BProgram { fns: Vec.new(), main: Vec.new() }
+    if p.records.len() > 0u64 || p.enums.len() > 0u64 || p.aliases.len() > 0u64 {
+        return CompileOut { ok: false, program: none_prog, reason: "records, enums, or aliases present".clone() }
+    }
+    let known: Vec<str> = Vec.new()
+    let ki = 0u64
+    while ki < p.fns.len() {
+        let kd = p.fns[ki].clone()
+        if kd.kind == "fn" {
+            known.push(kd.name.clone())
+        }
+        ki = ki + 1u64
+    }
+    let fns: Vec<BFn> = Vec.new()
+    let i = 0u64
+    while i < p.fns.len() {
+        let d = p.fns[i].clone()
+        if d.kind != "fn" {
+            return CompileOut { ok: false, program: none_prog, reason: "declaration '${d.name}' is a ${d.kind}".clone() }
+        }
+        if d.reqs.len() > 0u64 || d.ens.len() > 0u64 {
+            return CompileOut { ok: false, program: none_prog, reason: "function '${d.name}' has requires/ensures clauses".clone() }
+        }
+        let params: Vec<str> = Vec.new()
+        let j = 0u64
+        while j < d.params.len() {
+            let par = d.params[j].clone()
+            if par.default.is_some() {
+                return CompileOut { ok: false, program: none_prog, reason: "parameter '${par.name}' has a default".clone() }
+            }
+            match par.ty.clone() {
+                .Named { .. } => params.push(par.name.clone()),
+                _ => return CompileOut { ok: false, program: none_prog, reason: "parameter '${par.name}' has a function or record type".clone() },
+            }
+            j = j + 1u64
+        }
+        let body = c_block(Vec.new(), d.body.clone())
+        match scan_fail(body.clone()) {
+            .Some(reason) => return CompileOut { ok: false, program: none_prog, reason: reason },
+            .None => {},
+        }
+        match scan_unknown_call(body.clone(), known.clone()) {
+            .Some(reason) => return CompileOut { ok: false, program: none_prog, reason: reason },
+            .None => {},
+        }
+        body.push(Op.Return)
+        fns.push(BFn { name: d.name.clone(), params: params, body: body })
+        i = i + 1u64
+    }
+    let main = Vec.new()
+    let k = 0u64
+    while k < p.consts.len() {
+        let c = p.consts[k].clone()
+        main = c_expr(main, c.value.clone())
+        match scan_fail(main.clone()) {
+            .Some(reason) => return CompileOut { ok: false, program: none_prog, reason: reason },
+            .None => {},
+        }
+        main.push(Op.Decl(c.name.clone()))
+        main.push(Op.Pop)
+        k = k + 1u64
+    }
+    main = c_block(main, p.stmts.clone())
+    match scan_fail(main.clone()) {
+        .Some(reason) => return CompileOut { ok: false, program: none_prog, reason: reason },
+        .None => {},
+    }
+    match scan_unknown_call(main.clone(), known.clone()) {
+        .Some(reason) => return CompileOut { ok: false, program: none_prog, reason: reason },
+        .None => {},
+    }
+    CompileOut { ok: true, program: BProgram { fns: fns, main: main }, reason: "" }
+}
+
+priv fn c_block(ops: Vec<Op>, stmts: Vec<Stmt>) -> Vec<Op> {
+    let acc: Vec<Op> = ops.clone()
+    if stmts.len() == 0u64 {
+        acc.push(Op.PushUnit)
+    } else {
+        let i = 0u64
+        while i < stmts.len() {
+            let st_owned: Stmt = stmts[i].clone()
+            let cur = st_owned.clone()
+            acc = c_stmt(acc, cur)
+            if i + 1u64 < stmts.len() {
+                acc.push(Op.Pop)
+            }
+            i = i + 1u64
+        }
+    }
+    acc
+}
+
+priv fn c_stmt(ops: Vec<Op>, st: Stmt) -> Vec<Op> {
+    let acc: Vec<Op> = ops.clone()
+    match st {
+        .Let { pat, value, .. } => {
+            match pat {
+                .Ident { name, .. } => {
+                    acc = c_expr(acc, value)
+                    acc.push(Op.Decl(name.clone()))
+                    acc.push(Op.PushUnit)
+                },
+                _ => {
+                    acc.push(Op.Fail(vm_fail_reason("destructuring let".clone())))
+                    acc.push(Op.PushUnit)
+                },
+            }
+        },
+        .Assign { target, op, value, .. } => {
+            match target {
+                .Name { name, .. } => {
+                    if op == "=" {
+                        acc = c_expr(acc, value)
+                        acc.push(Op.Store(name.clone()))
+                    } else {
+                        acc.push(Op.Load(name.clone()))
+                        acc = c_expr(acc, value)
+                        if op == "+=" {
+                            acc.push(Op.Binary("+".clone()))
+                        } else {
+                            acc.push(Op.Binary("-".clone()))
+                        }
+                        acc.push(Op.Store(name.clone()))
+                    }
+                    acc.push(Op.PushUnit)
+                },
+                _ => {
+                    acc.push(Op.Fail(vm_fail_reason("assignment to a field or index".clone())))
+                    acc.push(Op.PushUnit)
+                },
+            }
+        },
+        .Return { value, .. } => {
+            match value {
+                .Some(e) => {
+                    acc = c_expr(acc, e)
+                },
+                .None => {
+                    acc.push(Op.PushUnit)
+                },
+            }
+            acc.push(Op.Return)
+            acc.push(Op.PushUnit)
+        },
+        .ExprStmt { expr, .. } => { acc = c_expr(acc, expr); },
+        .While { cond, body, .. } => {
+            let loop_start = acc.len()
+            acc = c_expr(acc, cond)
+            let exit_at = acc.len()
+            acc.push(Op.JumpIfFalse(0u64))
+            acc = c_block(acc, body)
+            acc.push(Op.Pop)
+            acc.push(Op.Jump(loop_start))
+            let end = acc.len()
+            acc[exit_at] = Op.JumpIfFalse(end)
+            acc.push(Op.PushUnit)
+        },
+        .Break { .. } => {
+            acc.push(Op.Fail(vm_fail_reason("break".clone())))
+            acc.push(Op.PushUnit)
+        },
+        .Continue { .. } => {
+            acc.push(Op.Fail(vm_fail_reason("continue".clone())))
+            acc.push(Op.PushUnit)
+        },
+        _ => {
+            acc.push(Op.Fail(vm_fail_reason("statement kind".clone())))
+            acc.push(Op.PushUnit)
+        },
+    }
+    acc
+}
+
+priv fn compile_args(ops: Vec<Op>, args: Vec<Arg>) -> Vec<Op> {
+    let acc: Vec<Op> = ops.clone()
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a.name.is_some() {
+            acc.push(Op.Fail(vm_fail_reason("named argument".clone())))
+            return acc
+        }
+        acc = c_expr(acc, a.value)
+        i = i + 1u64
+    }
+    acc
+}
+
+priv fn c_expr(ops: Vec<Op>, e: Expr) -> Vec<Op> {
+    let acc: Vec<Op> = ops.clone()
+    match e {
+        .UnitLit { .. } => acc.push(Op.PushUnit),
+        .BoolLit { value, .. } => acc.push(Op.PushBool(value)),
+        .IntLit { value, .. } => acc.push(Op.PushInt(value)),
+        .FloatLit { value, .. } => acc.push(Op.PushFloat(value)),
+        .DurLit { value, .. } => acc.push(Op.PushDur(value)),
+        .TextLit { value, .. } => acc.push(Op.PushText(value.clone())),
+        .NoneLit { .. } => acc.push(Op.PushNone),
+        .Ident { name, .. } => acc.push(Op.Load(name.clone())),
+        .Interp { parts, .. } => {
+            let i = 0u64
+            while i < parts.len() {
+                acc = c_expr(acc, parts[i].clone())
+                i = i + 1u64
+            }
+            acc.push(Op.Interp(parts.len()))
+        },
+        .ListLit { items, .. } => {
+            let i = 0u64
+            while i < items.len() {
+                acc = c_expr(acc, items[i].clone())
+                i = i + 1u64
+            }
+            acc.push(Op.MakeList(items.len()))
+        },
+        .Unary { op, expr, .. } => {
+            acc = c_expr(acc, expr)
+            acc.push(Op.Unary(op.clone()))
+        },
+        .Binary { op, left, right, .. } => {
+            if op == "and" || op == "or" {
+                acc.push(Op.Fail(vm_fail_reason("short-circuit boolean operator".clone())))
+                acc.push(Op.PushUnit)
+            } else {
+                acc = c_expr(acc, left)
+                acc = c_expr(acc, right)
+                acc.push(Op.Binary(op.clone()))
+            }
+        },
+        .Fallback { left, right, .. } => {
+            acc = c_expr(acc, left)
+            let at = acc.len()
+            acc.push(Op.UnwrapOrJump(0u64))
+            acc = c_expr(acc, right)
+            let end = acc.len()
+            acc[at] = Op.UnwrapOrJump(end)
+        },
+        .Index { base, index, .. } => {
+            acc = c_expr(acc, base)
+            acc = c_expr(acc, index)
+            acc.push(Op.Index)
+        },
+        .Field { base, name, .. } => {
+            acc = c_expr(acc, base)
+            acc.push(Op.Field(name.clone()))
+        },
+        .If { cond, yes, no, .. } => {
+            acc = c_expr(acc, cond)
+            let at = acc.len()
+            acc.push(Op.JumpIfFalse(0u64))
+            acc = c_block(acc, yes)
+            let over = acc.len()
+            acc.push(Op.Jump(0u64))
+            let else_at = acc.len()
+            acc[at] = Op.JumpIfFalse(else_at)
+            match no {
+                .Some(eb) => match eb {
+                    .Block(body) => { acc = c_block(acc, body); },
+                    .If(e2) => { acc = c_expr(acc, e2); },
+                },
+                .None => acc.push(Op.PushUnit),
+            }
+            let end = acc.len()
+            acc[over] = Op.Jump(end)
+        },
+        .Block { body, .. } => { acc = c_block(acc, body); },
+        .Call { callee, args, .. } => {
+            match callee {
+                .Ident { name, .. } => {
+                    if is_vm_builtin(name.clone()) {
+                        acc = compile_args(acc, args)
+                        acc.push(Op.CallBuiltin(name.clone(), args.len()))
+                    } else {
+                        acc = compile_args(acc, args)
+                        acc.push(Op.Call(name.clone(), args.len()))
+                    }
+                },
+                .Field { base, name, .. } => {
+                    let blocked = match base.clone() {
+                        .Ident { name: bn, .. } => bn == "fs" || bn == "net" || bn == "process" || bn == "env" || bn == "clock" || bn == "random" || bn == "secret" || bn == "memory",
+                        _ => false,
+                    }
+                    if blocked {
+                        acc.push(Op.Fail(vm_fail_reason("capability call '${name}'".clone())))
+                        acc.push(Op.PushUnit)
+                    } else if !is_vm_method(name.clone()) {
+                        acc.push(Op.Fail(vm_fail_reason("method '${name}'".clone())))
+                        acc.push(Op.PushUnit)
+                    } else {
+                        match base.clone() {
+                            .Ident { name: bn, .. } => acc.push(Op.Load(bn.clone())),
+                            other => { acc = c_expr(acc, other); },
+                        }
+                        acc = compile_args(acc, args)
+                        acc.push(Op.CallBuiltin(".${name}".clone(), args.len() + 1u64))
+                    }
+                },
+                _ => {
+                    acc.push(Op.Fail(vm_fail_reason("call through an expression".clone())))
+                    acc.push(Op.PushUnit)
+                },
+            }
+        },
+        _ => {
+            acc.push(Op.Fail(vm_fail_reason("expression kind".clone())))
+            acc.push(Op.PushUnit)
+        },
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// VM execution
+// ---------------------------------------------------------------------------
+
+struct VmFrame {
+    pub ops: Vec<Op>,
+    pub pc: u64,
+    pub env: Vec<(str, Value)>,
+}
+
+fn env_find_idx(env: Vec<(str, Value)>, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i = env.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if env[i].0 == name && found.is_none() {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+fn vm_builtin_call(name: str, argv: Vec<Value>) -> Result<Value, str> {
+    let r: Result<Value, Throw> = try {
+        if name == "print" {
+            Value.Unit
+        } else if name == "len" {
+            match argv[0u64].clone() {
+                .Text(t) => Value.Int(t.len().to_i64()),
+                .List(xs) => Value.Int(xs.len().to_i64()),
+                .Map(xs) => Value.Int(xs.len().to_i64()),
+                other => {
+                    let s = show(other)
+                    fail throw_fail("Internal", "len does not accept ${s}", 0u64, 0u64)
+                },
+            }
+        } else if name == "str" {
+            Value.Text(show(argv[0u64].clone()))
+        } else if name == "ok" {
+            ok_val(argv[0u64].clone())
+        } else if name == "err" {
+            Value.Err { error: argv[0u64].clone(), report: make_report(false, true, 0u64, 0i64, .None) }
+        } else if name == "some" {
+            Value.Some(argv[0u64].clone())
+        } else if name == "abs" {
+            match argv[0u64].clone() {
+                .Int(n) => {
+                    if n < 0i64 {
+                        Value.Int(int_sub(0i64, n, 0u64, 0u64)?)
+                    } else {
+                        Value.Int(n)
+                    }
+                },
+                .Float(f) => {
+                    if f < 0.0f64 {
+                        Value.Float(0.0f64 - f)
+                    } else {
+                        Value.Float(f)
+                    }
+                },
+                other => {
+                    let s = show(other)
+                    fail throw_fail("Internal", "abs does not accept ${s}", 0u64, 0u64)
+                },
+            }
+        } else if name == "min" || name == "max" {
+            match argv[0u64].clone() {
+                .Int(x) => match argv[1u64].clone() {
+                    .Int(y) => {
+                        let take_x = if name == "min" { x <= y } else { x >= y }
+                        if take_x {
+                            Value.Int(x)
+                        } else {
+                            Value.Int(y)
+                        }
+                    },
+                    other => {
+                        let s = show(other)
+                        fail throw_fail("Internal", "${name} does not accept ${s}", 0u64, 0u64)
+                    },
+                },
+                .Float(x) => match argv[1u64].clone() {
+                    .Float(y) => {
+                        let take_x = if name == "min" { x <= y } else { x >= y }
+                        if take_x {
+                            Value.Float(x)
+                        } else {
+                            Value.Float(y)
+                        }
+                    },
+                    other => {
+                        let s = show(other)
+                        fail throw_fail("Internal", "${name} does not accept ${s}", 0u64, 0u64)
+                    },
+                },
+                other => {
+                    let s = show(other)
+                    fail throw_fail("Internal", "${name} does not accept ${s}", 0u64, 0u64)
+                },
+            }
+        } else if name == "range" {
+            let a = match argv[0u64].clone() {
+                .Int(n) => n,
+                _ => 0i64,
+            }
+            let b = match argv[1u64].clone() {
+                .Int(n) => n,
+                _ => 0i64,
+            }
+            let out: Vec<Value> = Vec.new()
+            let i = a
+            let guard = 0u64
+            while i < b && guard < 1000000u64 {
+                out.push(Value.Int(i))
+                i = i + 1i64
+                guard = guard + 1u64
+            }
+            Value.List(out)
+        } else if name.starts_with(".".clone()) {
+            let mname = name[1u64..name.len()].clone()
+            let recv = argv[0u64].clone()
+            let rest: Vec<Value> = Vec.new()
+            let i = 1u64
+            while i < argv.len() {
+                rest.push(argv[i].clone())
+                i = i + 1u64
+            }
+            apply_method(recv, mname, rest, 0u64, 0u64)?
+        } else {
+            fail throw_fail("Internal", "unknown built-in '${name}'", 0u64, 0u64)
+        }
+    }
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(er) => .Err(fail_text(er.value)),
+    }
+}
+
+pub fn vm_exec(bp: BProgram) -> VmOut {
+    let frames: Vec<VmFrame> = [VmFrame { ops: bp.main.clone(), pc: 0u64, env: Vec.new() }]
+    let stack: Vec<Value> = Vec.new()
+    let out: Vec<str> = Vec.new()
+    let steps = 0u64
+    let budget = 2_000_000u64
+    let error = ""
+    let done = false
+    let final_val = Value.Unit
+    while !done && steps < budget {
+        let fi = frames.len() - 1u64
+        let frame = frames[fi].clone()
+        if frame.pc >= frame.ops.len() {
+            if fi == 0u64 {
+                if stack.len() > 0u64 {
+                    final_val = stack[stack.len() - 1u64].clone()
+                }
+                done = true
+            } else {
+                frames.pop() ?? VmFrame { ops: Vec.new(), pc: 0u64, env: Vec.new() }
+                stack.push(Value.Unit)
+            }
+        } else {
+            let op = frame.ops[frame.pc].clone()
+            frames[fi].pc = frame.pc + 1u64
+            match op {
+                .PushInt(n) => stack.push(Value.Int(n)),
+                .PushFloat(f) => stack.push(Value.Float(f)),
+                .PushText(t) => stack.push(Value.Text(t)),
+                .PushBool(b) => stack.push(Value.Bool(b)),
+                .PushUnit => stack.push(Value.Unit),
+                .PushNone => stack.push(Value.NoneV),
+                .PushDur(d) => stack.push(Value.Dur(d)),
+                .Load(name) => {
+                    match env_find_idx(frames[fi].env.clone(), name.clone()) {
+                        .Some(idx) => stack.push(frames[fi].env[idx].1.clone()),
+                        .None => {
+                            // constants live in the main frame's environment
+                            match env_find_idx(frames[0u64].env.clone(), name.clone()) {
+                                .Some(g) => stack.push(frames[0u64].env[g].1.clone()),
+                                .None => {
+                                    error = "unknown name '${name}'".clone()
+                                    done = true
+                                },
+                            }
+                        },
+                    }
+                },
+                .Decl(name) => {
+                    let v = stack.pop() ?? Value.Unit
+                    match env_find_idx(frames[fi].env.clone(), name.clone()) {
+                        .Some(idx) => {
+                            frames[fi].env[idx].1 = v
+                        },
+                        .None => {
+                            frames[fi].env.push((name, v))
+                        },
+                    }
+                },
+                .Store(name) => {
+                    let v = stack.pop() ?? Value.Unit
+                    match env_find_idx(frames[fi].env.clone(), name.clone()) {
+                        .Some(idx) => {
+                            frames[fi].env[idx].1 = v
+                        },
+                        .None => {
+                            error = "assignment to unknown name '${name}'".clone()
+                            done = true
+                        },
+                    }
+                },
+                .Pop => {
+                    stack.pop() ?? Value.Unit
+                    ()
+                },
+                .Unary(op) => {
+                    let v = stack.pop() ?? Value.Unit
+                    let r: Result<Value, Throw> = try eval_unary(op, v, 0u64, 0u64)
+                    match r {
+                        .Ok(x) => stack.push(x),
+                        .Err(er) => {
+                            error = fail_text(er.value)
+                            done = true
+                        },
+                    }
+                },
+                .Binary(op) => {
+                    let b = stack.pop() ?? Value.Unit
+                    let a = stack.pop() ?? Value.Unit
+                    let r: Result<Value, Throw> = try eval_binary_vals(op, a, b, 0u64, 0u64)
+                    match r {
+                        .Ok(x) => stack.push(x),
+                        .Err(er) => {
+                            error = fail_text(er.value)
+                            done = true
+                        },
+                    }
+                },
+                .MakeList(n) => {
+                    let xs: Vec<Value> = Vec.new()
+                    let k = 0u64
+                    let tmp: Vec<Value> = Vec.new()
+                    while k < n {
+                        tmp.push(stack.pop() ?? Value.Unit)
+                        k = k + 1u64
+                    }
+                    let j = n
+                    while j > 0u64 {
+                        j = j - 1u64
+                        xs.push(tmp[j].clone())
+                    }
+                    stack.push(Value.List(xs))
+                },
+                .Interp(n) => {
+                    let parts: Vec<Value> = Vec.new()
+                    let k = 0u64
+                    while k < n {
+                        parts.push(stack.pop() ?? Value.Unit)
+                        k = k + 1u64
+                    }
+                    let s = ""
+                    let j = n
+                    while j > 0u64 {
+                        j = j - 1u64
+                        let t = show(parts[j].clone())
+                        s = "${s}${t}"
+                    }
+                    stack.push(Value.Text(s))
+                },
+                .Index => {
+                    let idx = stack.pop() ?? Value.Unit
+                    let base = stack.pop() ?? Value.Unit
+                    let r: Result<Value, Throw> = try value_index(base, idx, 0u64, 0u64)
+                    match r {
+                        .Ok(x) => stack.push(x),
+                        .Err(er) => {
+                            error = fail_text(er.value)
+                            done = true
+                        },
+                    }
+                },
+                .Field(name) => {
+                    let base = stack.pop() ?? Value.Unit
+                    let r: Result<Value, Throw> = try value_field(base, name, 0u64, 0u64)
+                    match r {
+                        .Ok(x) => stack.push(x),
+                        .Err(er) => {
+                            error = fail_text(er.value)
+                            done = true
+                        },
+                    }
+                },
+                .Jump(at) => {
+                    frames[fi].pc = at
+                },
+                .JumpIfFalse(at) => {
+                    let v = stack.pop() ?? Value.Unit
+                    match v {
+                        .Bool(b) => {
+                            if !b {
+                                frames[fi].pc = at
+                            }
+                        },
+                        other => {
+                            let s = show(other)
+                            error = "condition must be bool, got ${s}".clone()
+                            done = true
+                        },
+                    }
+                },
+                .UnwrapOrJump(at) => {
+                    let v = stack.pop() ?? Value.Unit
+                    match v.clone() {
+                        .Ok { value, .. } => {
+                            stack.push(value)
+                            frames[fi].pc = at
+                        },
+                        .Some(inner) => {
+                            stack.push(inner)
+                            frames[fi].pc = at
+                        },
+                        .Err { .. } => {},
+                        .NoneV => {},
+                        other => {
+                            stack.push(other)
+                            frames[fi].pc = at
+                        },
+                    }
+                },
+                .Call(name, argc) => {
+                    let fd = vm_find_fn(bp.clone(), name.clone())
+                    match fd {
+                        .Some(f) => {
+                            if f.params.len() != argc {
+                                error = "function '${name}' expects ${f.params.len()} argument(s), got ${argc}".clone()
+                                done = true
+                            } else {
+                                let args: Vec<Value> = Vec.new()
+                                let k = 0u64
+                                while k < argc {
+                                    args.push(stack.pop() ?? Value.Unit)
+                                    k = k + 1u64
+                                }
+                                let env: Vec<(str, Value)> = Vec.new()
+                                let j = argc
+                                while j > 0u64 {
+                                    j = j - 1u64
+                                    env.push((f.params[j].clone(), args[j].clone()))
+                                }
+                                frames.push(VmFrame { ops: f.body.clone(), pc: 0u64, env: env })
+                            }
+                        },
+                        .None => {
+                            error = "unknown function '${name}'".clone()
+                            done = true
+                        },
+                    }
+                },
+                .CallBuiltin(name, argc) => {
+                    let args: Vec<Value> = Vec.new()
+                    let k = 0u64
+                    while k < argc {
+                        args.push(stack.pop() ?? Value.Unit)
+                        k = k + 1u64
+                    }
+                    let argv: Vec<Value> = Vec.new()
+                    let j = argc
+                    while j > 0u64 {
+                        j = j - 1u64
+                        argv.push(args[j].clone())
+                    }
+                    match vm_builtin_call(name.clone(), argv.clone()) {
+                        .Ok(v) => {
+                            if name == "print" {
+                                out.push("${show(argv[0u64].clone())}\n")
+                            }
+                            stack.push(v)
+                        },
+                        .Err(msg) => {
+                            error = msg
+                            done = true
+                        },
+                    }
+                },
+                .Fail(msg) => {
+                    error = msg
+                    done = true
+                },
+                .Return => {
+                    let v = stack.pop() ?? Value.Unit
+                    if fi == 0u64 {
+                        final_val = v
+                        done = true
+                    } else {
+                        frames.pop() ?? VmFrame { ops: Vec::new(), pc: 0u64, env: Vec::new() }
+                        stack.push(v)
+                    }
+                },
+            }
+        }
+        steps = steps + 1u64
+    }
+    if !done && error == "" {
+        error = "step budget exceeded in the bytecode VM".clone()
+        done = true
+    }
+    VmOut { ok: error == "", value: show(result_value(Evaluated { val: final_val.clone(), out: Vec.new(), steps: 0u64, flow: .None })), output: out, steps: steps, error: error }
+}
+
+fn vm_find_fn(bp: BProgram, name: str) -> Option<BFn> {
+    let found: Option<BFn> = .None
+    let i = 0u64
+    while i < bp.fns.len() {
+        if bp.fns[i].name == name && found.is_none() {
+            found = .Some(bp.fns[i].clone())
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+/// Run a program on the bytecode VM when the compiler covers it.
+/// Returns (result, engine, fallback_reason); engine is "bytecode" or "tree-walk".
+pub fn run_vm_or_none(p: Program) -> Option<VmOut> {
+    let c = compile_program(p)
+    if c.ok {
+        .Some(vm_exec(c.program))
+    } else {
+        .None
+    }
+}
+
+pub fn compile_reason(p: Program) -> str {
+    let c = compile_program(p)
+    c.reason
+}
