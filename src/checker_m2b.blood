@@ -1,0 +1,891 @@
+namespace tempo
+
+// Part of the M2 checker (split from src/checker_m2.blood for upload size).
+
+pub fn chk_unify(p: Ty, a: Ty, mut subst: Vec<(str, Ty)>) -> bool {
+    match p.clone() {
+        .Param(n) => match chk_subst_get(subst.clone(), n.clone()) {
+            .Some(bound) => compat(a.clone(), bound.clone()) || compat(bound, a.clone()),
+            .None => {
+                chk_subst_set(mut subst, n, a)
+                true
+            },
+        },
+        .Any => true,
+        .Maybe(pi) => match a.clone() {
+            .Maybe(ai) => chk_unify(pi, ai, mut subst),
+            .Any => true,
+            _ => false,
+        },
+        .List(pi) => match a.clone() {
+            .List(ai) => chk_unify(pi, ai, mut subst),
+            .Any => true,
+            _ => false,
+        },
+        .Map(pk, pv) => match a.clone() {
+            .Map(ak, av) => {
+                if !chk_unify(pk, ak, mut subst) {
+                    return false
+                }
+                chk_unify(pv, av, mut subst)
+            },
+            .Any => true,
+            _ => false,
+        },
+        .Outcome(po, pe) => match a.clone() {
+            .Outcome(ao, ae) => {
+                if !chk_unify(po, ao, mut subst) {
+                    return false
+                }
+                chk_unify(pe, ae, mut subst)
+            },
+            .Any => true,
+            _ => false,
+        },
+        .RecAnon(pf) => match a.clone() {
+            .RecAnon(af) => {
+                if pf.len() != af.len() {
+                    return false
+                }
+                let i = 0u64
+                while i < pf.len() {
+                    let f = pf[i].clone()
+                    let at: Option<Ty> = .None
+                    let j = 0u64
+                    while j < af.len() {
+                        if af[j].0 == f.0 {
+                            at = .Some(af[j].1.clone())
+                        }
+                        j = j + 1u64
+                    }
+                    match at {
+                        .Some(ft) => {
+                            if !chk_unify(f.1, ft, mut subst) {
+                                return false
+                            }
+                        },
+                        .None => return false,
+                    }
+                    i = i + 1u64
+                }
+                true
+            },
+            .Any => true,
+            _ => false,
+        },
+        .App(pn, pa) => match a.clone() {
+            .App(an, aa) => {
+                if pn != an || pa.len() != aa.len() {
+                    return false
+                }
+                let i = 0u64
+                while i < pa.len() {
+                    if !chk_unify(pa[i].clone(), aa[i].clone(), mut subst) {
+                        return false
+                    }
+                    i = i + 1u64
+                }
+                true
+            },
+            .Any => true,
+            _ => false,
+        },
+        other => compat(a, other),
+    }
+}
+
+pub fn chk_req_note(mut r: ReqLog, param: str, cons: str, op: str) {
+    let i = 0u64
+    let dup = false
+    while i < r.reqs.len() {
+        if r.reqs[i].0 == param && r.reqs[i].1 == cons {
+            dup = true
+        }
+        i = i + 1u64
+    }
+    if !dup {
+        r.reqs.push((param.clone(), cons.clone(), op.clone()))
+    }
+}
+
+pub fn chk_satisfies(t: Ty, cons: str) -> bool {
+    match t.clone() {
+        .Any => return true,
+        .Param(_) => return true,
+        _ => {}
+    }
+    if cons == "Orderable" {
+        match t {
+            .Int => true,
+            .Float => true,
+            .Dur => true,
+            .Text => true,
+            .Enum(_) => true,
+            .App(_, _) => true,
+            _ => false,
+        }
+    } else if cons == "Equatable" {
+        match t {
+            .Unit => true,
+            .Bool => true,
+            .Int => true,
+            .Float => true,
+            .Dur => true,
+            .Text => true,
+            .Fail => true,
+            .Maybe(_) => true,
+            .List(_) => true,
+            .Map(_, _) => true,
+            .Outcome(_, _) => true,
+            .RecNamed(_) => true,
+            .RecAnon(_) => true,
+            .Enum(_) => true,
+            .App(_, _) => true,
+            _ => false,
+        }
+    } else if cons == "Textual" {
+        match t {
+            .Int => true,
+            .Float => true,
+            .Bool => true,
+            .Dur => true,
+            .Text => true,
+            _ => false,
+        }
+    } else if cons == "Hashable" {
+        match t {
+            .Text => true,
+            .Int => true,
+            .Enum(_) => true,
+            .App(_, _) => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+pub fn chk_find_gen_req(ctx: Ctx, name: str) -> Option<ChkGenReq> {
+    let i = 0u64
+    while i < ctx.generic_reqs.len() {
+        if ctx.generic_reqs[i].name == name {
+            return .Some(ctx.generic_reqs[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn chk_bind_generic(name: str, params: Vec<(str, Ty, bool)>, args: Vec<ArgTy>, mut subst: Vec<(str, Ty)>, line: u64, col: u64) -> () fails { Raised } {
+    let filled: Vec<bool> = Vec.new()
+    let i = 0u64
+    while i < params.len() {
+        filled.push(false)
+        i = i + 1u64
+    }
+    let pos = 0u64
+    let j = 0u64
+    while j < args.len() {
+        let a = args[j].clone()
+        let pidx: Option<u64> = .None
+        match a.name.clone() {
+            .Some(n) => {
+                let k = 0u64
+                while k < params.len() {
+                    if params[k].0 == n {
+                        pidx = .Some(k)
+                    }
+                    k = k + 1u64
+                }
+                match pidx {
+                    .Some(k) => {
+                        if filled[k] {
+                            fail cerr("E_TYPE", "argument '${n}' given twice in call to '${name}'", a.line, a.col)
+                        }
+                        if !chk_unify(params[k].1.clone(), a.ty.clone(), mut subst) {
+                            let want = ty_str(chk_subst_ty(params[k].1.clone(), subst.clone()))
+                            let got = ty_str(a.ty)
+                            fail cerr("E_TYPE", "argument '${n}' of '${name}' expects ${want}, got ${got}", a.line, a.col)
+                        }
+                        filled[k] = true
+                    },
+                    .None => fail cerr("E_TYPE", "unknown argument '${n}' in call to '${name}'", a.line, a.col),
+                }
+            },
+            .None => {
+                let scanning = true
+                while pos < params.len() && scanning {
+                    if filled[pos] {
+                        pos = pos + 1u64
+                    } else {
+                        scanning = false
+                    }
+                }
+                if pos >= params.len() {
+                    fail cerr("E_ARITY", "too many arguments in call to '${name}'", a.line, a.col)
+                }
+                if !chk_unify(params[pos].1.clone(), a.ty.clone(), mut subst) {
+                    let want = ty_str(chk_subst_ty(params[pos].1.clone(), subst.clone()))
+                    let got = ty_str(a.ty)
+                    fail cerr("E_TYPE", "argument ${pos + 1u64} of '${name}' expects ${want}, got ${got}", a.line, a.col)
+                }
+                filled[pos] = true
+                pos = pos + 1u64
+            },
+        }
+        j = j + 1u64
+    }
+    let m = 0u64
+    while m < params.len() {
+        if !filled[m] && !params[m].2 {
+            fail cerr("E_ARITY", "missing argument '${params[m].0}' in call to '${name}'", line, col)
+        }
+        m = m + 1u64
+    }
+}
+
+pub fn chk_full_subst(tparams: Vec<str>, subst: Vec<(str, Ty)>, name: str) -> Vec<(str, Ty)> fails { Raised } {
+    let out: Vec<(str, Ty)> = Vec.new()
+    let i = 0u64
+    while i < tparams.len() {
+        let p = tparams[i].clone()
+        match chk_subst_get(subst.clone(), p.clone()) {
+            .Some(t) => out.push((p, t)),
+            .None => fail cerr("E_TYPE", "cannot infer type parameter '${p}' in call to '${name}'; write explicit type arguments", 0u64, 0u64),
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn chk_call_generic(ctx: Ctx, d: FnDecl, explicit: Vec<TypeExpr>, args: Vec<ArgTy>, line: u64, col: u64) -> Ty fails { Raised } {
+    let ctx_d = chk_ctx_tparams(ctx.clone(), d.type_params.clone())
+    let params = fn_param_types(ctx_d.clone(), d.clone())?
+    let subst: Vec<(str, Ty)> = Vec.new()
+    if explicit.len() > 0u64 {
+        if explicit.len() != d.type_params.len() {
+            fail cerr("E_ARITY", "'${d.name}' takes ${d.type_params.len()} type argument(s), got ${explicit.len()}", line, col)
+        }
+        let k = 0u64
+        while k < explicit.len() {
+            let t = resolve_type(ctx.clone(), explicit[k].clone(), 0u64)?
+            chk_subst_set(mut subst, d.type_params[k].clone(), t)
+            k = k + 1u64
+        }
+    }
+    chk_bind_generic(d.name.clone(), params, args, mut subst, line, col)?
+    let full: Vec<(str, Ty)> = Vec.new()
+    let i = 0u64
+    while i < d.type_params.len() {
+        let p = d.type_params[i].clone()
+        match chk_subst_get(subst.clone(), p.clone()) {
+            .Some(t) => full.push((p, t)),
+            .None => fail cerr("E_TYPE", "cannot infer type parameter '${p}' in call to '${d.name}'; write explicit type arguments", line, col),
+        }
+        i = i + 1u64
+    }
+    // Check built-in constraints recorded while checking the generic body.
+    match chk_find_gen_req(ctx.clone(), d.name.clone()) {
+        .Some(gr) => {
+            let r = 0u64
+            while r < gr.reqs.len() {
+                let req = gr.reqs[r].clone()
+                let pt = req.0.clone()
+                let cons = req.1.clone()
+                let op = req.2.clone()
+                match chk_subst_get(full.clone(), pt.clone()) {
+                    .Some(ct) => {
+                        if !chk_satisfies(ct.clone(), cons.clone()) {
+                            let cs = ty_str(ct)
+                            fail cerr("E_CONSTRAINT", "type ${cs} is not ${cons} (needed by ${op} in generic '${d.name}')", line, col)
+                        }
+                    },
+                    .None => {}
+                }
+                r = r + 1u64
+            }
+        },
+        .None => {}
+    }
+    let ret0 = match d.ret.clone() {
+        .Some(te) => resolve_type(ctx_d, te, 0u64)?,
+        .None => Ty.Unit,
+    }
+    chk_subst_ty(ret0, full)
+}
+
+pub fn chk_enum_case_tys(ctx: Ctx, ename: str, args: Vec<Ty>, c: CaseDecl, line: u64, col: u64) -> (Vec<(str, Ty)>, Vec<Ty>) fails { Raised } {
+    match ctx_enum(ctx.clone(), ename.clone()) {
+        .Some(d) => {
+            let ctx_d = chk_ctx_tparams(ctx.clone(), d.type_params.clone())
+            let (named0, pos0) = enum_case_ty(ctx_d, ename.clone(), c, line, col)?
+            let subst: Vec<(str, Ty)> = Vec.new()
+            let i = 0u64
+            while i < d.type_params.len() {
+                let t = if i < args.len() { args[i].clone() } else { Ty.Any }
+                subst.push((d.type_params[i].clone(), t))
+                i = i + 1u64
+            }
+            let named: Vec<(str, Ty)> = Vec.new()
+            let j = 0u64
+            while j < named0.len() {
+                let f = named0[j].clone()
+                named.push((f.0, chk_subst_ty(f.1, subst.clone())))
+                j = j + 1u64
+            }
+            let pos: Vec<Ty> = Vec.new()
+            let k = 0u64
+            while k < pos0.len() {
+                pos.push(chk_subst_ty(pos0[k].clone(), subst.clone()))
+                k = k + 1u64
+            }
+            (named, pos)
+        },
+        .None => fail cerr("E_TYPE", "unknown enum '${ename}'", line, col),
+    }
+}
+
+pub fn chk_record_fields_app(ctx: Ctx, rname: str, args: Vec<Ty>, line: u64, col: u64) -> Result<Vec<(str, Ty)>, Raised> {
+    match ctx_record(ctx.clone(), rname.clone()) {
+        .Some(d) => {
+            let ctx_d = chk_ctx_tparams(ctx.clone(), d.type_params.clone())
+            let subst: Vec<(str, Ty)> = Vec.new()
+            let i = 0u64
+            while i < d.type_params.len() {
+                let t = if i < args.len() { args[i].clone() } else { Ty.Any }
+                subst.push((d.type_params[i].clone(), t))
+                i = i + 1u64
+            }
+            let out: Vec<(str, Ty)> = Vec.new()
+            let j = 0u64
+            while j < d.fields.len() {
+                let f = d.fields[j].clone()
+                let ft = try resolve_type(ctx_d.clone(), f.ty.clone(), 0u64)
+                match ft {
+                    .Ok(t) => out.push((f.name, chk_subst_ty(t, subst.clone()))),
+                    .Err(e) => return .Err(e),
+                }
+                j = j + 1u64
+            }
+            .Ok(out)
+        },
+        .None => .Err(cerr("E_TYPE", "unknown record '${rname}'", line, col)),
+    }
+}
+
+pub fn chk_record_field_app(ctx: Ctx, rname: str, args: Vec<Ty>, field: str, line: u64, col: u64) -> Ty fails { Raised } {
+    let fs = chk_record_fields_app(ctx, rname.clone(), args, line, col)?
+    let i = 0u64
+    while i < fs.len() {
+        if fs[i].0 == field {
+            return fs[i].1.clone()
+        }
+        i = i + 1u64
+    }
+    fail cerr("E_TYPE", "record '${rname}' has no field '${field}'", line, col)
+}
+
+pub fn chk_enum_is_unit_only(ctx: Ctx, ename: str) -> bool {
+    match ctx_enum(ctx, ename) {
+        .Some(d) => {
+            let i = 0u64
+            while i < d.cases.len() {
+                let c = d.cases[i].clone()
+                if c.positional.len() > 0u64 || c.named.len() > 0u64 {
+                    return false
+                }
+                i = i + 1u64
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parallel dependency graph
+// ---------------------------------------------------------------------------
+
+pub fn chk_bound_has(bound: Vec<str>, name: str) -> bool {
+    let i = 0u64
+    while i < bound.len() {
+        if bound[i] == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn chk_ref_add(mut out: Vec<str>, name: str) {
+    let i = 0u64
+    while i < out.len() {
+        if out[i] == name {
+            return ()
+        }
+        i = i + 1u64
+    }
+    out.push(name.clone())
+}
+
+pub fn chk_pat_add_binders(p: Pattern, mut bound: Vec<str>) {
+    match p.clone() {
+        .Ident { name, .. } => {
+            if !chk_bound_has(bound.clone(), name.clone()) {
+                bound.push(name.clone())
+            }
+        },
+        .SomeP { inner, .. } => chk_pat_add_binders(inner.clone(), mut bound),
+        .OkP { inner, .. } => chk_pat_add_binders(inner.clone(), mut bound),
+        .ErrP { inner, .. } => chk_pat_add_binders(inner.clone(), mut bound),
+        .Ctor { args, fields, .. } => {
+            let i = 0u64
+            while i < args.len() {
+                chk_pat_add_binders(args[i].clone(), mut bound)
+                i = i + 1u64
+            }
+            let j = 0u64
+            while j < fields.len() {
+                chk_pat_add_binders(fields[j].1.clone(), mut bound)
+                j = j + 1u64
+            }
+        },
+        .RecordP { fields, .. } => {
+            let j = 0u64
+            while j < fields.len() {
+                chk_pat_add_binders(fields[j].1.clone(), mut bound)
+                j = j + 1u64
+            }
+        },
+        _ => {}
+    }
+}
+
+pub fn chk_free_in_place(p: Place, bound: Vec<str>, mut out: Vec<str>) {
+    match p {
+        .Name { name, .. } => {
+            if !chk_bound_has(bound, name.clone()) {
+                chk_ref_add(mut out, name)
+            }
+        },
+        .Field { base, .. } => chk_free_in_place(base, bound, mut out),
+        .Index { base, index, .. } => {
+            chk_free_in_place(base, bound.clone(), mut out)
+            chk_free_in_expr(index, bound, mut out)
+        },
+    }
+}
+
+pub fn chk_free_in_pattern_expr(p: Pattern, bound: Vec<str>, mut out: Vec<str>) {
+    // Pattern literals do not contain expressions; nothing to collect.
+    let _ = p
+    let _ = bound
+    let _ = out
+}
+
+pub fn chk_free_in_block(stmts: Vec<Stmt>, bound: Vec<str>, mut out: Vec<str>) {
+    let b = bound.clone()
+    let i = 0u64
+    while i < stmts.len() {
+        match stmts[i].clone() {
+            .Let { pat, ty, value, .. } => {
+                let _ = ty
+                chk_free_in_expr(value, b.clone(), mut out)
+                chk_pat_add_binders(pat, mut b)
+            },
+            .Assign { target, op, value, .. } => {
+                let _ = op
+                chk_free_in_place(target, b.clone(), mut out)
+                chk_free_in_expr(value, b.clone(), mut out)
+            },
+            .Return { value, .. } => match value {
+                .Some(e) => chk_free_in_expr(e, b.clone(), mut out),
+                .None => {}
+            },
+            .Raise { value, .. } => chk_free_in_expr(value, b.clone(), mut out),
+            .Verify { cond, otherwise, .. } => {
+                chk_free_in_expr(cond, b.clone(), mut out)
+                match otherwise {
+                    .NoneE => {}
+                    .RaiseE { value } => chk_free_in_expr(value, b.clone(), mut out),
+                    .BlockE { body } => chk_free_in_block(body, b.clone(), mut out),
+                }
+            },
+            .For { pat, iter, body, .. } => {
+                chk_free_in_expr(iter, b.clone(), mut out)
+                let b2 = b.clone()
+                chk_pat_add_binders(pat, mut b2)
+                chk_free_in_block(body, b2, mut out)
+            },
+            .While { cond, body, .. } => {
+                chk_free_in_expr(cond, b.clone(), mut out)
+                chk_free_in_block(body, b.clone(), mut out)
+            },
+            .Break { .. } => {}
+            .Continue { .. } => {}
+            .ExprStmt { expr, .. } => chk_free_in_expr(expr, b.clone(), mut out),
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn chk_free_in_expr(e: Expr, bound: Vec<str>, mut out: Vec<str>) {
+    match e {
+        .UnitLit { .. } => {}
+        .BoolLit { .. } => {}
+        .IntLit { .. } => {}
+        .FloatLit { .. } => {}
+        .DurLit { .. } => {}
+        .TextLit { .. } => {}
+        .NoneLit { .. } => {}
+        .Interp { parts, .. } => {
+            let i = 0u64
+            while i < parts.len() {
+                chk_free_in_expr(parts[i].clone(), bound.clone(), mut out)
+                i = i + 1u64
+            }
+        },
+        .Ident { name, .. } => {
+            if !chk_bound_has(bound, name.clone()) {
+                chk_ref_add(mut out, name)
+            }
+        },
+        .ListLit { items, .. } => {
+            let i = 0u64
+            while i < items.len() {
+                chk_free_in_expr(items[i].clone(), bound.clone(), mut out)
+                i = i + 1u64
+            }
+        },
+        .RecordLit { name, fields, .. } => {
+            let _ = name
+            let i = 0u64
+            while i < fields.len() {
+                chk_free_in_expr(fields[i].1.clone(), bound.clone(), mut out)
+                i = i + 1u64
+            }
+        },
+        .Unary { expr, .. } => chk_free_in_expr(expr, bound, mut out),
+        .Binary { left, right, .. } => {
+            chk_free_in_expr(left, bound.clone(), mut out)
+            chk_free_in_expr(right, bound, mut out)
+        },
+        .Fallback { left, right, .. } => {
+            chk_free_in_expr(left, bound.clone(), mut out)
+            chk_free_in_expr(right, bound, mut out)
+        },
+        .Is { value, .. } => {
+            chk_free_in_expr(value, bound, mut out)
+        },
+        .Try { expr, .. } => chk_free_in_expr(expr, bound, mut out),
+        .Call { callee, type_args, args, .. } => {
+            let _ = type_args
+            chk_free_in_expr(callee, bound.clone(), mut out)
+            let i = 0u64
+            while i < args.len() {
+                chk_free_in_expr(args[i].value.clone(), bound.clone(), mut out)
+                i = i + 1u64
+            }
+        },
+        .Field { base, .. } => chk_free_in_expr(base, bound, mut out),
+        .Index { base, index, .. } => {
+            chk_free_in_expr(base, bound.clone(), mut out)
+            chk_free_in_expr(index, bound, mut out)
+        },
+        .If { cond, yes, no, .. } => {
+            chk_free_in_expr(cond, bound.clone(), mut out)
+            chk_free_in_block(yes, bound.clone(), mut out)
+            match no {
+                .Some(eb) => match eb {
+                    .Block(b) => chk_free_in_block(b, bound, mut out),
+                    .If(e2) => chk_free_in_expr(e2, bound, mut out),
+                },
+                .None => {}
+            }
+        },
+        .When { subject, arms, .. } => {
+            chk_free_in_expr(subject, bound.clone(), mut out)
+            let i = 0u64
+            while i < arms.len() {
+                let a = arms[i].clone()
+                let b2 = bound.clone()
+                chk_pat_add_binders(a.pat.clone(), mut b2)
+                match a.guard.clone() {
+                    .Some(g) => chk_free_in_expr(g, b2.clone(), mut out),
+                    .None => {}
+                }
+                chk_free_in_expr(a.body, b2, mut out)
+                i = i + 1u64
+            }
+        },
+        .Parallel { limit, arms, .. } => {
+            match limit {
+                .Some(l) => chk_free_in_expr(l, bound.clone(), mut out),
+                .None => {}
+            }
+            let b2 = bound.clone()
+            let i = 0u64
+            while i < arms.len() {
+                if !chk_bound_has(b2.clone(), arms[i].0.clone()) {
+                    b2.push(arms[i].0.clone())
+                }
+                i = i + 1u64
+            }
+            let j = 0u64
+            while j < arms.len() {
+                chk_free_in_expr(arms[j].1.clone(), b2.clone(), mut out)
+                j = j + 1u64
+            }
+        },
+        .All { arms, .. } => {
+            let b2 = bound.clone()
+            let i = 0u64
+            while i < arms.len() {
+                if !chk_bound_has(b2.clone(), arms[i].0.clone()) {
+                    b2.push(arms[i].0.clone())
+                }
+                i = i + 1u64
+            }
+            let j = 0u64
+            while j < arms.len() {
+                chk_free_in_expr(arms[j].1.clone(), b2.clone(), mut out)
+                j = j + 1u64
+            }
+        },
+        .Race { arms, .. } => {
+            let i = 0u64
+            while i < arms.len() {
+                chk_free_in_expr(arms[i].1.clone(), bound.clone(), mut out)
+                i = i + 1u64
+            }
+        },
+        .Sequence { body, .. } => chk_free_in_block(body, bound, mut out),
+        .Timeout { dur, body, .. } => {
+            chk_free_in_expr(dur, bound.clone(), mut out)
+            chk_free_in_block(body, bound, mut out)
+        },
+        .Verified { body, .. } => chk_free_in_block(body, bound, mut out),
+        .Spawn { expr, .. } => chk_free_in_expr(expr, bound, mut out),
+        .Cancel { expr, .. } => chk_free_in_expr(expr, bound, mut out),
+        .Await { expr, .. } => chk_free_in_expr(expr, bound, mut out),
+        .With { layer, body, .. } => {
+            chk_free_in_expr(layer, bound.clone(), mut out)
+            chk_free_in_block(body, bound, mut out)
+        },
+        .Block { body, .. } => chk_free_in_block(body, bound, mut out),
+    }
+}
+
+pub fn chk_arm_deps(arms: Vec<(str, Expr)>) -> Vec<Vec<u64>> {
+    let names: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < arms.len() {
+        names.push(arms[i].0.clone())
+        i = i + 1u64
+    }
+    let deps: Vec<Vec<u64>> = Vec.new()
+    let a = 0u64
+    while a < arms.len() {
+        let refs: Vec<str> = Vec.new()
+        chk_free_in_expr(arms[a].1.clone(), Vec.new(), mut refs)
+        let ds: Vec<u64> = Vec.new()
+        let r = 0u64
+        while r < refs.len() {
+            let n = 0u64
+            while n < names.len() {
+                if names[n] == refs[r] {
+                    let dup = false
+                    let d = 0u64
+                    while d < ds.len() {
+                        if ds[d] == n {
+                            dup = true
+                        }
+                        d = d + 1u64
+                    }
+                    if !dup {
+                        ds.push(n)
+                    }
+                }
+                n = n + 1u64
+            }
+            r = r + 1u64
+        }
+        deps.push(ds)
+        a = a + 1u64
+    }
+    deps
+}
+
+pub fn chk_toposort(arms: Vec<(str, Expr)>, deps: Vec<Vec<u64>>, line: u64, col: u64) -> Vec<u64> fails { Raised } {
+    let n = arms.len()
+    let done: Vec<bool> = Vec.new()
+    let i = 0u64
+    while i < n {
+        done.push(false)
+        i = i + 1u64
+    }
+    let order: Vec<u64> = Vec.new()
+    let progress = true
+    while order.len() < n && progress {
+        progress = false
+        let a = 0u64
+        while a < n {
+            if !done[a] {
+                let ready = true
+                let d = 0u64
+                while d < deps[a].len() {
+                    if !done[deps[a][d]] {
+                        ready = false
+                    }
+                    d = d + 1u64
+                }
+                if ready {
+                    done[a] = true
+                    order.push(a)
+                    progress = true
+                }
+            }
+            a = a + 1u64
+        }
+    }
+    if order.len() < n {
+        // Build a readable cycle path.
+        let start = 0u64
+        let found = false
+        let s = 0u64
+        while s < n && !found {
+            if !done[s] {
+                start = s
+                found = true
+            }
+            s = s + 1u64
+        }
+        let path = arms[start].0.clone()
+        let seen: Vec<u64> = Vec.new()
+        seen.push(start)
+        let cur = start
+        let closed = false
+        let guard = 0u64
+        while !closed && guard < n + 1u64 {
+            guard = guard + 1u64
+            let nxt: Option<u64> = .None
+            let d = 0u64
+            while d < deps[cur].len() {
+                let cand = deps[cur][d]
+                if !done[cand] && match nxt { .None => true, .Some(_) => false } {
+                    nxt = .Some(cand)
+                }
+                d = d + 1u64
+            }
+            match nxt {
+                .Some(nx) => {
+                    path = "${path} -> ${arms[nx].0}"
+                    let was = false
+                    let k = 0u64
+                    while k < seen.len() {
+                        if seen[k] == nx {
+                            was = true
+                        }
+                        k = k + 1u64
+                    }
+                    if was {
+                        closed = true
+                    } else {
+                        seen.push(nx)
+                        cur = nx
+                    }
+                },
+                .None => {
+                    closed = true
+                },
+            }
+        }
+        fail cerr("E_DAG", "parallel dependency cycle: ${path}", line, col)
+    }
+    order
+}
+
+pub fn chk_arm_succ(t: Ty) -> Ty {
+    match t.clone() {
+        .Outcome(ok, _) => ok.clone(),
+        other => other,
+    }
+}
+
+pub fn chk_check_parallel(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, arms: Vec<(str, Expr)>, is_parallel: bool, line: u64, col: u64) -> Ty fails { Raised } {
+    let what = if is_parallel { "parallel".clone() } else { "all".clone() }
+    let seen: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < arms.len() {
+        let an = arms[i].0.clone()
+        let dup = false
+        let k = 0u64
+        while k < seen.len() {
+            if seen[k] == an {
+                dup = true
+            }
+            k = k + 1u64
+        }
+        if dup {
+            fail cerr("E_NAME", "arm '${an}' appears twice in ${what}", line, col)
+        }
+        seen.push(an)
+        i = i + 1u64
+    }
+    let deps = chk_arm_deps(arms.clone())
+    let order = chk_toposort(arms.clone(), deps.clone(), line, col)?
+    let n = arms.len()
+    let field_tys: Vec<Option<Ty>> = Vec.new()
+    let succs: Vec<(u64, Ty)> = Vec.new()
+    let i2 = 0u64
+    while i2 < n {
+        field_tys.push(.None)
+        i2 = i2 + 1u64
+    }
+    let o = 0u64
+    while o < order.len() {
+        let idx = order[o]
+        let inner = Scope { vars: s.vars.clone() }
+        let d = 0u64
+        while d < deps[idx].len() {
+            let di = deps[idx][d]
+            let st: Option<Ty> = .None
+            let q = 0u64
+            while q < succs.len() {
+                if succs[q].0 == di {
+                    st = .Some(succs[q].1.clone())
+                }
+                q = q + 1u64
+            }
+            match st {
+                .Some(t) => inner.vars.push((arms[di].0.clone(), t)),
+                .None => {}
+            }
+            d = d + 1u64
+        }
+        let at = check_expr(mut inner, ctx.clone(), fr.clone(), mut reqs, arms[idx].1.clone())?
+        let succ = chk_arm_succ(at.clone())
+        let fty = if is_parallel {
+            match at.clone() {
+                .Outcome(t, e) => Ty.Outcome(t, e),
+                other => Ty.Outcome(other, Ty.Fail),
+            }
+        } else {
+            at.clone()
+        }
+        field_tys[idx] = .Some(fty)
+        succs.push((idx, succ))
+        o = o + 1u64
+    }
+    let fields: Vec<(str, Ty)> = Vec.new()
+    let f = 0u64
+    while f < n {
+        match field_tys[f].clone() {
+            .Some(t) => fields.push((arms[f].0.clone(), t)),
+            .None => fields.push((arms[f].0.clone(), Ty.Any)),
+        }
+        f = f + 1u64
+    }
+    Ty.RecAnon(fields)
+}
+
