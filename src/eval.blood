@@ -50,6 +50,9 @@ pub struct Ev {
     pub records: Vec<RecordDecl>
     pub enums: Vec<EnumDecl>
     pub consts: Vec<(str, Value)>
+    pub grants: Vec<str>
+    pub uses: Vec<str>
+    pub host: HostSim
 }
 
 pub fn mk_eval(val: Value, steps: u64) -> Evaluated {
@@ -293,7 +296,7 @@ pub fn make_report(ok: bool, verified: bool, steps: u64, duration_ns: i64, faile
         ("capabilities_used", Value.List(caps)),
         ("failed_step", fs),
     ]
-    Value.Rec { ty: "Report", fields: fields }
+    Value.Rec { ty: "Report".clone(), fields: fields }
 }
 
 pub fn plain_outcome(v: Value) -> Value {
@@ -331,7 +334,7 @@ pub fn to_failure(v: Value) -> Value {
         other => {
             let s = show(other)
             mk_fail("Internal", s, false)
-        }
+        },
     }
 }
 
