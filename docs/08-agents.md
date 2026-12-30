@@ -192,12 +192,51 @@ resolver_worker.stop(grace: 5s)
 verify ok_reports.len() == 2 else raise Unverified("expected two reports")
 ```
 
-## 8.9 Implementation notes (Blood)
+## 8.9 M5 implementation notes (Blood)
 
-- The agent engine is a Blood module on top of the Tempo scheduler: instances
-  are scheduler-owned task groups; mailboxes are bounded `Channel<T>` from
-  `std.sync`; budgets are enforced by the runtime's step/wall checkers;
-  cancellation uses the scope tree (`std.tasks`).
-- Model providers are separate adapters (M6): a local adapter (for example an
-  OpenAI-compatible local server or llama.cpp binding) and optional remote
-  adapters. None are required for the core runtime or its tests.
+M5 implements the agent subset below in `src/m5.blood`, `src/m5_eval.blood`,
+and `src/m5_disk.blood`; the sections above are the target design where they
+differ.
+
+- **Declarations.** `agent Name { task ...; fn ... }` with optional `purpose`,
+  `uses`, `raises`, and `model` clauses. `messages <type>` parses and checks
+  but mailboxes carry `text` only. A string `model` is recorded; no model
+  provider is called. Helpers are checked under `<agent>.<fn>` but are not
+  callable unqualified from a task body in M5.
+- **Lifecycle.** `Name.start(name: "w1", steps: 200)` creates a `running`
+  instance with its own step budget (0 = unlimited), writes `agents.txt` in
+  the state directory, and returns a handle. `status()` returns the state
+  record; `stop()` sets `stopped`. A stopped (or unknown) instance refuses
+  `send` with `Unavailable`. A stopped instance cannot restart; start a new
+  one. The pure state machine in `src/m5.blood` defines `created`, `running`,
+  `draining`, `stopped`, and `failed` transitions; the runtime exposes
+  `running`/`stopped` through `start`/`stop` and sets `stopped` on budget
+  exhaustion or task failure. There is no drain, wall budget, cancellation,
+  or `ask` API in M5.
+- **Tasks and delegation.** `coord.triage(input)` invokes the `triage` task on
+  the target instance, evaluates it synchronously (so a coordinator can call
+  another agent's task as delegation), charges the instance's step budget
+  after the body, and returns a completed `Task` record (`id`, `state`,
+  `outcome`). The caller reads `.outcome` or passes tasks to aggregation.
+  Exceeding the budget returns `Err(Limit(... budget exhausted ...))` from the
+  task and leaves the instance `stopped`.
+- **Mailbox.** `inst.send(msg)` appends to the FIFO queue
+  `<state_dir>/mailbox-<inst>.txt`; `inst.receive(300ms)` polls up to the
+  positional duration and returns `maybe<text>` (`none` on timeout). The
+  `timeout:` argument label is not accepted because `timeout` is a reserved
+  keyword. `mailbox_post(to, msg)` and `mailbox_take(owner, duration)` are
+  builtin forms on the same queues.
+- **Shared task context.** `ctx_set(key, value)` writes `<state_dir>/context-
+  <run>.txt`; `ctx_get(key)` reads it; notes are shared by all agents in the
+  run.
+- **Aggregation.** `gather(list_of_tasks)` waits for all entries and returns
+  their outcomes in order, propagating an `Err` outcome; `first_ok(...)`
+  returns the first `Ok` outcome or the last `Err`.
+- **State files.** Under `TEMPO_STATE_DIR` (else `TEMPO_MEMORY_DIR`, else
+  `/tmp/tempo-m3-memory`): `agents.txt`, `mailbox-<instance>.txt`,
+  `context-<run>.txt`, and `journal-<run>.txt`. They are plain text written
+  under `Fs.with_lock` on `.state.lock`; inspect with `tempo agent list`,
+  `tempo agent show <name>`, `tempo workflow list`, `tempo workflow show
+  <name>`.
+- **Model providers** remain future work (M6); none are required for core
+  runtime or tests.

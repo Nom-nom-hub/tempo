@@ -58,8 +58,8 @@ are in `12-platform.md`.
 | Execution engine | Values, heap (Blood-managed with no GC cycles; copy-on-write collections), call frames, failure unwinding for `?`/`raise`, `verify` checks, budgets, step accounting | M1 evaluator, M3 bytecode VM |
 | Task scheduler | Structured scopes, dataflow graphs, bounded in-process pool and tool-worker pool, cancellation tokens, joins, deterministic VM mode for tests | M3 |
 | Tool registry | Tool cards, versions, fingerprints, invocation pipeline, worker RPC, schema validation, promotion audit | M4 |
-| Agent engine | Agent declarations/instances, tasks, mailbox channels, shared task context, lifecycle, budgets | M5 |
-| Memory subsystem | Memory declarations, typed kv/table/session stores, TTL, policy checks, backends (memory/file/kv/sqlite), migrations | M3 memory backend; M5 full |
+| Agent engine | Agent declarations/instances, tasks, mailbox channels, shared task context, lifecycle, budgets | M5 done (step budgets, synchronous tasks) |
+| Memory subsystem | Memory declarations, typed kv/table/session stores, TTL, policy checks, backends (memory/file/kv/sqlite), migrations | M3 memory backend; M5 session, migrations, optimistic concurrency; kv/sqlite/remote still planned |
 | Capability engine | Context creation, narrowing, checks at every operation, grants/profiles, audit log | M3 (static rows in M2) |
 | Diagnostics and observability | Spans, execution reports, JSON diagnostics with codes/spans/hints, `tempo trace`, `--report`, audit log | M3 (basic in M1) |
 | Standard library | Pure Tempo modules (text, list, map, json helpers, result helpers, retry, schema) + built-in functions backed by capability RPC | M1 onward |
@@ -314,7 +314,8 @@ All M3 runtime modules are pure Blood in `src/` (`runtime_caps.blood`,
   module-mangled tool names (`m__name`).
 - **MCP**: `tempo serve --mcp` is implemented in `src/m4_disk.blood`
   (`cmd_m4_serve_mcp`), reading stdin to EOF and answering the five tested
-  JSON-RPC methods. Not a streaming server yet; only Linux native was run.
+  JSON-RPC methods. M5 makes it answer each newline-terminated request as it
+  arrives (see M5 notes below); only Linux native was run.
 - **Memory**: table memory evaluation uses the same `HostOps.mem_op` file
   backend with JSON-encoded record values; `TEMPO_MEMORY_DIR` and
   `TEMPO_MEMORY_NS_PREFIX` configure the path/namespace from host env. The
@@ -325,3 +326,56 @@ All M3 runtime modules are pure Blood in `src/` (`runtime_caps.blood`,
 - **Not tested**: Windows/macOS native builds, interactive MCP clients,
   non-GitHub dependency fetch, worker behavior under long-running concurrent
   load.
+
+## M5 implementation notes (2026-12-30)
+
+- **Workflows and journal** (`src/m5.blood`, `src/m5_eval.blood`,
+  `src/m5_disk.blood`, `src/eval_run.blood`): `step <name> { ... }` in a
+  workflow commits a marker to `<state_dir>/journal-<run>.txt`; `tempo run`
+  reloads the journal and skips committed steps, so a killed run resumes from
+  the last committed step. `tempo workflow list` and `tempo workflow show
+  <name>` read the journal (`interrupted` when a run has no `done` marker).
+  State dir is `TEMPO_STATE_DIR`, else `TEMPO_MEMORY_DIR`, else
+  `/tmp/tempo-m3-memory`; run id is `TEMPO_WORKFLOW_RUN` (default `default`).
+- **Agents** (`src/m5.blood`, `src/m5_eval.blood`, `src/m5_disk.blood`):
+  agent instances, lifecycle (`start`/`status`/`stop`), synchronous task
+  calls returning `Task` records, budget accounting with `Limit` stop,
+  `send`/`receive` FIFO mailboxes with timeout, shared context via
+  `ctx_set`/`ctx_get`, `mailbox_post`/`mailbox_take`, and `gather`/`first_ok`
+  aggregation. State files live in the state dir (`agents.txt`, `mailbox-*.txt`,
+  `context-*.txt`) under `Fs.with_lock` on `.state.lock`. `tempo agent list`
+  and `tempo agent show <name>` read the real state.
+- **Durable memory** (`src/memory_lang.blood`): file backend locking via
+  `.memory.lock`, run-scoped session memory (`session_<run>_<ns>`),
+  `version`/`migrate A -> B` forward-recorded migrations (`.meta`,
+  `.migrations` sidecars), `put_if_version`/`version_of` optimistic
+  concurrency with `Conflict` on stale writes or newer stored schemas,
+  `remember`/`forget` aliases, and `E_MIGRATE` static validation.
+  `tempo memory list` and `tempo memory show <namespace>` read the file
+  backend.
+- **MCP live streaming** (`src/m4_disk.blood`): `cmd_m4_serve_mcp` now reads
+  stdin in chunks, buffers partial lines, and answers each complete line
+  immediately; a native test verifies two `ping` replies arrive before stdin
+  closes, and EOF still exits 0.
+- **New builtins and diagnostics**: `gather`, `first_ok`, `ctx_set`, `ctx_get`,
+  `mailbox_post`, `mailbox_take`; diagnostic codes `E_AGENT`, `E_WORKFLOW`,
+  `E_MIGRATE` (each has a failure test).
+- **Tests** (Linux x86_64, Blood 0.0.26): full VM run 155 executed, 155
+  passed, 0 failed, 19 native-only refused; full native run 117 executed, 117
+  passed, 0 failed, 57 VM-fiber tests refused; `-k "m5 unit"` 13/13 on VM;
+  `-k "m5 real"` 5/5 native (workflow/agents/mailbox/memory/budget/stale/
+  policy/inspect, forced kill + resume, migrations + Conflict, live MCP,
+  bench).
+- **Benchmarks** (`tempo m5-bench`, Linux x86_64, AMD Ryzen 7 3800X, 2 vCPUs,
+  Blood 0.0.26, code commit `8fa69b7de656b999e200a371e1640f32be5be4a4`;
+  numbers vary with host load):
+  agent lifecycle start→budget use→status→stop 14.3–20.5 ms/instance,
+  gather + first_ok over 100 tasks 0.46–0.65 ms/op, mailbox send+receive
+  6.0–9.5 ms/message (105–166 messages/sec), file memory put 1.97–10.57 ms
+  and get 2.48–5.46 ms, in-memory backend put 16–21 µs and get 17–22 µs.
+  Detailed table and method are in `docs/13-roadmap.md` M5 status.
+- **Not tested**: Windows/macOS native builds; VM-engine runs use the
+  tree-walk fallback with a stub host (real files, locks, workers, and live
+  streaming need the native build) except for pure unit tests; model
+  providers; drain/cancel/wall budgets; kv/sqlite/remote memory backends;
+  MCP methods other than the five implemented; long-running concurrent load.

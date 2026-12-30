@@ -313,16 +313,17 @@ prints. It is generated from the declaration; it cannot drift from the code.
   runtime. `github:owner/repo@tag` dependencies are fetched with `git clone -q
   --depth 1 --branch <tag>` into `.tempo/pkg-cache/<dep>/<tag>` and listed in
   `tempo.lock` with their files excluding `.tempo`.
-- **MCP.** `tempo serve --mcp` reads all stdin lines, then answers JSON-RPC 2.0
-  requests in order and writes one JSON line per request: `initialize` returns
+- **MCP.** `tempo serve --mcp` reads stdin incrementally (M5, see
+  `docs/11-runtime.md`), answers each JSON-RPC 2.0 line as soon as its newline
+  arrives, and writes one JSON line per request: `initialize` returns
   protocolVersion `2025-06-18` plus `tools` capability; `notifications/
   initialized` has no reply; `ping` returns `{}`; `tools/list` returns active
   registry tools with `name`, `description`, `x-version`, `x-fingerprint`, and
   `inputSchema`; `tools/call` runs `m4_pipeline_call` with caller grants defaulting
   to the tool's uses and returns MCP `content: [{type:"text",text:...}]` and
   `isError` on failure. Unknown methods return JSON-RPC error `-32601`.
-  Limitations: answers are buffered until stdin EOF (not interactive streaming),
-  and only these methods are implemented/tested.
+  Live streaming was added in M5: a request is answered before stdin closes;
+  only these methods are implemented/tested.
 - **MCP and tool tests.** `src/m4_tests.blood` covers JSON parse/dump, schema
   input/output validation, registry versions/fingerprints/conflicts/activation,
   encode/decode, cards, grants, MCP builders, and diagnostic mapping;

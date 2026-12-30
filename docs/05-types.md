@@ -267,3 +267,18 @@ Still open in M2 (also see docs/03-grammar.md §3.6): `fn(...)` and
 types, and user-defined constraints are not implemented. `uint` and `bytes`
 are still carried as `int` and `text`. Named records and enums are nominal;
 anonymous records are structural.
+
+## 5.12 M5 implementation notes
+
+- `Agent.start(...)` and task-call results are typed as `any` by the checker
+  in M5 (the runtime returns a record handle / `Task` record); `Agent<...>`
+  type syntax remains rejected with `E_REF`/`E_UNSUPPORTED`. Agent task
+  arguments and returns are still checked against the task declaration.
+- `gather` and `first_ok` accept a `list` of `Task` records or `Outcome`
+  values and are typed `any`; the runtime returns `list<Outcome<...>>` and
+  `Outcome<...>` respectively.
+- Memory methods gained `put_if_version(value, version: int) -> Outcome<unit,
+  Failure>`, `version_of(key) -> int`, and session aliases `remember` /
+  `forget`; `put_if_version` returns an `Outcome`, not a `bool`. Access
+  policies are checked on every call with caller identity `main`.
+- `E_AGENT`, `E_WORKFLOW`, and `E_MIGRATE` are the new diagnostic codes.
