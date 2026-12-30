@@ -276,3 +276,43 @@ output only on success. `tempo run` exits 0 on success, 1 on an unhandled
 failure, 2 on usage or parse errors, 3 when the entry capability set does not
 cover what the program requires (`Denied`), and 4 on a whole-run budget or
 deadline exit.
+
+## 4.13 M1 implementation notes
+
+- **`??` catches raised failures.** `half(3) ?? -1` returns `-1` when the
+  call fails (for example its `requires` is false), in addition to replacing
+  `err` and `none` values. `?` unwraps `ok`/`some`; in a function whose return
+  type is `Outcome` it returns `err(e)`, in a function returning `maybe` it
+  returns `none`, elsewhere it raises, and `sequence` turns it into `err`.
+- **`x is err(Kind)` tests without propagating.** When the left side is a
+  call that raises, the failure is matched against the pattern instead of
+  escaping (`may_fail(false) is err(Timeout)` is `true` only for a `Timeout`).
+- **`all` M1 semantics.** All arms run to completion (no fail-fast
+  cancellation yet); after join, the first failing arm in declaration order is
+  raised. `parallel` limits workers with `limit:` (`limit < 1` is a `Usage`
+  failure) and flushes arm output in declaration order. `race` takes any
+  number of named or unnamed arms, returns the first result, and cancels and
+  joins the rest. `timeout` returns `err(Timeout)` at the deadline; body
+  output is flushed only on success.
+- **Tool pipeline (inline in M1).** Tools run in the caller's evaluator, not
+  in a worker. `requires` failure gives `err(PreconditionFailed)` with
+  `report.verified == false` and `failed_step == some("requires")`; a body
+  failure gives `err(kind(message))` with `report.verified == true`; an
+  `ensures` failure gives `err(Unverified)` with `failed_step ==
+  some("ensures")`. A raised failure kind without a message prints as
+  `Kind`, with a message as `Kind(message)`.
+- **Reports.** `verified` and tools fill `ok`, `verified`, `steps`,
+  `duration`, and `failed_step` (`none` or `some(name)`); `trace`, `checks`,
+  and `capabilities_used` are empty lists in M1. A failed result is
+  `verified == false` when its kind is `Unverified` or `PreconditionFailed`,
+  and `verified == true` for other kinds (for example `ToolError`).
+- **Unhandled failures.** Output printed before the failure is kept
+  (`RunReport.output`), and the error is reported as `Kind: message` at the
+  raise site. Values raised that are not failures become `Internal`.
+- **Exit codes in M1.** 0 success, 1 unhandled failure or failing tests, 2
+  usage, parse, or check error. Codes 3 and 4 from section 4.12 are not used
+  yet.
+- **Display.** Text prints unquoted; durations print as the largest unit that
+  is exact (`2500ms` for `2s + 500ms`, `30d` for 30 days); floats print with
+  a decimal part (`3.0`); empty maps print `map { }` and empty anonymous
+  records print `{ }`.
