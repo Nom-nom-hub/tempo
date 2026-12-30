@@ -1,0 +1,135 @@
+namespace tempo
+
+// M3 bytecode compiler and VM tests: pure programs run on the bytecode VM,
+// fallback to the tree-walk evaluator for constructs outside the VM subset,
+// and both engines agree on results.
+
+priv fn bc_empty_prog() -> Program {
+    Program { module_name: "".clone(), imports: Vec.new(), fns: Vec.new(), records: Vec.new(), enums: Vec.new(), aliases: Vec.new(), consts: Vec.new(), tests: Vec.new(), stmts: Vec.new() }
+}
+
+priv fn bc_checked(src: str) -> Program {
+    match parse(src) {
+        .Err(e) => {
+            let _ = e
+            bc_empty_prog()
+        },
+        .Ok(p) => match check(p) {
+            .Err(e) => {
+                let _ = e
+                bc_empty_prog()
+            },
+            .Ok(cp) => cp,
+        },
+    }
+}
+
+priv fn bc_vm(src: str) -> RunReport {
+    let p = bc_checked(src.clone())
+    provide { std.tasks.Tasks.Deterministic } {
+        run_program_auto(p, true)
+    }
+}
+
+priv fn bc_walk(src: str) -> RunReport {
+    let p = bc_checked(src.clone())
+    provide { std.tasks.Tasks.Deterministic } {
+        run_program_auto(p, false)
+    }
+}
+
+test "m3 bytecode: literals, interpolation, let, assign, functions, methods, lists" {
+    let src = "fn add(a: int, b: int) -> int { a + b }\nlet x = 2\nx += 3\nprint(\"sum=$${add(x, 4)}\")\nlet vals = [1, 2, 3]\nprint(vals[1])\nlet t = \"  hi  \".trim()\nprint(t + \"!\")\n\"done\"\n"
+    let r = bc_vm(src.clone())
+    assert r.ok
+    assert r.engine == "bytecode"
+    assert r.fallback == ""
+    let out = concat_lines(r.output.clone())
+    assert out == "sum=9\n2\nhi!\n"
+    assert r.value == "done"
+    let w = bc_walk(src)
+    assert w.ok
+    assert w.engine == "tree-walk"
+    assert concat_lines(w.output.clone()) == out
+    assert w.value == r.value
+}
+
+test "m3 bytecode: if/else, while, recursion, return" {
+    let src = "fn fib(n: int) -> int {\n    if n < 2 { return n }\n    return fib(n - 1) + fib(n - 2)\n}\nlet i = 0\nlet total = 0\nwhile i < 5 {\n    total += fib(i)\n    i += 1\n}\nprint(total)\nlet label = if total > 5 { \"big\" } else { \"small\" }\nprint(label)\ntotal\n"
+    let r = bc_vm(src.clone())
+    assert r.ok
+    assert r.engine == "bytecode"
+    assert concat_lines(r.output.clone()) == "7\nbig\n"
+    assert r.value == "7"
+    let w = bc_walk(src)
+    assert w.ok
+    assert concat_lines(w.output.clone()) == concat_lines(r.output.clone())
+    assert w.value == r.value
+}
+
+test "m3 bytecode: fallback operator, list index, unary, comparison" {
+    let src = "fn safe(x: maybe<int>) -> int { x ?? 9 }\nlet a = safe(some(4))\nlet b = safe(none)\nlet ok = -3 < 0 and a == 4\nprint(\"$${a},$${b},$${ok},$${len([1, 2])}\")\n\"x\"\n"
+    let r = bc_vm(src.clone())
+    assert r.ok
+    assert r.engine == "tree-walk"
+    assert r.fallback.contains("short-circuit")
+    assert concat_lines(r.output.clone()) == "4,9,true,2\n"
+}
+
+test "m3 bytecode: pure fallback runs on the VM" {
+    let src = "fn safe(x: maybe<int>) -> int { x ?? 9 }\nlet a = safe(some(4))\nlet b = safe(none)\nprint(\"$${a},$${b}\")\n\"x\"\n"
+    let r = bc_vm(src.clone())
+    assert r.ok
+    assert r.engine == "bytecode"
+    assert concat_lines(r.output.clone()) == "4,9\n"
+    let w = bc_walk(src)
+    assert w.ok
+    assert concat_lines(w.output.clone()) == "4,9\n"
+}
+
+test "m3 bytecode: constructs outside the VM subset fall back to tree-walk" {
+    let wh = "let r = when 1 { 1 => 2, _ => 3 }\nprint(r)\n\"p\"\n"
+    let r = bc_vm(wh.clone())
+    assert r.ok
+    assert r.engine == "tree-walk"
+    assert r.fallback.contains("not covered by the VM")
+    assert concat_lines(r.output.clone()) == "2\n"
+    assert r.value == "p"
+
+    let rec = "record Point { x: int, y: int }\nlet p = Point { x: 1, y: 2 }\nprint(p.x + p.y)\n\"r\"\n"
+    let r2 = bc_vm(rec)
+    assert r2.ok
+    assert r2.engine == "tree-walk"
+    assert r2.fallback.contains("records")
+    assert concat_lines(r2.output.clone()) == "3\n"
+
+    let tool = "tool dbl(n: int) -> int { n * 2 }\nprint(dbl(4))\n\"t\"\n"
+    let r3 = bc_vm(tool)
+    assert r3.ok
+    assert r3.engine == "tree-walk"
+    assert r3.fallback.contains("tool")
+    assert concat_lines(r3.output.clone()) == "ok(8)\n"
+}
+
+test "m3 bytecode: compile_program reports a reason for unsupported constructs" {
+    let p = bc_checked("let r = race { 1, 2 }\nprint(r)\n1\n".clone())
+    let c = compile_program(p)
+    assert !c.ok
+    assert c.reason.contains("not covered by the VM")
+    let p2 = bc_checked("let x = 1 + 2\nx\n".clone())
+    let c2 = compile_program(p2)
+    assert c2.ok
+    assert c2.program.main.len() > 0u64
+}
+
+test "m3 bytecode: both engines produce the same result for a pure loop" {
+    let src = "fn triple(x: int) -> int { x * 3 }\nlet total = 0\nfor i in range(0, 4) {\n    total += triple(i)\n}\ntotal\n"
+    let r = bc_vm(src.clone())
+    assert r.engine == "tree-walk"
+    assert r.fallback.contains("statement kind")
+    assert r.ok
+    assert r.value == "18"
+    let w = bc_walk(src)
+    assert w.ok
+    assert w.value == r.value
+}

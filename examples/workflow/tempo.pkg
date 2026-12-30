@@ -1,0 +1,13 @@
+Package {
+    name: "workflow"
+    version: "0.1.0"
+    entry: "src/main.tempo"
+    dependencies: []
+    enabled_tools: ["read_guide", "fetch_status", "run_echo", "slow_call"]
+    grants: [
+        "fs.read(\"docs/**\")",
+        "net.get(\"api.example.test:443\")",
+        "process.spawn(\"/bin/echo\")",
+        "clock.now",
+    ]
+}
