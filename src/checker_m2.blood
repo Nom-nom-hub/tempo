@@ -1,0 +1,858 @@
+namespace tempo
+
+// Tempo M2 static checking helpers: capability rows, raises rows, generics and
+// built-in constraints, error types, parallel dependency graphs, and name scans.
+
+// ---------------------------------------------------------------------------
+// Context builders
+// ---------------------------------------------------------------------------
+
+pub fn chk_mk_ctx(
+    fns: Vec<FnDecl>,
+    records: Vec<RecordDecl>,
+    enums: Vec<EnumDecl>,
+    aliases: Vec<AliasDecl>,
+    consts: Vec<(str, Ty)>,
+    grants: Vec<str>,
+    enforce_grants: bool,
+    generic_reqs: Vec<ChkGenReq>,
+) -> Ctx {
+    Ctx {
+        fns: fns.clone(),
+        records: records.clone(),
+        enums: enums.clone(),
+        aliases: aliases.clone(),
+        consts: consts.clone(),
+        grants: grants.clone(),
+        enforce_grants: enforce_grants,
+        tparams: Vec.new(),
+        generic_reqs: generic_reqs.clone(),
+        cur_fn: "",
+        cur_kind: "",
+        cur_uses: Vec.new(),
+        cur_raises: ChkRaises.NoneR,
+        handled: false,
+    }
+}
+
+pub fn chk_ctx_base(ctx: Ctx) -> Ctx {
+    Ctx {
+        fns: ctx.fns.clone(),
+        records: ctx.records.clone(),
+        enums: ctx.enums.clone(),
+        aliases: ctx.aliases.clone(),
+        consts: ctx.consts.clone(),
+        grants: ctx.grants.clone(),
+        enforce_grants: ctx.enforce_grants,
+        tparams: Vec.new(),
+        generic_reqs: ctx.generic_reqs.clone(),
+        cur_fn: "",
+        cur_kind: "",
+        cur_uses: Vec.new(),
+        cur_raises: ChkRaises.NoneR,
+        handled: false,
+    }
+}
+
+pub fn chk_ctx_tparams(ctx: Ctx, tparams: Vec<str>) -> Ctx {
+    Ctx {
+        fns: ctx.fns.clone(),
+        records: ctx.records.clone(),
+        enums: ctx.enums.clone(),
+        aliases: ctx.aliases.clone(),
+        consts: ctx.consts.clone(),
+        grants: ctx.grants.clone(),
+        enforce_grants: ctx.enforce_grants,
+        tparams: tparams.clone(),
+        generic_reqs: ctx.generic_reqs.clone(),
+        cur_fn: "",
+        cur_kind: "",
+        cur_uses: Vec.new(),
+        cur_raises: ChkRaises.NoneR,
+        handled: false,
+    }
+}
+
+pub fn chk_ctx_handled(ctx: Ctx) -> Ctx {
+    Ctx {
+        fns: ctx.fns.clone(),
+        records: ctx.records.clone(),
+        enums: ctx.enums.clone(),
+        aliases: ctx.aliases.clone(),
+        consts: ctx.consts.clone(),
+        grants: ctx.grants.clone(),
+        enforce_grants: ctx.enforce_grants,
+        tparams: ctx.tparams.clone(),
+        generic_reqs: ctx.generic_reqs.clone(),
+        cur_fn: ctx.cur_fn.clone(),
+        cur_kind: ctx.cur_kind.clone(),
+        cur_uses: ctx.cur_uses.clone(),
+        cur_raises: ctx.cur_raises.clone(),
+        handled: true,
+    }
+}
+
+pub fn chk_ctx_for_fn(ctx: Ctx, d: FnDecl) -> Ctx fails { Raised } {
+    let rr = chk_raises_of(ctx.clone(), d.clone())?
+    Ctx {
+        fns: ctx.fns.clone(),
+        records: ctx.records.clone(),
+        enums: ctx.enums.clone(),
+        aliases: ctx.aliases.clone(),
+        consts: ctx.consts.clone(),
+        grants: ctx.grants.clone(),
+        enforce_grants: ctx.enforce_grants,
+        tparams: d.type_params.clone(),
+        generic_reqs: ctx.generic_reqs.clone(),
+        cur_fn: d.name.clone(),
+        cur_kind: d.kind.clone(),
+        cur_uses: d.uses.clone(),
+        cur_raises: rr,
+        handled: false,
+    }
+}
+
+pub fn chk_ctx_for_test(ctx: Ctx, label: str, uses: Vec<str>) -> Ctx {
+    Ctx {
+        fns: ctx.fns.clone(),
+        records: ctx.records.clone(),
+        enums: ctx.enums.clone(),
+        aliases: ctx.aliases.clone(),
+        consts: ctx.consts.clone(),
+        grants: ctx.grants.clone(),
+        enforce_grants: ctx.enforce_grants,
+        tparams: Vec.new(),
+        generic_reqs: ctx.generic_reqs.clone(),
+        cur_fn: label.clone(),
+        cur_kind: "test".clone(),
+        cur_uses: uses.clone(),
+        cur_raises: ChkRaises.NoneR,
+        handled: false,
+    }
+}
+
+pub fn chk_ctx_top(ctx: Ctx) -> Ctx {
+    let row: Vec<str> = Vec.new()
+    if ctx.enforce_grants {
+        let g = ctx.grants.clone()
+        let i = 0u64
+        while i < g.len() {
+            row.push(g[i].clone())
+            i = i + 1u64
+        }
+    }
+    Ctx {
+        fns: ctx.fns.clone(),
+        records: ctx.records.clone(),
+        enums: ctx.enums.clone(),
+        aliases: ctx.aliases.clone(),
+        consts: ctx.consts.clone(),
+        grants: ctx.grants.clone(),
+        enforce_grants: ctx.enforce_grants,
+        tparams: Vec.new(),
+        generic_reqs: ctx.generic_reqs.clone(),
+        cur_fn: "",
+        cur_kind: "top".clone(),
+        cur_uses: row,
+        cur_raises: ChkRaises.NoneR,
+        handled: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capability strings and rows
+// ---------------------------------------------------------------------------
+
+pub fn chk_cap_atom(cap: str) -> str {
+    let n = cap.len()
+    let i = 0u64
+    let cut = n
+    let done = false
+    while i < n && !done {
+        let b = cap.byte(i)
+        if b == 40u8 || b == 32u8 || b == 9u8 {
+            cut = i
+            done = true
+        } else {
+            i = i + 1u64
+        }
+    }
+    cap[0u64..cut].clone()
+}
+
+pub fn chk_cap_filters(cap: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = cap.len()
+    let i = 0u64
+    let inq = false
+    let start = 0u64
+    while i < n {
+        let b = cap.byte(i)
+        if inq {
+            if b == 34u8 {
+                out.push(cap[start..i].clone())
+                inq = false
+            }
+        } else {
+            if b == 34u8 {
+                inq = true
+                start = i + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn chk_filter_covers(g: str, n: str) -> bool {
+    if g == n {
+        return true
+    }
+    let gl = g.len()
+    if gl >= 2u64 && g.byte(gl - 1u64) == 42u8 && g.byte(gl - 2u64) == 42u8 {
+        let pre = g[0u64..gl - 2u64].clone()
+        if pre.len() == 0u64 {
+            return true
+        }
+        return n.starts_with(pre)
+    }
+    false
+}
+
+pub fn chk_cap_covers(grant: str, need: str) -> bool {
+    let ga = chk_cap_atom(grant.clone())
+    let na = chk_cap_atom(need.clone())
+    if ga != na {
+        return false
+    }
+    let nf = chk_cap_filters(need.clone())
+    if nf.len() == 0u64 {
+        return true
+    }
+    let gf = chk_cap_filters(grant.clone())
+    if gf.len() == 0u64 {
+        return true
+    }
+    let i = 0u64
+    while i < nf.len() {
+        let need_f = nf[i].clone()
+        let ok = false
+        let j = 0u64
+        while j < gf.len() {
+            if chk_filter_covers(gf[j].clone(), need_f.clone()) {
+                ok = true
+            }
+            j = j + 1u64
+        }
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn chk_row_covers(row: Vec<str>, need: str) -> bool {
+    let i = 0u64
+    while i < row.len() {
+        if chk_cap_covers(row[i].clone(), need.clone()) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn chk_uses_valid(who: str, uses: Vec<str>, line: u64, col: u64) -> () fails { Raised } {
+    let i = 0u64
+    while i < uses.len() {
+        let cap = uses[i].clone()
+        let atom = chk_cap_atom(cap.clone())
+        if atom.starts_with("memory.") {
+            let fs = chk_cap_filters(cap.clone())
+            let store = if fs.len() > 0u64 { fs[0u64].clone() } else { atom.clone() }
+            fail cerr("E_REF", "unknown memory '${store}' (memory declarations arrive in M3)", line, col)
+        }
+        if atom.starts_with("agent.") {
+            let fs = chk_cap_filters(cap.clone())
+            let an = if fs.len() > 0u64 { fs[0u64].clone() } else { atom.clone() }
+            fail cerr("E_REF", "unknown agent '${an}' (agent declarations arrive in M5)", line, col)
+        }
+        let _ = who
+        i = i + 1u64
+    }
+}
+
+pub fn chk_call_uses(ctx: Ctx, d: FnDecl, line: u64, col: u64) -> () fails { Raised } {
+    let i = 0u64
+    while i < d.uses.len() {
+        let cap = d.uses[i].clone()
+        if !chk_row_covers(ctx.cur_uses.clone(), cap.clone()) {
+            let who = if ctx.cur_fn == "" { "top-level code".clone() } else { "'${ctx.cur_fn}'".clone() }
+            fail cerr("E_CAP", "${who} cannot call '${d.name}': missing capability '${cap}' in its uses row", line, col)
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn chk_grants_check(ctx: Ctx, d: FnDecl) -> () fails { Raised } {
+    if !ctx.enforce_grants {
+        return ()
+    }
+    let i = 0u64
+    while i < d.uses.len() {
+        let cap = d.uses[i].clone()
+        if !chk_row_covers(ctx.grants.clone(), cap.clone()) {
+            fail cerr("E_CAP", "declaration '${d.name}' uses '${cap}' which the package does not grant", d.line, d.col)
+        }
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raises rows
+// ---------------------------------------------------------------------------
+
+pub fn chk_raises_str(r: ChkRaises) -> str {
+    match r {
+        .NoneR => "never".clone(),
+        .KindR(k) => k.clone(),
+        .ErrR(t) => ty_str(t),
+    }
+}
+
+pub fn chk_raises_ty(r: ChkRaises) -> Ty {
+    match r.clone() {
+        .NoneR => Ty.Unit,
+        .KindR(_) => Ty.Fail,
+        .ErrR(t) => t.clone(),
+    }
+}
+
+pub fn chk_raises_covers(caller: ChkRaises, callee: ChkRaises) -> bool {
+    match callee.clone() {
+        .NoneR => true,
+        .KindR(ck) => match caller.clone() {
+            .NoneR => false,
+            .KindR(k) => k == ck || k == "Failure",
+            .ErrR(_) => false,
+        },
+        .ErrR(ct) => match caller.clone() {
+            .ErrR(pt) => compat(ct, pt) || compat(pt, ct),
+            _ => false,
+        },
+    }
+}
+
+pub fn chk_raises_of(ctx: Ctx, d: FnDecl) -> ChkRaises fails { Raised } {
+    if d.raises_never {
+        return ChkRaises.NoneR
+    }
+    match d.raises.clone() {
+        .None => ChkRaises.NoneR,
+        .Some(te) => match te {
+            .Named { name, args, line, col } => {
+                if is_error_kind(name.clone()) {
+                    if args.len() > 0u64 {
+                        fail cerr("E_TYPE", "error kind '${name}' takes no type arguments", line, col)
+                    }
+                    return ChkRaises.KindR(name.clone())
+                }
+                let ctx_d = chk_ctx_tparams(ctx.clone(), d.type_params.clone())
+                let t = resolve_type(ctx_d, TypeExpr.Named { name: name.clone(), args: args.clone(), line: line, col: col }, 0u64)?
+                match t.clone() {
+                    .Enum(_) => {
+                        chk_valid_error_type(ctx.clone(), t.clone(), line, col)?
+                        return ChkRaises.ErrR(t)
+                    }
+                    .App(_, _) => {
+                        chk_valid_error_type(ctx.clone(), t.clone(), line, col)?
+                        return ChkRaises.ErrR(t)
+                    }
+                    .RecNamed(_) => {
+                        chk_valid_error_type(ctx.clone(), t.clone(), line, col)?
+                        return ChkRaises.ErrR(t)
+                    }
+                    other => {
+                        let ts = ty_str(other)
+                        fail cerr("E_OUTCOME", "raises type '${name}' is not a valid error type (${ts}); use Failure, an error kind, or a value-only enum or record", line, col)
+                    }
+                }
+            },
+            other => {
+                let ctx_d = chk_ctx_tparams(ctx.clone(), d.type_params.clone())
+                let t = resolve_type(ctx_d, other, 0u64)?
+                chk_valid_error_type(ctx.clone(), t.clone(), d.line, d.col)?
+                ChkRaises.ErrR(t)
+            },
+        },
+    }
+}
+
+pub fn chk_outcome_err_covers(et: Ty, ct: Ty) -> bool {
+    match et.clone() {
+        .Fail => match ct.clone() {
+            .Fail => true,
+            _ => false,
+        },
+        .Any => true,
+        other => compat(ct.clone(), other.clone()) || compat(other, ct),
+    }
+}
+
+pub fn chk_raises_covered_by_ctx(ctx: Ctx, callee: ChkRaises, fr: Frame) -> bool {
+    if ctx.handled {
+        return true
+    }
+    if ctx.cur_kind == "" || ctx.cur_kind == "top" || ctx.cur_kind == "test" {
+        return true
+    }
+    if chk_raises_covers(ctx.cur_raises.clone(), callee.clone()) {
+        return true
+    }
+    if fr.has_ret {
+        match fr.ret.clone() {
+            .Outcome(_, et) => {
+                return chk_outcome_err_covers(et, chk_raises_ty(callee))
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn chk_call_raises(ctx: Ctx, fr: Frame, d: FnDecl, line: u64, col: u64) -> () fails { Raised } {
+    if d.kind == "tool" || ctx.handled {
+        return ()
+    }
+    let cr = chk_raises_of(ctx.clone(), d.clone())?
+    match cr.clone() {
+        .NoneR => {}
+        _ => {
+            if !chk_raises_covered_by_ctx(ctx.clone(), cr.clone(), fr.clone()) {
+                let want = chk_raises_str(cr.clone())
+                fail cerr("E_RAISE", "call to '${d.name}' can raise ${want} but '${ctx.cur_fn}' does not cover ${want} in its raises row", line, col)
+            }
+        },
+    }
+}
+
+pub fn chk_try_cover(ctx: Ctx, fr: Frame, cr: ChkRaises, line: u64, col: u64) -> () fails { Raised } {
+    if ctx.cur_kind == "" || ctx.cur_kind == "top" || ctx.cur_kind == "test" {
+        return ()
+    }
+    if chk_raises_covers(ctx.cur_raises.clone(), cr.clone()) {
+        return ()
+    }
+    if fr.has_ret {
+        match fr.ret.clone() {
+            .Outcome(_, et) => {
+                if chk_outcome_err_covers(et, chk_raises_ty(cr.clone())) {
+                    return ()
+                }
+            },
+            _ => {}
+        }
+    }
+    let want = chk_raises_str(cr.clone())
+    fail cerr("E_RAISE", "'?' can raise ${want} but '${ctx.cur_fn}' does not declare raises ${want} or return an Outcome with that error", line, col)
+}
+
+pub fn chk_call_raises_of_expr(ctx: Ctx, e: Expr) -> ChkRaises fails { Raised } {
+    match e {
+        .Call { callee, .. } => match callee {
+            .Ident { name, .. } => match ctx_fn(ctx.clone(), name) {
+                .Some(d) => {
+                    if d.kind == "tool" {
+                        return ChkRaises.NoneR
+                    }
+                    chk_raises_of(ctx, d)?
+                },
+                .None => ChkRaises.NoneR,
+            },
+            _ => ChkRaises.NoneR,
+        },
+        _ => ChkRaises.NoneR,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error types and Outcome rules
+// ---------------------------------------------------------------------------
+
+pub fn chk_value_only(ctx: Ctx, t: Ty, depth: u64) -> bool {
+    if depth > 12u64 {
+        return false
+    }
+    match t.clone() {
+        .Bool => true,
+        .Int => true,
+        .Float => true,
+        .Dur => true,
+        .Text => true,
+        .Unit => true,
+        .Fail => true,
+        .Any => true,
+        .Param(_) => true,
+        .Maybe(x) => chk_value_only(ctx, x, depth + 1u64),
+        .List(x) => chk_value_only(ctx, x, depth + 1u64),
+        .Map(k, v) => chk_value_only(ctx.clone(), k, depth + 1u64) && chk_value_only(ctx, v, depth + 1u64),
+        .Enum(_) => chk_enum_or_record_value_only(ctx, t.clone(), depth + 1u64),
+        .App(_, _) => chk_enum_or_record_value_only(ctx, t.clone(), depth + 1u64),
+        .RecNamed(_) => chk_enum_or_record_value_only(ctx, t.clone(), depth + 1u64),
+        .RecAnon(fs) => {
+            let ok = true
+            let i = 0u64
+            while i < fs.len() {
+                if !chk_value_only(ctx.clone(), fs[i].1.clone(), depth + 1u64) {
+                    ok = false
+                }
+                i = i + 1u64
+            }
+            ok
+        },
+        _ => false,
+    }
+}
+
+pub fn chk_enum_or_record_value_only(ctx: Ctx, t: Ty, depth: u64) -> bool {
+    match t.clone() {
+        .Enum(name) => {
+            match ctx_enum(ctx.clone(), name.clone()) {
+                .Some(d) => {
+                    if d.type_params.len() > 0u64 {
+                        return false
+                    }
+                    let i = 0u64
+                    while i < d.cases.len() {
+                        let c = d.cases[i].clone()
+                        let cr: Result<(Vec<(str, Ty)>, Vec<Ty>), Raised> = try enum_case_ty(ctx.clone(), name.clone(), c, 0u64, 0u64)
+                        match cr {
+                            .Ok(pair) => {
+                                let named = pair.0
+                                let pos = pair.1
+                                let j = 0u64
+                                while j < pos.len() {
+                                    if !chk_value_only(ctx.clone(), pos[j].clone(), depth + 1u64) {
+                                        return false
+                                    }
+                                    j = j + 1u64
+                                }
+                                let k = 0u64
+                                while k < named.len() {
+                                    if !chk_value_only(ctx.clone(), named[k].1.clone(), depth + 1u64) {
+                                        return false
+                                    }
+                                    k = k + 1u64
+                                }
+                            },
+                            .Err(_) => return false,
+                        }
+                        i = i + 1u64
+                    }
+                    true
+                },
+                .None => false,
+            }
+        },
+        .App(name, args) => {
+            match ctx_enum(ctx.clone(), name.clone()) {
+                .Some(d) => {
+                    let i = 0u64
+                    while i < d.cases.len() {
+                        let c = d.cases[i].clone()
+                        let cr: Result<(Vec<(str, Ty)>, Vec<Ty>), Raised> = try chk_enum_case_tys(ctx.clone(), name.clone(), args.clone(), c, 0u64, 0u64)
+                        match cr {
+                            .Ok(pair) => {
+                                let named = pair.0
+                                let pos = pair.1
+                                let j = 0u64
+                                while j < pos.len() {
+                                    if !chk_value_only(ctx.clone(), pos[j].clone(), depth + 1u64) {
+                                        return false
+                                    }
+                                    j = j + 1u64
+                                }
+                                let k = 0u64
+                                while k < named.len() {
+                                    if !chk_value_only(ctx.clone(), named[k].1.clone(), depth + 1u64) {
+                                        return false
+                                    }
+                                    k = k + 1u64
+                                }
+                            },
+                            .Err(_) => return false,
+                        }
+                        i = i + 1u64
+                    }
+                    true
+                },
+                .None => match chk_record_fields_app(ctx.clone(), name.clone(), args.clone(), 0u64, 0u64) {
+                    .Ok(fs) => {
+                        let i = 0u64
+                        while i < fs.len() {
+                            if !chk_value_only(ctx.clone(), fs[i].1.clone(), depth + 1u64) {
+                                return false
+                            }
+                            i = i + 1u64
+                        }
+                        true
+                    },
+                    .Err(_) => false,
+                },
+            }
+        },
+        .RecNamed(name) => {
+            match ctx_record(ctx.clone(), name.clone()) {
+                .Some(d) => {
+                    if d.type_params.len() > 0u64 {
+                        return false
+                    }
+                    let i = 0u64
+                    while i < d.fields.len() {
+                        let ft: Result<Ty, Raised> = try resolve_type(ctx.clone(), d.fields[i].ty.clone(), 0u64)
+                        match ft {
+                            .Ok(t2) => {
+                                if !chk_value_only(ctx.clone(), t2, depth + 1u64) {
+                                    return false
+                                }
+                            },
+                            .Err(_) => return false,
+                        }
+                        i = i + 1u64
+                    }
+                    true
+                },
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Like chk_value_only but returns a plain bool and reports detail via E_OUTCOME.
+pub fn chk_valid_error_type(ctx: Ctx, t: Ty, line: u64, col: u64) -> () fails { Raised } {
+    let shape = match t.clone() {
+        .Fail => true,
+        .Any => true,
+        .Enum(_) => true,
+        .RecNamed(_) => true,
+        .App(_, _) => true,
+        .RecAnon(_) => true,
+        .Param(_) => true,
+        _ => false,
+    }
+    if !shape {
+        let ts = ty_str(t)
+        fail cerr("E_OUTCOME", "Outcome error type '${ts}' must be Failure, an error kind, or a value-only record or enum", line, col)
+    }
+    if !chk_value_only(ctx.clone(), t.clone(), 0u64) {
+        let ts = ty_str(t)
+        fail cerr("E_OUTCOME", "error type '${ts}' may contain only value fields and text", line, col)
+    }
+}
+
+pub fn chk_contains_outcome(ctx: Ctx, t: Ty, depth: u64) -> bool {
+    if depth > 10u64 {
+        return false
+    }
+    match t.clone() {
+        .Outcome(_, _) => true,
+        .Maybe(x) => chk_contains_outcome(ctx, x, depth + 1u64),
+        .List(x) => chk_contains_outcome(ctx, x, depth + 1u64),
+        .Map(k, v) => chk_contains_outcome(ctx.clone(), k, depth + 1u64) || chk_contains_outcome(ctx, v, depth + 1u64),
+        .RecAnon(fs) => {
+            let i = 0u64
+            while i < fs.len() {
+                if chk_contains_outcome(ctx.clone(), fs[i].1.clone(), depth + 1u64) {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        },
+        .RecNamed(name) => match ctx_record(ctx.clone(), name) {
+            .Some(d) => {
+                let i = 0u64
+                while i < d.fields.len() {
+                    let ft: Result<Ty, Raised> = try resolve_type(ctx.clone(), d.fields[i].ty.clone(), 0u64)
+                    match ft {
+                        .Ok(t2) => {
+                            if chk_contains_outcome(ctx.clone(), t2, depth + 1u64) {
+                                return true
+                            }
+                        },
+                        .Err(_) => {}
+                    }
+                    i = i + 1u64
+                }
+                false
+            },
+            .None => false,
+        },
+        .App(name, args) => match ctx_record(ctx.clone(), name.clone()) {
+            .Some(_) => match chk_record_fields_app(ctx.clone(), name, args, 0u64, 0u64) {
+                .Ok(fs) => {
+                    let i = 0u64
+                    while i < fs.len() {
+                        if chk_contains_outcome(ctx.clone(), fs[i].1.clone(), depth + 1u64) {
+                            return true
+                        }
+                        i = i + 1u64
+                    }
+                    false
+                },
+                .Err(_) => false,
+            },
+            .None => match ctx_enum(ctx.clone(), name.clone()) {
+                .Some(d) => {
+                    let i = 0u64
+                    while i < d.cases.len() {
+                        let c = d.cases[i].clone()
+                        let cr: Result<(Vec<(str, Ty)>, Vec<Ty>), Raised> = try chk_enum_case_tys(ctx.clone(), name.clone(), args.clone(), c, 0u64, 0u64)
+                        match cr {
+                            .Ok(pair) => {
+                                let named = pair.0
+                                let pos = pair.1
+                                let j = 0u64
+                                while j < pos.len() {
+                                    if chk_contains_outcome(ctx.clone(), pos[j].clone(), depth + 1u64) {
+                                        return true
+                                    }
+                                    j = j + 1u64
+                                }
+                                let k = 0u64
+                                while k < named.len() {
+                                    if chk_contains_outcome(ctx.clone(), named[k].1.clone(), depth + 1u64) {
+                                        return true
+                                    }
+                                    k = k + 1u64
+                                }
+                            },
+                            .Err(_) => {}
+                        }
+                        i = i + 1u64
+                    }
+                    false
+                },
+                .None => false,
+            },
+        },
+        .Enum(name) => match ctx_enum(ctx, name) {
+            .Some(d) => {
+                let i = 0u64
+                while i < d.cases.len() {
+                    let c = d.cases[i].clone()
+                    let j = 0u64
+                    while j < c.positional.len() {
+                        let ft: Result<Ty, Raised> = try resolve_type(ctx.clone(), c.positional[j].clone(), 0u64)
+                        match ft {
+                            .Ok(t2) => {
+                                if chk_contains_outcome(ctx.clone(), t2, depth + 1u64) {
+                                    return true
+                                }
+                            },
+                            .Err(_) => {}
+                        }
+                        j = j + 1u64
+                    }
+                    let k = 0u64
+                    while k < c.named.len() {
+                        let ft: Result<Ty, Raised> = try resolve_type(ctx.clone(), c.named[k].1.clone(), 0u64)
+                        match ft {
+                            .Ok(t2) => {
+                                if chk_contains_outcome(ctx.clone(), t2, depth + 1u64) {
+                                    return true
+                                }
+                            },
+                            .Err(_) => {}
+                        }
+                        k = k + 1u64
+                    }
+                    i = i + 1u64
+                }
+                false
+            },
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generics: substitution, inference, constraints
+// ---------------------------------------------------------------------------
+
+pub fn chk_subst_get(subst: Vec<(str, Ty)>, name: str) -> Option<Ty> {
+    let i = 0u64
+    while i < subst.len() {
+        if subst[i].0 == name {
+            return .Some(subst[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn chk_subst_set(mut subst: Vec<(str, Ty)>, name: str, t: Ty) {
+    let i = 0u64
+    let done = false
+    while i < subst.len() && !done {
+        if subst[i].0 == name {
+            subst[i] = (name.clone(), t.clone())
+            done = true
+        }
+        i = i + 1u64
+    }
+    if !done {
+        subst.push((name.clone(), t.clone()))
+    }
+}
+
+pub fn chk_subst_ty(t: Ty, subst: Vec<(str, Ty)>) -> Ty {
+    match t.clone() {
+        .Param(n) => match chk_subst_get(subst, n.clone()) {
+            .Some(x) => x,
+            .None => Ty.Any,
+        },
+        .Maybe(x) => {
+            let r = chk_subst_ty(x.clone(), subst)
+            Ty.Maybe(r)
+        },
+        .List(x) => {
+            let r = chk_subst_ty(x.clone(), subst)
+            Ty.List(r)
+        },
+        .Map(k, v) => {
+            let rk = chk_subst_ty(k.clone(), subst.clone())
+            let rv = chk_subst_ty(v.clone(), subst)
+            Ty.Map(rk, rv)
+        },
+        .Outcome(a2, b2) => {
+            let ra = chk_subst_ty(a2.clone(), subst.clone())
+            let rb = chk_subst_ty(b2.clone(), subst)
+            Ty.Outcome(ra, rb)
+        },
+        .RecAnon(fs) => {
+            let out: Vec<(str, Ty)> = Vec.new()
+            let i = 0u64
+            while i < fs.len() {
+                let f = fs[i].clone()
+                let ft = chk_subst_ty(f.1.clone(), subst.clone())
+                out.push((f.0.clone(), ft))
+                i = i + 1u64
+            }
+            Ty.RecAnon(out)
+        },
+        .App(n, args) => {
+            let out: Vec<Ty> = Vec.new()
+            let i = 0u64
+            while i < args.len() {
+                out.push(chk_subst_ty(args[i].clone(), subst.clone()))
+                i = i + 1u64
+            }
+            Ty.App(n.clone(), out)
+        },
+        other => other,
+    }
+}
