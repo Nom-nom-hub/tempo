@@ -1,0 +1,433 @@
+namespace tempo
+
+// Tempo M5 evaluator hooks: workflow steps with journal, agent instances,
+// tasks, mailboxes, shared context, and gather/first_ok aggregation.
+
+pub fn m5_agent_meta(ev: Ev, name: str) -> Option<FnDecl> {
+    let i = 0u64
+    let found: Option<FnDecl> = .None
+    while i < ev.fns.len() {
+        let d = ev.fns[i].clone()
+        if d.kind == "agent" && d.name == name {
+            found = .Some(d)
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn m5_agent_has_task(ev: Ev, agent: str, task: str) -> bool {
+    let i = 0u64
+    let found = false
+    while i < ev.fns.len() {
+        let d = ev.fns[i].clone()
+        if d.kind == "task" && d.name == "${agent}.${task}" {
+            found = true
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn m5_agent_task_decl(ev: Ev, agent: str, task: str) -> Option<FnDecl> {
+    let i = 0u64
+    let found: Option<FnDecl> = .None
+    while i < ev.fns.len() {
+        let d = ev.fns[i].clone()
+        if d.kind == "task" && d.name == "${agent}.${task}" {
+            found = .Some(d)
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+fn m5_rec_text(v: Value, field: str) -> str {
+    match v {
+        .Rec { fields, .. } => match enum_field(fields, field.clone()) {
+            .Some(.Text(s)) => s.clone(),
+            _ => "".clone(),
+        },
+        _ => "".clone(),
+    }
+}
+
+pub fn m5_agent_value(agent: str, inst: str, steps: i64) -> Value {
+    Value.Rec { ty: "Agent".clone(), fields: [("agent".clone(), Value.Text(agent.clone())), ("name".clone(), Value.Text(inst.clone())), ("steps".clone(), Value.Int(steps))] }
+}
+
+fn m5_arg_named(names: Vec<Option<str>>, vals: Vec<Value>, want: str) -> Option<Value> {
+    let found: Option<Value> = .None
+    let i = 0u64
+    while i < names.len() && i < vals.len() {
+        match names[i].clone() {
+            .Some(n) => { if n == want { found = .Some(vals[i].clone()) } },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+fn m5_arg_text(v: Option<Value>) -> str {
+    match v {
+        .Some(.Text(t)) => t.clone(),
+        .Some(other) => show(other),
+        .None => "".clone(),
+    }
+}
+
+fn m5_m5op(ev: Ev, op: str, a: str, b: str, c: str, d: str) -> Value needs { HostOps } {
+    let r = HostOps.m5_op(ev.host.clone(), op.clone(), a.clone(), b.clone(), c.clone(), d.clone())
+    r.0
+}
+
+fn m5_throw_err(e: Value, line: u64, col: u64) -> Throw {
+    throw_value(e, line, col)
+}
+
+fn m5_state_of(s: str) -> str {
+    let parts = s.split("|")
+    if parts.len() > 0u64 {
+        return parts[0u64].clone()
+    }
+    s.clone()
+}
+
+fn m5_task_rec(state: str, outcome: Value) -> Value {
+    Value.Rec { ty: "Task".clone(), fields: [("id".clone(), Value.Int(1i64)), ("state".clone(), Value.Text(state.clone())), ("outcome".clone(), outcome.clone()), ("handle".clone(), Value.Text("".clone()))] }
+}
+
+fn m5_task_failed_outcome(kind: str, message: str) -> Value {
+    let f = mk_fail(kind.clone(), message.clone(), false)
+    Value.Err { error: f, report: make_report(false, true, 1u64, 0i64, .None) }
+}
+
+/// Static call on an agent declaration: `worker.start(name: "...", steps: N)`.
+pub fn m5_agent_static(ev: Ev, agent: str, name: str, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { HostOps } fails { Throw } {
+    if name != "start" {
+        fail throw_fail("Usage", "agent '${agent}' has no static method '${name}'", line, col)
+    }
+    let mut_inst = m5_arg_text(m5_arg_named(arg_names.clone(), arg_vals.clone(), "name".clone()))
+    if mut_inst == "" && arg_vals.len() > 0u64 {
+        match arg_vals[0u64].clone() {
+            .Text(t) => { mut_inst = t.clone() },
+            other => { mut_inst = show(other) },
+        }
+    }
+    if mut_inst == "" {
+        fail throw_fail("Usage", "agent '${agent}.start' needs a non-empty name", line, col)
+    }
+    let steps = match m5_arg_named(arg_names.clone(), arg_vals.clone(), "steps".clone()) {
+        .Some(.Int(n)) => n,
+        .None => 100i64,
+        _ => 100i64,
+    }
+    if steps <= 0i64 {
+        fail throw_fail("Usage", "agent '${agent}.start' steps must be positive", line, col)
+    }
+    let inst = mut_inst.clone()
+    let r = m5_m5op(ev, "agent_start".clone(), agent.clone(), inst.clone(), "${steps}".clone(), "".clone())
+    m5_check_op(r, line, col)?
+    mk_eval(m5_agent_value(agent, inst, steps), 2u64)
+}
+
+fn m5_err_value_kind(v: Value) -> str {
+    match v {
+        .Fail { kind, .. } => kind.clone(),
+        .Err { error, .. } => match error {
+            .Fail { kind, .. } => kind.clone(),
+            _ => "Internal".clone(),
+        },
+        _ => "Internal".clone(),
+    }
+}
+
+fn m5_err_value_msg(v: Value) -> str {
+    match v {
+        .Fail { message, .. } => message.clone(),
+        .Err { error, .. } => match error {
+            .Fail { message, .. } => message.clone(),
+            _ => "".clone(),
+        },
+        _ => "".clone(),
+    }
+}
+
+fn m5_ok_unit() -> Value {
+    Value.Ok { value: Value.Unit, report: make_report(true, true, 1u64, 0i64, .None) }
+}
+
+fn m5_check_op(r: Value, line: u64, col: u64) -> () fails { Throw } {
+    match r.clone() {
+        .Ok { .. } => {},
+        .Err { .. } => fail throw_fail(m5_err_value_kind(r.clone()), m5_err_value_msg(r.clone()), line, col),
+        .Fail { kind, message, .. } => fail throw_fail(kind.clone(), message.clone(), line, col),
+        _ => {},
+    }
+}
+
+/// Instance method call on an Agent handle.
+pub fn m5_agent_method(ev: Ev, handle: Value, name: str, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    let agent = m5_rec_text(handle.clone(), "agent".clone())
+    let inst = m5_rec_text(handle.clone(), "name".clone())
+    match m5_agent_task_decl(ev.clone(), agent.clone(), name.clone()) {
+        .Some(d) => {
+            return m5_agent_run_task(ev, agent, inst, d, arg_names, arg_vals, line, col)?
+        },
+        .None => {},
+    }
+    if name == "send" {
+        let msg = if arg_vals.len() > 0u64 { show(arg_vals[0u64].clone()) } else { "".clone() }
+        let r = m5_m5op(ev, "mailbox_send".clone(), inst.clone(), msg.clone(), "".clone(), "".clone())
+        m5_check_op(r, line, col)?
+        return mk_eval(Value.Unit, 2u64)
+    }
+    if name == "receive" {
+        let mut_ns = 0i64
+        match m5_arg_named(arg_names.clone(), arg_vals.clone(), "timeout".clone()) {
+            .Some(.Dur(n)) => { mut_ns = n },
+            .None => {
+                if arg_vals.len() > 0u64 {
+                    match arg_vals[0u64].clone() { .Dur(n) => { mut_ns = n }, _ => {} }
+                }
+            },
+            _ => {},
+        }
+        let r = m5_m5op(ev, "mailbox_recv".clone(), inst.clone(), "${mut_ns}".clone(), "".clone(), "".clone())
+        match r.clone() {
+            .Err { .. } => fail throw_fail(m5_err_value_kind(r.clone()), m5_err_value_msg(r.clone()), line, col),
+            .Fail { kind, message, .. } => fail throw_fail(kind.clone(), message.clone(), line, col),
+            _ => {},
+        }
+        return mk_eval(r, 2u64)
+    }
+    if name == "stop" {
+        let r = m5_m5op(ev, "agent_stop".clone(), inst.clone(), agent.clone(), "".clone(), "".clone())
+        m5_check_op(r, line, col)?
+        return mk_eval(Value.Unit, 2u64)
+    }
+    if name == "status" {
+        let r = m5_m5op(ev, "agent_get".clone(), inst.clone(), "".clone(), "".clone(), "".clone())
+        match r.clone() {
+            .Ok { value: Value.Text(s), .. } => return mk_eval(Value.Text(m5_state_of(s)), 2u64),
+            .Err { .. } => fail throw_fail(m5_err_value_kind(r.clone()), m5_err_value_msg(r.clone()), line, col),
+            _ => {},
+        }
+        return mk_eval(Value.Text("unknown".clone()), 2u64)
+    }
+    if name == "note" {
+        let key = if arg_vals.len() > 0u64 { show(arg_vals[0u64].clone()) } else { "".clone() }
+        let val = if arg_vals.len() > 1u64 { show(arg_vals[1u64].clone()) } else { "".clone() }
+        let _ = m5_m5op(ev, "ctx_set".clone(), key, val, "".clone(), "".clone())
+        return mk_eval(Value.Unit, 2u64)
+    }
+    if name == "get_note" {
+        let key = if arg_vals.len() > 0u64 { show(arg_vals[0u64].clone()) } else { "".clone() }
+        let r = m5_m5op(ev, "ctx_get".clone(), key, "".clone(), "".clone(), "".clone())
+        return mk_eval(r, 2u64)
+    }
+    fail throw_fail("Usage", "agent '${agent}' has no method '${name}'", line, col)
+}
+
+fn m5_agent_run_task(ev: Ev, agent: str, inst: str, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    let stv = m5_m5op(ev.clone(), "agent_get".clone(), inst.clone(), "".clone(), "".clone(), "".clone())
+    let state = match stv.clone() {
+        .Ok { value: Value.Text(s), .. } => m5_state_of(s),
+        _ => "unknown".clone(),
+    }
+    if state != "running" {
+        let out = m5_task_failed_outcome("Unavailable".clone(), "agent instance '${inst}' is '${state}'; it cannot run tasks".clone())
+        return Evaluated { val: m5_task_rec("failed".clone(), out), out: Vec.new(), steps: 2u64, flow: .None }
+    }
+    let r: Result<Evaluated, Throw> = try call_fn(ev.clone(), d.clone(), arg_names.clone(), arg_vals.clone(), line, col)
+    match r {
+        .Ok(te) => {
+            let used = te.steps.to_i64()
+            let ur = m5_m5op(ev.clone(), "agent_use".clone(), inst.clone(), "${used}".clone(), "".clone(), "".clone())
+            match ur.clone() {
+                .Ok { .. } => {
+                    let outcome = ok_val(te.val.clone())
+                    Evaluated { val: m5_task_rec("done".clone(), outcome), out: te.out, steps: te.steps + 2u64, flow: .None }
+                },
+                .Err { .. } => {
+                    let outcome = Value.Err { error: Value.Fail { kind: m5_err_value_kind(ur.clone()), message: m5_err_value_msg(ur.clone()), retryable: false }, report: make_report(false, true, 1u64, 0i64, .None) }
+                    Evaluated { val: m5_task_rec("failed".clone(), outcome), out: te.out, steps: te.steps + 2u64, flow: .None }
+                },
+                _ => Evaluated { val: m5_task_rec("done".clone(), ok_val(te.val.clone())), out: te.out, steps: te.steps + 2u64, flow: .None },
+            }
+        },
+        .Err(er) => {
+            let f = to_failure(er.value.clone())
+            let outcome = Value.Err { error: f, report: make_report(false, true, 1u64, 0i64, .None) }
+            Evaluated { val: m5_task_rec("failed".clone(), outcome), out: er.out, steps: 2u64, flow: .None }
+        },
+    }
+}
+
+/// Shared task context builtins: ctx_set(key, value) and ctx_get(key).
+pub fn m5_ctx_builtin(ev: Ev, name: str, argv: Vec<Value>, line: u64, col: u64) -> Evaluated needs { HostOps } fails { Throw } {
+    let _ = line
+    let _ = col
+    if name == "ctx_set" {
+        let key = if argv.len() > 0u64 { show(argv[0u64].clone()) } else { "".clone() }
+        let val = if argv.len() > 1u64 { show(argv[1u64].clone()) } else { "".clone() }
+        let _ = m5_m5op(ev, "ctx_set".clone(), key, val, "".clone(), "".clone())
+        return mk_eval(Value.Unit, 2u64)
+    }
+    if name == "ctx_get" {
+        let key = if argv.len() > 0u64 { show(argv[0u64].clone()) } else { "".clone() }
+        let r = m5_m5op(ev, "ctx_get".clone(), key, "".clone(), "".clone(), "".clone())
+        return mk_eval(r, 2u64)
+    }
+    if name == "mailbox_post" {
+        let to = if argv.len() > 0u64 { show(argv[0u64].clone()) } else { "".clone() }
+        let msg = if argv.len() > 1u64 { show(argv[1u64].clone()) } else { "".clone() }
+        let r = m5_m5op(ev, "mailbox_send".clone(), to, msg, "".clone(), "".clone())
+        return mk_eval(r, 2u64)
+    }
+    // mailbox_take(owner, timeout)
+    let owner = if argv.len() > 0u64 { show(argv[0u64].clone()) } else { "".clone() }
+    let mut_ns = 0i64
+    if argv.len() > 1u64 {
+        match argv[1u64].clone() {
+            .Dur(n) => { mut_ns = n },
+            .Int(n) => { mut_ns = n },
+            _ => {},
+        }
+    }
+    let r = m5_m5op(ev, "mailbox_recv".clone(), owner, "${mut_ns}".clone(), "".clone(), "".clone())
+    mk_eval(r, 2u64)
+}
+
+/// `step name { ... }` inside a workflow: skip committed steps, commit after
+/// the body finishes without raising.
+pub fn m5_eval_step(ev: Ev, name: str, body: Vec<Stmt>, mut env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    if ev.wf == "" {
+        fail throw_fail("E_WORKFLOW", "'step ${name}' is only allowed inside a workflow", line, col)
+    }
+    let chk = m5_m5op(ev.clone(), "journal_get".clone(), ev.wf.clone(), name.clone(), "".clone(), "".clone())
+    let committed = match chk {
+        .Bool(b) => b,
+        _ => false,
+    }
+    if committed {
+        return Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
+    }
+    let br: Result<Evaluated, Throw> = try eval_block(mut env, ev.clone(), body)
+    match br {
+        .Ok(be) => {
+            let _ = m5_m5op(ev, "journal_add".clone(), ev.wf.clone(), name.clone(), "".clone(), "".clone())
+            Evaluated { val: Value.Unit, out: be.out, steps: be.steps + 1u64, flow: .None }
+        },
+        .Err(er) => {
+            fail Throw { value: er.value, line: er.line, col: er.col, out: er.out }
+        },
+    }
+}
+
+/// Intercept agent static and instance calls before ordinary method dispatch.
+pub fn m5_try_call(ev: Ev, env: Env, base: Expr, name: str, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Option<Evaluated> needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    match base.clone() {
+        .Ident { name: bn, .. } => {
+            match env_get(env.clone(), bn.clone()) {
+                .Some(v) => {
+                    let is_agent = match v.clone() {
+                        .Rec { ty, .. } => ty == "Agent",
+                        _ => false,
+                    }
+                    if is_agent {
+                        let me = m5_agent_method(ev, v, name, arg_names, arg_vals, line, col)?
+                        return .Some(me)
+                    }
+                },
+                .None => {
+                    if mem_decl_by_name(ev.mems.clone(), bn.clone()).is_none() {
+                        match m5_agent_meta(ev.clone(), bn.clone()) {
+                            .Some(_) => {
+                                let ae = m5_agent_static(ev, bn, name, arg_names, arg_vals, line, col)?
+                                return .Some(ae)
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// gather(list<Task<T>>) -> list<Outcome<T, Failure>> in list order.
+pub fn m5_gather(argv: Vec<Value>) -> Value {
+    let items: Vec<Value> = if argv.len() > 0u64 {
+        match argv[0u64].clone() {
+            .List(xs) => xs.clone(),
+            other => [other.clone()],
+        }
+    } else {
+        Vec.new()
+    }
+    let out: Vec<Value> = Vec.new()
+    let i = 0u64
+    while i < items.len() {
+        match items[i].clone() {
+            .Rec { ty, fields } => {
+                if ty == "Task" {
+                    match enum_field(fields, "outcome".clone()) {
+                        .Some(o) => out.push(o),
+                        .None => out.push(m5_task_failed_outcome("Internal".clone(), "task has no outcome".clone())),
+                    }
+                } else {
+                    out.push(m5_task_failed_outcome("Internal".clone(), "gather expects Task values".clone()))
+                }
+            },
+            .Ok { value, .. } => match value {
+                .Rec { ty, fields } => {
+                    if ty == "Task" {
+                        match enum_field(fields, "outcome".clone()) {
+                            .Some(o) => out.push(o),
+                            .None => out.push(m5_task_failed_outcome("Internal".clone(), "task has no outcome".clone())),
+                        }
+                    } else {
+                        out.push(m5_task_failed_outcome("Internal".clone(), "gather expects Task values".clone()))
+                    }
+                },
+                other => out.push(m5_task_failed_outcome("Internal".clone(), "gather expects Task values".clone())),
+            },
+            .Err { .. } => out.push(items[i].clone()),
+            _ => out.push(m5_task_failed_outcome("Internal".clone(), "gather expects Task values".clone())),
+        }
+        i = i + 1u64
+    }
+    Value.List(out)
+}
+
+/// first_ok(list<Task<T>>) -> Outcome<T, Failure>: first Ok outcome; when all
+/// fail return the first Err; empty list raises Failure.
+pub fn m5_first_ok(argv: Vec<Value>) -> Value {
+    let gathered = m5_gather(argv)
+    let items: Vec<Value> = match gathered {
+        .List(xs) => xs.clone(),
+        _ => Vec.new(),
+    }
+    if items.len() == 0u64 {
+        return m5_task_failed_outcome("Failure".clone(), "first_ok: no tasks".clone())
+    }
+    let first_err: Option<Value> = .None
+    let i = 0u64
+    while i < items.len() {
+        let o = items[i].clone()
+        match o.clone() {
+            .Ok { .. } => return o,
+            .Err { .. } => { if first_err.is_none() { first_err = .Some(o.clone()) } },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    match first_err {
+        .Some(e) => e,
+        .None => m5_task_failed_outcome("Failure".clone(), "first_ok: no outcomes".clone()),
+    }
+}

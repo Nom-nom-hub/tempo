@@ -114,7 +114,9 @@ test "cli: cmd_check diagnostics and exit codes" {
     assert parse_bad.err.contains("error[E_PARSE]")
     let mod_ok = cmd_check("a.tempo", "module a.b\n")
     assert mod_ok.code == 0u8
-    let unsupported = cmd_check("a.tempo", "agent a\n    purpose \"x\"\n{\n}\n")
+    let agent_ok = cmd_check("a.tempo", "agent a\n    purpose \"x\"\n{\n}\n")
+    assert agent_ok.code == 0u8
+    let unsupported = cmd_check("a.tempo", "revise f {\n}\n")
     assert unsupported.code == 2u8
     assert unsupported.err.contains("error[E_UNSUPPORTED]")
 }

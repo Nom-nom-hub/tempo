@@ -637,6 +637,14 @@ pub fn eval_builtin(name: str, argv: Vec<Value>, line: u64, col: u64) -> Evaluat
         let out: Vec<str> = ["${s}\n"]
         return Evaluated { val: Value.Unit, out: out, steps: 1u64, flow: .None }
     }
+    if name == "gather" {
+        let a0 = if argv.len() > 0u64 { argv[0u64].clone() } else { Value.List(Vec.new()) }
+        return mk_eval(m5_gather([a0]), 1u64)
+    }
+    if name == "first_ok" {
+        let a0 = if argv.len() > 0u64 { argv[0u64].clone() } else { Value.List(Vec.new()) }
+        return mk_eval(m5_first_ok([a0]), 1u64)
+    }
     if name == "sleep" {
         let ns = match argv[0u64].clone() {
             .Dur(n) => n,

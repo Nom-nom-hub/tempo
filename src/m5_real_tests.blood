@@ -1,0 +1,456 @@
+namespace tempo
+
+// Native-engine tests for M5: real workflow journal and resume after a forced
+// kill, two agent instances in parallel, mailbox ordering and timeout,
+// shared task context, table + session memory writes, budget stop, stale
+// write refusal, policy denial, forward schema migrations with a recorded
+// log, inspect commands, live MCP streaming, and the M5 benchmark.
+//
+//   blood test --engine native -k "m5 real"
+
+priv fn m5w(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try { std.sys.write_text(path.clone(), text.clone())? }
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn m5r(path: str) -> str needs { std.sys.Fs } {
+    let rr: Option<str> = try std.sys.Fs.read_text(path)
+    rr ?? "".clone()
+}
+
+priv fn m5_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, script.clone())
+    cmd.env = .Some(env.clone())
+    let gr: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+    match gr {
+        .Ok(o) => o.stdout.clone(),
+        .Err(_) => "ERR".clone(),
+    }
+}
+
+priv fn m5_base() -> Vec<str> {
+    ["PATH=/usr/bin:/bin".clone(), "HOME=/tmp".clone()]
+}
+
+priv fn m5_envs(state: str, mem: str) -> Vec<str> {
+    ["PATH=/usr/bin:/bin".clone(), "HOME=/tmp".clone(), "TEMPO_STATE_DIR=${state}".clone(), "TEMPO_MEMORY_DIR=${mem}".clone()]
+}
+
+priv fn m5_pkg_files(dir: str, pkg: str, main_src: str) needs { std.sys.Fs } {
+    std.sys.write_text("${dir}/tempo.pkg".clone(), pkg.clone()) ?? ()
+    std.sys.write_text("${dir}/tempo.lock".clone(), "tempo.lock v1\npackage ${pkg_name(pkg.clone())} 0.1.0 main.tempo\n".clone()) ?? ()
+    std.sys.write_text("${dir}/main.tempo".clone(), main_src.clone()) ?? ()
+}
+
+priv fn pkg_name(pkg: str) -> str {
+    "m5rt"
+}
+
+priv fn m5_demo_src() -> str {
+    r#"record AgentNote { id: text, worker: text, text: text }
+
+memory notes
+    kind table of AgentNote keyed by id
+    namespace "m5rt.notes"
+    allow read { main }
+    allow write { main }
+    allow delete { main }
+    allow query { main }
+
+session memory scratch
+    namespace "m5rt.scratch"
+    scope run
+    ttl idle 1h
+    persist false
+    allow read { main }
+    allow write { main }
+
+memory locked
+    kind table of AgentNote keyed by id
+    namespace "m5rt.locked"
+    allow write { nobody }
+
+fn store_note(inst: text, id: text, text: text) -> Outcome<unit, Failure>
+    uses memory.read("m5rt.notes"), memory.write("m5rt.notes"), memory.read("m5rt.scratch"), memory.write("m5rt.scratch")
+{
+    verified {
+        notes.put(AgentNote { id: id, worker: inst, text: text })?
+        scratch.put("agent-${inst}", text)?
+        ()
+    }
+}
+
+agent worker
+    purpose "Compute one note, write memory, exchange mailbox messages."
+    uses memory.read("m5rt.notes"), memory.write("m5rt.notes"), memory.read("m5rt.scratch"), memory.write("m5rt.scratch")
+    model none
+{
+    task handle(inst: text, id: text, text: text, peer: text) -> text
+        uses memory.read("m5rt.notes"), memory.write("m5rt.notes"), memory.read("m5rt.scratch"), memory.write("m5rt.scratch")
+    {
+        let got = "none"
+        if peer != "" {
+            let _sent = mailbox_post(peer, "hello from ${inst}") ?? ()
+            got = "sent"
+        } else {
+            got = mailbox_take(inst, 2s) ?? "no-message"
+        }
+        ctx_set("mailbox-${inst}", got)
+        let _stored = store_note(inst, id, "${text} mailbox=${got}") ?? ()
+        "${inst}: ${text} mailbox=${got}"
+    }
+}
+
+workflow flow(tag: text) -> Outcome<text, Failure>
+    uses memory.read("m5rt.notes"), memory.write("m5rt.notes"), memory.read("m5rt.scratch"), memory.write("m5rt.scratch"), memory.write("m5rt.locked"), clock.now
+{
+    verified {
+        step prepare {
+            print("STEP-PREPARE-RAN")
+            notes.put(AgentNote { id: "shared", worker: "main", text: "initial" })?
+            scratch.remember("tag", tag)?
+            print("prepare: table + session memory written")
+        }
+        step agents {
+            print("STEP-AGENTS-START")
+            sleep(900ms)
+            let first = worker.start(name: "worker-1", steps: 60)
+            let second = worker.start(name: "worker-2", steps: 60)
+            print("agents started: ${first.status()}, ${second.status()}")
+            let jobs = parallel(limit: 2) {
+                a: first.handle(inst: "worker-1", id: "note-w1", text: "alpha", peer: "worker-2"),
+                b: second.handle(inst: "worker-2", id: "note-w2", text: "beta", peer: ""),
+            }
+            let tasks = [jobs.a, jobs.b]
+            let outcomes = gather(tasks)
+            print("gather: ${outcomes}")
+            let first_good = first_ok(tasks)
+            print("first_ok: ${first_good}")
+            let s1 = (scratch.get("agent-worker-1") ?? none) ?? "missing"
+            let s2 = (scratch.get("agent-worker-2") ?? none) ?? "missing"
+            print("session memory: worker-1=${s1} worker-2=${s2}")
+            let note = ctx_get("mailbox-worker-2") ?? "missing"
+            print("context note: ${note}")
+            second.send("order-1")
+            second.send("order-2")
+            let m1 = second.receive(300ms)
+            let m2 = second.receive(300ms)
+            let m3 = second.receive(30ms)
+            print("mailbox order: ${m1} ${m2} timeout ${m3}")
+            first.stop()
+            second.stop()
+            print("agents stopped: ${first.status()}, ${second.status()}")
+        }
+        step errors {
+            let low = worker.start(name: "worker-budget", steps: 1)
+            let t = low.handle(inst: "worker-budget", id: "note-low", text: "too much", peer: "")
+            let o = t.outcome
+            print("budget outcome: ${o}")
+            print("budget state: ${low.status()}")
+            low.stop()
+            let v1 = notes.version_of("shared")
+            let r1 = notes.put_if_version(AgentNote { id: "shared", worker: "main", text: "v2" }, v1)
+            print("cas fresh: ${r1}")
+            let r2 = notes.put_if_version(AgentNote { id: "shared", worker: "main", text: "stale overwrite" }, v1)
+            print("cas stale: ${r2}")
+            let ld = locked.put(AgentNote { id: "x", worker: "main", text: "no" })
+            print("policy: ${ld}")
+        }
+        "rt done ${tag}"
+    }
+}
+
+let result = flow("rt")
+let tag_back = (scratch.get("tag") ?? none) ?? "missing"
+print("tag: ${tag_back}")
+print("result: ${result}")
+"#
+}
+
+priv fn m5_demo_pkg() -> str {
+    r#"Package {
+    name: "m5rt"
+    version: "0.1.0"
+    entry: "main.tempo"
+    dependencies: []
+    enabled_tools: []
+    grants: [
+        "memory.read(\"m5rt.notes\")",
+        "memory.write(\"m5rt.notes\")",
+        "memory.delete(\"m5rt.notes\")",
+        "memory.query(\"m5rt.notes\")",
+        "memory.read(\"m5rt.scratch\")",
+        "memory.write(\"m5rt.scratch\")",
+        "memory.write(\"m5rt.locked\")",
+        "clock.now",
+    ]
+}
+"#
+}
+
+test "m5 real: workflow, parallel agents, mailbox, memory, budget, stale write, policy and inspect" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = m5_envs("/tmp/m5rt/state".clone(), "/tmp/m5rt/mem".clone())
+        m5_sh("rm -rf /tmp/m5rt/state /tmp/m5rt/mem /tmp/m5rt/pkg1 && mkdir -p /tmp/m5rt/pkg1".clone(), base.clone())
+        m5_pkg_files("/tmp/m5rt/pkg1".clone(), m5_demo_pkg(), m5_demo_src())
+        let out = m5_sh("/tmp/tempo-bin run /tmp/m5rt/pkg1 2>&1".clone(), base.clone())
+        assert out.contains("STEP-PREPARE-RAN\n")
+        assert out.contains("prepare: table + session memory written\n")
+        assert out.contains("STEP-AGENTS-START\n")
+        assert out.contains("agents started: running, running\n")
+        assert out.contains("gather: [ok(worker-1: alpha mailbox=sent), ok(worker-2: beta mailbox=hello from worker-1)]")
+        assert out.contains("first_ok: ok(worker-1: alpha mailbox=sent)")
+        assert out.contains("session memory: worker-1=alpha mailbox=sent worker-2=beta mailbox=hello from worker-1")
+        assert out.contains("context note: hello from worker-1")
+        assert out.contains("mailbox order: some(order-1) some(order-2) timeout none")
+        assert out.contains("agents stopped: stopped, stopped")
+        assert out.contains("budget outcome: err(Limit(")
+        assert out.contains("budget exhausted")
+        assert out.contains("budget state: stopped")
+        assert out.contains("cas fresh: ok(())")
+        assert out.contains("cas stale: err(Conflict(stale write: key 'shared' expected version 1))")
+        assert out.contains("policy: err(Denied(")
+        assert out.contains("may not write")
+        assert out.contains("tag: rt")
+        assert out.contains("result: ok(rt done rt)")
+
+        // Real inspect commands read the state written by the run.
+        let wl = m5_sh("/tmp/tempo-bin workflow list".clone(), base.clone())
+        assert wl.contains("workflow\tflow\tdefault\tdone\tsteps 3")
+        let ws = m5_sh("/tmp/tempo-bin workflow show flow".clone(), base.clone())
+        assert ws.contains("step\tprepare\tcommitted")
+        assert ws.contains("step\tagents\tcommitted")
+        assert ws.contains("step\terrors\tcommitted")
+        assert ws.contains("done\t\tfinished")
+        let ml = m5_sh("/tmp/tempo-bin memory list".clone(), base.clone())
+        assert ml.contains("namespace\tm5rt.notes\tentries 4\tschema_version 1")
+        assert ml.contains("namespace\tsession_default_m5rt.scratch\tentries 4\tschema_version 1")
+        let ms = m5_sh("/tmp/tempo-bin memory show m5rt.notes".clone(), base.clone())
+        assert ms.contains("namespace m5rt.notes schema_version 1 entries 4")
+        assert ms.contains("note-w1")
+        assert ms.contains("note-w2")
+        assert ms.contains("\"text\": \"v2\"")
+        let ss = m5_sh("/tmp/tempo-bin memory show session_default_m5rt.scratch".clone(), base.clone())
+        assert ss.contains("tag\trt")
+        assert ss.contains("agent-worker-1")
+        let al = m5_sh("/tmp/tempo-bin agent list".clone(), base.clone())
+        assert al.contains("agent\tworker-1\ttype worker\tstate stopped\tsteps_left 0/60")
+        assert al.contains("agent\tworker-budget\ttype worker\tstate stopped\tsteps_left 0/1")
+        let as = m5_sh("/tmp/tempo-bin agent show worker-2".clone(), base.clone())
+        assert as.contains("instance worker-2")
+        assert as.contains("state stopped")
+        assert as.contains("mailbox 0")
+        // Unknown names fail with their diagnostic codes and exit 2.
+        let bad_wf = m5_sh("/tmp/tempo-bin workflow show missing 2>&1; echo rc=$?".clone(), base.clone())
+        assert bad_wf.contains("E_WORKFLOW")
+        assert bad_wf.contains("rc=2")
+        let bad_ag = m5_sh("/tmp/tempo-bin agent show missing 2>&1; echo rc=$?".clone(), base.clone())
+        assert bad_ag.contains("E_AGENT")
+        assert bad_ag.contains("rc=2")
+        let bad_mem = m5_sh("/tmp/tempo-bin memory show missing.ns 2>&1; echo rc=$?".clone(), base.clone())
+        assert bad_mem.contains("E_NAME")
+        assert bad_mem.contains("rc=2")
+    }
+}
+
+test "m5 real: forced kill mid-run and resume skips committed steps" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = m5_envs("/tmp/m5rt/killstate".clone(), "/tmp/m5rt/killmem".clone())
+        m5_sh("rm -rf /tmp/m5rt/killstate /tmp/m5rt/killmem /tmp/m5rt/kill1.log /tmp/m5rt/wl1.txt /tmp/m5rt/ws1.txt /tmp/m5rt/killpkg && mkdir -p /tmp/m5rt/killpkg".clone(), base.clone())
+        m5_pkg_files("/tmp/m5rt/killpkg".clone(), m5_demo_pkg(), m5_demo_src())
+        let killer = r#"(
+  TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin run /tmp/m5rt/killpkg > /tmp/m5rt/kill1.log 2>&1 &
+  echo $! > /tmp/m5rt/kill.pid
+)
+i=0
+while [ $i -lt 100 ]; do
+  if [ -f /tmp/m5rt/killstate/journal-default.txt ] && grep -q "step.*prepare" /tmp/m5rt/killstate/journal-default.txt; then break; fi
+  sleep 0.05
+  i=$((i+1))
+done
+sleep 0.05
+kill -9 $(cat /tmp/m5rt/kill.pid) 2>/dev/null
+sleep 0.1
+TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin workflow list > /tmp/m5rt/wl1.txt 2>&1
+TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin workflow show flow > /tmp/m5rt/ws1.txt 2>&1
+echo killed-ok
+"#
+        let kout = m5_sh(killer, base.clone())
+        assert kout.contains("killed-ok")
+        let wl1 = m5r("/tmp/m5rt/wl1.txt".clone())
+        assert wl1.contains("workflow\tflow\tdefault\tinterrupted\tsteps 1")
+        let ws1 = m5r("/tmp/m5rt/ws1.txt".clone())
+        assert ws1.contains("step\tprepare\tcommitted")
+        assert !ws1.contains("step\tagents\tcommitted")
+        // Next run resumes: prepare is skipped, agents + errors finish, done is kept.
+        // The kill happened during the agents step (journal has only prepare).
+        let out2 = m5_sh("/tmp/tempo-bin run /tmp/m5rt/killpkg 2>&1".clone(), base.clone())
+        assert !out2.contains("STEP-PREPARE-RAN")
+        assert out2.contains("STEP-AGENTS-START")
+        assert out2.contains("result: ok(rt done rt)")
+        assert out2.contains("cas stale: err(Conflict(")
+        let ws2 = m5_sh("/tmp/tempo-bin workflow show flow".clone(), base.clone())
+        assert ws2.contains("step\tprepare\tcommitted")
+        assert ws2.contains("step\tagents\tcommitted")
+        assert ws2.contains("step\terrors\tcommitted")
+        assert ws2.contains("done\t\tfinished")
+        let ms = m5_sh("/tmp/tempo-bin memory show m5rt.notes".clone(), base.clone())
+        assert ms.contains("note-w1")
+        assert ms.contains("note-w2")
+        let ss = m5_sh("/tmp/tempo-bin memory show session_default_m5rt.scratch".clone(), base.clone())
+        assert ss.contains("agent-worker-1")
+        assert ss.contains("agent-worker-2")
+        assert ss.contains("tag\trt")
+    }
+}
+
+test "m5 real: schema migrations run forward, are recorded, and old code gets Conflict" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = m5_envs("/tmp/m5rt/migstate".clone(), "/tmp/m5rt/mig_mem".clone())
+        m5_sh("rm -rf /tmp/m5rt/mig_mem /tmp/m5rt/mig1 /tmp/m5rt/mig2 /tmp/m5rt/mig3 && mkdir -p /tmp/m5rt/mig1 /tmp/m5rt/mig2 /tmp/m5rt/mig3".clone(), base.clone())
+        let pkg = r#"Package {
+    name: "m5rt"
+    version: "0.1.0"
+    entry: "main.tempo"
+    dependencies: []
+    enabled_tools: []
+    grants: [
+        "memory.read(\"m5rt.things\")",
+        "memory.write(\"m5rt.things\")",
+        "memory.delete(\"m5rt.things\")",
+        "memory.query(\"m5rt.things\")",
+    ]
+}
+"#
+        let src1 = r#"record Thing { id: text, text: text }
+memory things
+    kind table of Thing keyed by id
+    namespace "m5rt.things"
+    allow read { main }
+    allow write { main }
+    allow delete { main }
+    allow query { main }
+let p = things.put(Thing { id: "r1", text: "hello" })
+print("p1: ${p}")
+"#
+        m5_pkg_files("/tmp/m5rt/mig1".clone(), pkg.clone(), src1)
+        let out1 = m5_sh("/tmp/tempo-bin run /tmp/m5rt/mig1 2>&1".clone(), base.clone())
+        assert out1.contains("p1: ok(())")
+        let before = m5_sh("/tmp/tempo-bin memory show m5rt.things".clone(), base.clone())
+        assert before.contains("schema_version 1")
+        assert before.contains("\"text\": \"hello\"")
+
+        let src2 = r#"record Thing { id: text, text: text, tag: text }
+memory things
+    kind table of Thing keyed by id
+    namespace "m5rt.things"
+    version 2
+    migrate 1 -> 2 { add tag = "v1" }
+    allow read { main }
+    allow write { main }
+    allow delete { main }
+    allow query { main }
+let g = things.get("r1")
+print("g2: ${g}")
+let p = things.put(Thing { id: "r2", text: "x", tag: "custom" })
+print("p2: ${p}")
+"#
+        m5_pkg_files("/tmp/m5rt/mig2".clone(), pkg.clone(), src2)
+        let out2 = m5_sh("/tmp/tempo-bin run /tmp/m5rt/mig2 2>&1".clone(), base.clone())
+        assert out2.contains("g2: some(Thing { id: r1, text: hello, tag: v1 })")
+        assert out2.contains("p2: ok(())")
+        let after = m5_sh("/tmp/tempo-bin memory show m5rt.things".clone(), base.clone())
+        assert after.contains("schema_version 2")
+        assert after.contains("\"tag\": \"v1\"")
+        assert after.contains("\"tag\": \"custom\"")
+        let ml = m5_sh("/tmp/tempo-bin memory list".clone(), base.clone())
+        assert ml.contains("namespace\tm5rt.things\tentries 2\tschema_version 2")
+        // The migration log is on disk and names the step, field and row count.
+        assert m5w("/tmp/m5rt/probe".clone(), "".clone())
+        let logtxt = m5r("/tmp/m5rt/mig_mem/m5rt_things.mem.migrations".clone())
+        assert logtxt.contains("1->2")
+        assert logtxt.contains("add")
+        assert logtxt.contains("tag")
+        assert logtxt.contains("rows 1")
+        let metatxt = m5r("/tmp/m5rt/mig_mem/m5rt_things.mem.meta".clone())
+        assert metatxt.contains("version\t2")
+
+        // Old code (declares version 1) against a version 2 store fails Conflict
+        // and cannot write or downgrade the schema.
+        let src3 = r#"record ThingOld { id: text, text: text }
+memory things
+    kind table of ThingOld keyed by id
+    namespace "m5rt.things"
+    allow read { main }
+    allow write { main }
+    allow delete { main }
+    allow query { main }
+let p = things.put(ThingOld { id: "r9", text: "old" })
+print("old: ${p}")
+"#
+        m5_pkg_files("/tmp/m5rt/mig3".clone(), pkg, src3)
+        let out3 = m5_sh("/tmp/tempo-bin run /tmp/m5rt/mig3 2>&1".clone(), base.clone())
+        assert out3.contains("old: err(Conflict(memory 'm5rt.things': stored schema version 2 is newer than declared 1))")
+        let final_show = m5_sh("/tmp/tempo-bin memory show m5rt.things".clone(), base)
+        assert final_show.contains("schema_version 2")
+        assert !final_show.contains("r9")
+    }
+}
+
+test "m5 real: MCP answers each request on a live stream before stdin closes" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = m5_base()
+        m5_sh("rm -rf /tmp/m5rt/mcp && mkdir -p /tmp/m5rt/mcp".clone(), base.clone())
+        let script = r#"import subprocess, select, sys
+p = subprocess.Popen(['/tmp/tempo-bin', 'serve', '--mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+p.stdin.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+p.stdin.flush()
+r, _, _ = select.select([p.stdout], [], [], 4.0)
+if not r:
+    p.kill()
+    print('NO_LIVE_RESPONSE')
+    sys.exit(1)
+line1 = p.stdout.readline().strip()
+p.stdin.write('{"jsonrpc":"2.0","id":2,"method":"ping"}\n')
+p.stdin.flush()
+r2, _, _ = select.select([p.stdout], [], [], 4.0)
+if not r2:
+    p.kill()
+    print('NO_SECOND_RESPONSE')
+    sys.exit(1)
+line2 = p.stdout.readline().strip()
+p.stdin.close()
+rc = p.wait(timeout=5)
+print('LIVE1 ' + line1)
+print('LIVE2 ' + line2)
+print('RC ' + str(rc))
+"#
+        assert m5w("/tmp/m5rt/mcp/live.py".clone(), script)
+        let out = m5_sh("python3 /tmp/m5rt/mcp/live.py 2>&1".clone(), base)
+        assert out.contains("LIVE1 {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")
+        assert out.contains("LIVE2 {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}")
+        assert out.contains("RC 0")
+    }
+}
+
+test "m5 real bench: agent task start/await, mailbox throughput, memory per backend" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = m5_base()
+        let out = m5_sh("rm -rf /tmp/m5-bench-state /tmp/m5-bench-mem /tmp/m5_bench_result.txt; /tmp/tempo-bin m5-bench 2>&1".clone(), base)
+        assert out.contains("agent_task_start_await_ns=")
+        assert out.contains("agent_gather_first_ok_ns=")
+        assert out.contains("mailbox_send_recv_ns=")
+        assert out.contains("mailbox_msgs_per_sec=")
+        assert out.contains("memory_file_put_ns=")
+        assert out.contains("memory_file_get_ns=")
+        assert out.contains("memory_memory_put_ns=")
+        assert out.contains("memory_memory_get_ns=")
+        let saved = m5r("/tmp/m5_bench_result.txt".clone())
+        assert saved.contains("m5 bench (Linux native)")
+    }
+}

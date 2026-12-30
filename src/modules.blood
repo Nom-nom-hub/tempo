@@ -700,6 +700,15 @@ pub fn mod_rw_stmt(st: Stmt, c: ModCtx) -> Stmt fails { Raised } {
         },
         .Break { line, col } => Stmt.Break { line: line, col: col },
         .Continue { line, col } => Stmt.Continue { line: line, col: col },
+        .Step { name, body, line, col } => {
+            let nb: Vec<Stmt> = Vec.new()
+            let i = 0u64
+            while i < body.len() {
+                nb.push(mod_rw_stmt(body[i].clone(), c.clone())?)
+                i = i + 1u64
+            }
+            Stmt.Step { name: name.clone(), body: nb.clone(), line: line, col: col }
+        },
         .ExprStmt { expr, line, col } => {
             Stmt.ExprStmt { expr: mod_rw_expr(expr, c.clone())?, line: line, col: col }
         },

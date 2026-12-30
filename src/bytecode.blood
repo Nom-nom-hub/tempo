@@ -272,6 +272,10 @@ priv fn c_stmt(ops: Vec<Op>, st: Stmt) -> Vec<Op> {
             acc.push(Op.Return)
             acc.push(Op.PushUnit)
         },
+        .Step { name, .. } => {
+            acc.push(Op.Fail(vm_fail_reason("step ${name}".clone())))
+            acc.push(Op.PushUnit)
+        },
         .ExprStmt { expr, .. } => { acc = c_expr(acc, expr); },
         .While { cond, body, .. } => {
             let loop_start = acc.len()

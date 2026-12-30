@@ -597,6 +597,14 @@ pub fn check_stmt(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, st: Stmt)
             }
             Ty.Any
         },
+        .Step { name, body, line, col } => {
+            if ctx.cur_kind != "workflow" {
+                fail cerr("E_WORKFLOW", "'step ${name}' is only allowed inside a workflow", line, col)
+            }
+            let inner = Scope { vars: s.vars.clone() }
+            check_block(mut inner, ctx, fr, mut reqs, body)?;
+            Ty.Unit
+        },
         .ExprStmt { expr, .. } => check_expr(mut s, ctx, fr, mut reqs, expr)?,
     }
 }
@@ -974,6 +982,26 @@ pub fn check_program_with(program: Program, opts: CheckOpts) -> Program fails { 
         }
         if md.ttl_max_ns > 0i64 && md.ttl_default_ns > md.ttl_max_ns {
             fail cerr("E_TYPE", "memory '${md.name}' ttl default exceeds ttl max", md.line, md.col)
+        }
+        if md.version < 1u64 {
+            fail cerr("E_MIGRATE", "memory '${md.name}' version must be at least 1", md.line, md.col)
+        }
+        let mgi = 0u64
+        while mgi < md.migrations.len() {
+            let mg = md.migrations[mgi].clone()
+            if mg.op != "add" && mg.op != "set" && mg.op != "remove" {
+                fail cerr("E_MIGRATE", "memory '${md.name}' migration op must be add, set, or remove", md.line, md.col)
+            }
+            if mg.from_version < 1u64 || mg.to_version != mg.from_version + 1u64 || mg.to_version > md.version {
+                fail cerr("E_MIGRATE", "memory '${md.name}' migration must step from N to N+1 within declared version ${md.version}", md.line, md.col)
+            }
+            mgi = mgi + 1u64
+        }
+        if md.version > 1u64 {
+            match m5_migration_step(1u64, md.version, md.migrations.clone()) {
+                .Err(msg) => fail cerr("E_MIGRATE", "memory '${md.name}': ${msg}", md.line, md.col),
+                .Ok(_) => {},
+            }
         }
         let mj = 0u64
         while mj < mi {

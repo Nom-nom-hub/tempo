@@ -1,0 +1,16 @@
+Package {
+    name: "m5"
+    version: "0.1.0"
+    entry: "src/main.tempo"
+    dependencies: []
+    enabled_tools: []
+    grants: [
+        "memory.read(\"m5.notes\")",
+        "memory.write(\"m5.notes\")",
+        "memory.delete(\"m5.notes\")",
+        "memory.query(\"m5.notes\")",
+        "memory.read(\"m5.scratch\")",
+        "memory.write(\"m5.scratch\")",
+        "clock.now",
+    ]
+}

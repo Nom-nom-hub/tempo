@@ -370,7 +370,7 @@ fn m4_worker_eval(program: Program, d: FnDecl, tool: str, input: str, grants: Ve
     let h0 = host_real_env(PathOs.Linux, fs_root.clone(), path.clone(), 0u64, env)
     let h = h0.clone()
     h.env.push(("TEMPO_INPROC_TOOLS".clone(), "1".clone()))
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), host: h.clone() }
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), wf: "".clone(), host: h.clone() }
     let e = eval_tool(ev, d.clone(), names, vals, d.line, d.col)
     let _ = tool
     match e.val.clone() {
@@ -788,14 +788,9 @@ fn m4_mcp_call_result(ok: bool, text: str) -> JVal {
     JVal.JObj(fields)
 }
 
-pub fn cmd_m4_serve_mcp() -> CliOut needs { std.sys.Host, std.tasks.Tasks, HostOps } {
-    let input = m4_stdin_all()
-    let lines = input.split("\n")
+pub fn m4_mcp_handle_line(line: str) -> str needs { std.sys.Host, std.tasks.Tasks, HostOps } {
     let out = ""
-    let i = 0u64
-    while i < lines.len() {
-        let line = lines[i].clone().trim()
-        if line != "" {
+    if line != "" {
             let jv = match m4_json_parse(line.clone()) {
                 .Ok(v) => v,
                 .Err(e) => JVal.JObj(Vec.new()),
@@ -865,10 +860,49 @@ pub fn cmd_m4_serve_mcp() -> CliOut needs { std.sys.Host, std.tasks.Tasks, HostO
             } else {
                 out = "${out}${m4_mcp_error(id, -32601i64, "method not found: ${method}".clone())}\n"
             }
-        }
-        i = i + 1u64
     }
-    std.sys.Stdio.write_out(out.clone()) ?? ()
+    out
+}
+
+pub fn cmd_m4_serve_mcp() -> CliOut needs { std.sys.Host, std.tasks.Tasks, HostOps } {
+    let pending = "".clone()
+    let done = false
+    while !done {
+        let b = std.bytes.Bytes.new()
+        let r: Result<u64, std.sys.IoError> = try { std.sys.Stdio.read_in(mut b)? }
+        let n = match r {
+            .Ok(k) => k,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 {
+            done = true
+            let rest = pending.clone().trim()
+            if rest != "" {
+                let resp = m4_mcp_handle_line(rest)
+                if resp != "" {
+                    std.sys.Stdio.write_out(resp) ?? ()
+                }
+            }
+        } else {
+            pending = "${pending}${std.bytes.Bytes.into_str_lossy(b)}"
+            let more = true
+            while more {
+                let idx = std.text.find(pending.clone(), "\n".clone()) ?? 999999999u64
+                if idx < pending.len() {
+                    let line = pending[0u64..idx].clone().trim()
+                    pending = pending[idx + 1u64..pending.len()].clone()
+                    if line != "" {
+                        let resp = m4_mcp_handle_line(line)
+                        if resp != "" {
+                            std.sys.Stdio.write_out(resp) ?? ()
+                        }
+                    }
+                } else {
+                    more = false
+                }
+            }
+        }
+    }
     CliOut { code: 0u8, out: "", err: "" }
 }
 
@@ -931,7 +965,7 @@ pub fn cmd_m4_tool_bench() -> CliOut needs { std.sys.Host, std.tasks.Tasks, Host
     let hiters = 1000u64
     let h = host_sim_new(PathOs.Linux)
     h.env.push(("TEMPO_INPROC_TOOLS".clone(), "1".clone()))
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), mems: program.mems.clone(), host: h.clone() }
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), mems: program.mems.clone(), wf: "".clone(), host: h.clone() }
     let names: Vec<Option<str>> = [.Some("x".clone())]
     let t0 = std.sys.Clock.now()
     let k = 0u64

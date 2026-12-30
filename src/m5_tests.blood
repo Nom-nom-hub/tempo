@@ -1,0 +1,489 @@
+namespace tempo
+
+// M5 pure unit tests: agent lifecycle state machine, budget, mailbox FIFO,
+// workflow journal checkpoint/resume helpers, schema migrations, optimistic
+// concurrency + policy denial on the memory engine, gather/first_ok, parser
+// and checker for agent/workflow/memory declarations, CLI parsing, and one
+// failure test per new diagnostic code (E_AGENT, E_WORKFLOW, E_MIGRATE).
+// Runs on the Blood VM engine and native.
+
+priv fn t5_check(src: str, grants: Vec<str>) -> Result<Program, Raised> {
+    match parse(src) {
+        .Err(e) => .Err(e),
+        .Ok(p) => {
+            let opts = CheckOpts { grants: grants.clone(), enforce_grants: true }
+            check_with(p, opts)
+        },
+    }
+}
+
+priv fn t5_code(src: str, grants: Vec<str>) -> str {
+    match t5_check(src.clone(), grants) {
+        .Ok(_) => "ok".clone(),
+        .Err(e) => e.code.clone(),
+    }
+}
+
+priv fn t5_task(state: str, outcome: Value) -> Value {
+    Value.Rec { ty: "Task".clone(), fields: [("id".clone(), Value.Int(1i64)), ("state".clone(), Value.Text(state.clone())), ("outcome".clone(), outcome.clone()), ("handle".clone(), Value.Text("".clone()))] }
+}
+
+priv fn t5_ok(v: Value) -> Value {
+    Value.Ok { value: v.clone(), report: make_report(true, true, 1u64, 0i64, .None) }
+}
+
+priv fn t5_err(kind: str, msg: str) -> Value {
+    Value.Err { error: mk_fail(kind.clone(), msg.clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
+}
+
+test "m5 unit: agent lifecycle state machine" {
+    let s0 = m5_agent_next("created".clone(), "start".clone())
+    match s0 {
+        .Ok(s) => assert s == "running",
+        .Err(_) => assert false,
+    }
+    // starting a running instance is refused
+    match m5_agent_next("running".clone(), "start".clone()) {
+        .Ok(_) => assert false,
+        .Err(m) => assert m.contains("running"),
+    }
+    match m5_agent_next("running".clone(), "task".clone()) {
+        .Ok(s) => assert s == "running",
+        .Err(_) => assert false,
+    }
+    match m5_agent_next("running".clone(), "drain".clone()) {
+        .Ok(s) => assert s == "draining",
+        .Err(_) => assert false,
+    }
+    match m5_agent_next("draining".clone(), "stop".clone()) {
+        .Ok(s) => assert s == "stopped",
+        .Err(_) => assert false,
+    }
+    match m5_agent_next("stopped".clone(), "task".clone()) {
+        .Ok(_) => assert false,
+        .Err(m) => assert m.contains("stopped"),
+    }
+    match m5_agent_next("stopped".clone(), "stop".clone()) {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+    match m5_agent_next("created".clone(), "stop".clone()) {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+    match m5_agent_next("running".clone(), "fail".clone()) {
+        .Ok(s) => assert s == "failed",
+        .Err(_) => assert false,
+    }
+    match m5_agent_next("created".clone(), "bogus".clone()) {
+        .Ok(_) => assert false,
+        .Err(m) => assert m.contains("unknown agent action"),
+    }
+}
+
+test "m5 unit: budget stop limits and errors" {
+    match m5_budget_take(10i64, 4i64) {
+        .Ok(n) => assert n == 6i64,
+        .Err(_) => assert false,
+    }
+    match m5_budget_take(5i64, 5i64) {
+        .Ok(n) => assert n == 0i64,
+        .Err(_) => assert false,
+    }
+    match m5_budget_take(1i64, 2i64) {
+        .Ok(_) => assert false,
+        .Err(m) => {
+            assert m.contains("budget exhausted")
+            assert m.contains("2")
+            assert m.contains("1")
+        },
+    }
+    match m5_budget_take(5i64, -1i64) {
+        .Ok(_) => assert false,
+        .Err(m) => assert m.contains("negative"),
+    }
+}
+
+test "m5 unit: mailbox FIFO ordering and empty queue" {
+    let (t1, n1) = m5_mailbox_push("".clone(), "first".clone())
+    assert n1 == 1u64
+    let (t2, n2) = m5_mailbox_push(t1.clone(), "second".clone())
+    assert n2 == 2u64
+    let (t3, n3) = m5_mailbox_push(t2.clone(), "third\nline".clone())
+    assert n3 == 3u64
+    assert m5_mailbox_count(t3.clone()) == 3u64
+    // Newlines are flattened so every message stays one queue row.
+    assert t3.contains("third line")
+    let (m1, r1) = m5_mailbox_pop(t3.clone())
+    match m1 {
+        .Some(m) => assert m == "first",
+        .None => assert false,
+    }
+    let (m2, r2) = m5_mailbox_pop(r1.clone())
+    match m2 {
+        .Some(m) => assert m == "second",
+        .None => assert false,
+    }
+    let (m3, r3) = m5_mailbox_pop(r2.clone())
+    match m3 {
+        .Some(m) => assert m == "third line",
+        .None => assert false,
+    }
+    let (m4, r4) = m5_mailbox_pop(r3.clone())
+    match m4 {
+        .None => assert true,
+        .Some(_) => assert false,
+    }
+    assert r4 == ""
+    assert m5_mailbox_count(r4.clone()) == 0u64
+}
+
+test "m5 unit: workflow journal checkpoint and resume helpers" {
+    let text = ""
+    text = "${text}${m5_journal_line("wf".clone(), "runA".clone(), "start".clone(), "".clone(), 1i64)}"
+    text = "${text}${m5_journal_line("wf".clone(), "runA".clone(), "step".clone(), "prepare".clone(), 2i64)}"
+    assert m5_journal_has(text.clone(), "wf".clone(), "runA".clone(), "prepare".clone())
+    assert !m5_journal_has(text.clone(), "wf".clone(), "runA".clone(), "agents".clone())
+    assert !m5_journal_has(text.clone(), "wf".clone(), "runB".clone(), "prepare".clone())
+    assert m5_journal_step_count(text.clone(), "wf".clone(), "runA".clone()) == 1u64
+    assert !m5_journal_done(text.clone(), "wf".clone(), "runA".clone())
+    assert m5_journal_has_any_for(text.clone(), "wf".clone())
+    assert m5_journal_has_any_for(text.clone(), "runA".clone())
+    assert !m5_journal_has_any_for(text.clone(), "other".clone())
+    // Resume appends only the new step and done; committed work is still there.
+    text = "${text}${m5_journal_line("wf".clone(), "runA".clone(), "step".clone(), "agents".clone(), 3i64)}"
+    text = "${text}${m5_journal_line("wf".clone(), "runA".clone(), "done".clone(), "".clone(), 4i64)}"
+    assert m5_journal_step_count(text.clone(), "wf".clone(), "runA".clone()) == 2u64
+    assert m5_journal_done(text.clone(), "wf".clone(), "runA".clone())
+}
+
+test "m5 unit: memory migrations apply forward and refuse gaps or newer schema" {
+    let migs: Vec<M5Migration> = [
+        M5Migration { from_version: 1u64, to_version: 2u64, op: "add".clone(), field: "tag".clone(), value: "v1".clone() },
+        M5Migration { from_version: 2u64, to_version: 3u64, op: "set".clone(), field: "tier".clone(), value: "gold".clone() },
+        M5Migration { from_version: 3u64, to_version: 4u64, op: "remove".clone(), field: "old".clone(), value: "".clone() },
+    ]
+    // Full chain applies in order.
+    match m5_migration_step(1u64, 4u64, migs.clone()) {
+        .Ok(steps) => {
+            assert steps.len() == 3u64
+            assert steps[0u64].to_version == 2u64
+            assert steps[1u64].to_version == 3u64
+            assert steps[2u64].to_version == 4u64
+        },
+        .Err(_) => assert false,
+    }
+    // Already at target: no steps.
+    match m5_migration_step(4u64, 4u64, migs.clone()) {
+        .Ok(steps) => assert steps.len() == 0u64,
+        .Err(_) => assert false,
+    }
+    // Missing step 2 -> 3 is refused with a clear message.
+    let gap: Vec<M5Migration> = [migs[0u64].clone()]
+    match m5_migration_step(1u64, 3u64, gap) {
+        .Ok(_) => assert false,
+        .Err(m) => assert m.contains("missing migration from version 2 to 3"),
+    }
+    // Stored schema newer than declared is refused.
+    match m5_migration_step(5u64, 4u64, migs.clone()) {
+        .Ok(_) => assert false,
+        .Err(m) => assert m.contains("newer than declared"),
+    }
+    // Row transforms: add, set, remove.
+    let row = "{\"id\": \"a\", \"old\": \"gone\"}"
+    let r1 = m5_migrate_row(row.clone(), migs[0u64].clone())
+    match r1.clone() {
+        .Ok(j) => {
+            assert j.contains("\"tag\"")
+            assert j.contains("\"v1\"")
+            assert j.contains("\"old\"")
+        },
+        .Err(_) => assert false,
+    }
+    let j1 = match r1.clone() {
+        .Ok(j) => j,
+        .Err(_) => row.clone(),
+    }
+    let r2 = m5_migrate_row(j1.clone(), migs[1u64].clone())
+    match r2.clone() {
+        .Ok(j) => {
+            assert j.contains("\"tier\"")
+            assert j.contains("\"gold\"")
+        },
+        .Err(_) => assert false,
+    }
+    let j2 = match r2.clone() {
+        .Ok(j) => j,
+        .Err(_) => row.clone(),
+    }
+    let r3 = m5_migrate_row(j2.clone(), migs[2u64].clone())
+    match r3.clone() {
+        .Ok(j) => {
+            assert !j.contains("\"old\"")
+            assert j.contains("\"tag\"")
+            assert j.contains("\"tier\"")
+        },
+        .Err(_) => assert false,
+    }
+    // A non-object row is rejected, not silently rewritten.
+    match m5_migrate_row("\"plain\"".clone(), migs[0u64].clone()) {
+        .Ok(_) => assert false,
+        .Err(m) => assert m.contains("JSON object"),
+    }
+    // "add" keeps an existing field value unchanged.
+    let existing = "{\"id\": \"a\", \"tag\": \"custom\"}"
+    match m5_migrate_row(existing.clone(), migs[0u64].clone()) {
+        .Ok(j) => assert j.contains("\"custom\""),
+        .Err(_) => assert false,
+    }
+}
+
+test "m5 unit: optimistic concurrency and policy denial on the memory engine" {
+    let md = mem_decl_kv("notes".clone(), "m5.notes".clone(), "text".clone(), 0i64, 0i64)
+    let md2 = MemDecl { name: md.name.clone(), kind: md.kind.clone(), ns: md.ns.clone(), value_type: md.value_type.clone(), ttl_default_ns: 0i64, ttl_max_ns: 0i64, allow_read: ["main".clone(), "reader".clone()].clone(), allow_write: ["main".clone()].clone(), allow_delete: ["main".clone()].clone(), allow_query: ["main".clone()].clone(), version: 2u64 }
+    let st = mem_state_new("m5.notes".clone())
+    let p0 = mem_put(md2.clone(), st.clone(), "k".clone(), "v1".clone(), 0i64, 0i64, false, "main".clone())
+    let s1 = match p0.0 {
+        .Ok(ns) => ns,
+        .Err(_) => { assert false; st.clone() },
+    }
+    // Fresh compare-and-set with version 1 succeeds and bumps to version 2.
+    let ok = mem_put_if_version(md2.clone(), s1.clone(), "k".clone(), "v2".clone(), 1u64, 0i64, "main".clone())
+    let s2 = match ok.0 {
+        .Ok(b) => {
+            assert b
+            ok.1
+        },
+        .Err(_) => { assert false; s1.clone() },
+    }
+    // A stale writer still holding version 1 is refused and cannot overwrite v2.
+    let stale = mem_put_if_version(md2.clone(), s2.clone(), "k".clone(), "stale".clone(), 1u64, 0i64, "main".clone())
+    match stale.0 {
+        .Ok(b) => assert !b,
+        .Err(_) => assert false,
+    }
+    let g = mem_get(md2.clone(), s2.clone(), "k".clone(), 0i64, "main".clone())
+    match g.0 {
+        .Ok(.Some(e)) => {
+            assert e.value == "v2"
+            assert e.version == 2u64
+        },
+        _ => assert false,
+    }
+    // Policy denial: a reader identity cannot write, even with a good version.
+    let denied = mem_put_if_version(md2.clone(), s2.clone(), "k".clone(), "hack".clone(), 2u64, 0i64, "reader".clone())
+    match denied.0 {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind == "Denied"
+            assert e.message.contains("reader")
+        },
+    }
+    let g2 = mem_get(md2.clone(), s2.clone(), "k".clone(), 0i64, "main".clone())
+    match g2.0 {
+        .Ok(.Some(e)) => assert e.value == "v2",
+        _ => assert false,
+    }
+    // New key requires expected version 0; a non-zero expectation is a conflict.
+    let new_bad = mem_put_if_version(md2.clone(), s2.clone(), "fresh".clone(), "x".clone(), 3u64, 0i64, "main".clone())
+    match new_bad.0 {
+        .Ok(b) => assert !b,
+        .Err(_) => assert false,
+    }
+}
+
+test "m5 unit: gather waits in order and first_ok picks the first good result" {
+    let t1 = t5_task("failed".clone(), t5_err("Limit".clone(), "first failed".clone()))
+    let t2 = t5_task("done".clone(), t5_ok(Value.Text("good".clone())))
+    let t3 = t5_task("failed".clone(), t5_err("Unavailable".clone(), "third failed".clone()))
+    let tasks: Vec<Value> = [t1.clone(), t2.clone(), t3.clone()]
+    let gathered = m5_gather([Value.List(tasks.clone())])
+    match gathered.clone() {
+        .List(items) => {
+            assert items.len() == 3u64
+            match items[0u64].clone() {
+                .Err { error, .. } => match error {
+                    .Fail { kind, .. } => assert kind == "Limit",
+                    _ => assert false,
+                },
+                _ => assert false,
+            }
+            match items[1u64].clone() {
+                .Ok { value, .. } => assert show(value) == "good",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let first = m5_first_ok([Value.List(tasks.clone())])
+    match first.clone() {
+        .Ok { value, .. } => assert show(value) == "good",
+        _ => assert false,
+    }
+    // Parallel wraps arm values in Outcome; gather unwraps Task outcomes too.
+    let wrapped: Vec<Value> = [t5_ok(t1.clone()), t5_ok(t2.clone())]
+    let g2 = m5_gather([Value.List(wrapped)])
+    match g2.clone() {
+        .List(items) => assert items.len() == 2u64,
+        _ => assert false,
+    }
+    // All failed: first_ok returns the first failure, never raises.
+    let all_bad: Vec<Value> = [t1.clone(), t3.clone()]
+    match m5_first_ok([Value.List(all_bad)]) {
+        .Err { error, .. } => match error {
+            .Fail { kind, message, .. } => {
+                assert kind == "Limit"
+                assert message.contains("first failed")
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    // Empty list is a clear failure.
+    let empty: Vec<Value> = Vec.new()
+    match m5_first_ok([Value.List(empty)]) {
+        .Err { error, .. } => match error {
+            .Fail { message, .. } => assert message.contains("no tasks"),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "m5 unit: parser and checker accept agents, workflow steps and migrations" {
+    let src = r#"memory beans
+    kind kv of text keyed by text
+    namespace "m5.beans"
+    version 2
+    migrate 1 -> 2 { set grade = "a" }
+
+agent greeter
+    purpose "Say hi and read beans."
+    uses memory.read("m5.beans")
+    model none
+{
+    task hi(name: text) -> text
+        uses memory.read("m5.beans")
+    {
+        "hi ${name}"
+    }
+}
+
+workflow flow(tag: text) -> text {
+    step first {
+        print("first ${tag}")
+    }
+    step second {
+        print("second")
+    }
+    "done"
+}
+
+let g = greeter.start(name: "g1", steps: 5)
+let t = g.hi(name: "bob")
+let st = g.status()
+g.stop()
+let o = t.outcome
+print("${o} ${st}")
+let out = flow("x")
+print("${out}")
+"#
+    let grants: Vec<str> = ["memory.read(\"m5.beans\")".clone(), "clock.now".clone()]
+    match t5_check(src, grants) {
+        .Ok(_) => assert true,
+        .Err(e) => {
+            assert false
+            let _ = e
+        },
+    }
+}
+
+test "m5 unit: CLI parses workflow, memory and agent inspect commands" {
+    match parse_args(["workflow".clone(), "list".clone()]) {
+        .Ok(Command.WorkflowList) => assert true,
+        _ => assert false,
+    }
+    match parse_args(["workflow".clone(), "show".clone(), "coordinator_demo".clone()]) {
+        .Ok(Command.WorkflowShow { name }) => assert name == "coordinator_demo",
+        _ => assert false,
+    }
+    match parse_args(["memory".clone(), "list".clone()]) {
+        .Ok(Command.MemoryList) => assert true,
+        _ => assert false,
+    }
+    match parse_args(["memory".clone(), "show".clone(), "m5.notes".clone()]) {
+        .Ok(Command.MemoryShow { ns }) => assert ns == "m5.notes",
+        _ => assert false,
+    }
+    match parse_args(["agent".clone(), "list".clone()]) {
+        .Ok(Command.AgentList) => assert true,
+        _ => assert false,
+    }
+    match parse_args(["agent".clone(), "show".clone(), "worker-1".clone()]) {
+        .Ok(Command.AgentShow { name }) => assert name == "worker-1",
+        _ => assert false,
+    }
+    match parse_args(["m5-bench".clone()]) {
+        .Ok(Command.M5Bench) => assert true,
+        _ => assert false,
+    }
+    match parse_args(["workflow".clone(), "show".clone()]) {
+        .Ok(_) => assert false,
+        .Err(m) => assert m.contains("workflow show"),
+    }
+}
+
+test "m5 unit: E_AGENT fails for an unknown static agent method" {
+    let src = r#"agent greeter
+    purpose "Say hi."
+{
+    task hi() -> text { "hi" }
+}
+let g = greeter.launch(name: "g1")
+print("${g}")
+"#
+    assert t5_code(src, Vec.new()) == "E_AGENT"
+}
+
+test "m5 unit: E_WORKFLOW fails for a step outside a workflow" {
+    let src = r#"fn not_a_workflow() -> unit {
+    step sneaky {
+        print("no")
+    }
+}
+"#
+    assert t5_code(src, Vec.new()) == "E_WORKFLOW"
+}
+
+test "m5 unit: E_MIGRATE fails for a missing migration step" {
+    let src = r#"memory notes
+    kind kv of text keyed by text
+    namespace "m5.notes"
+    version 3
+    migrate 1 -> 2 { add tag = "v1" }
+"#
+    assert t5_code(src, Vec.new()) == "E_MIGRATE"
+}
+
+test "m5 unit: E_MIGRATE fails for a skipped target version and version zero" {
+    let skip = r#"memory notes
+    kind kv of text keyed by text
+    namespace "m5.notes"
+    version 3
+    migrate 1 -> 3 { add tag = "v1" }
+"#
+    assert t5_code(skip, Vec.new()) == "E_MIGRATE"
+    let zero = r#"memory notes
+    kind kv of text keyed by text
+    namespace "m5.notes"
+    version 0
+"#
+    assert t5_code(zero, Vec.new()) == "E_MIGRATE"
+    let badop = r#"memory notes
+    kind kv of text keyed by text
+    namespace "m5.notes"
+    version 2
+    migrate 1 -> 2 { rename tag = "x" }
+"#
+    assert t5_code(badop, Vec.new()) == "E_MIGRATE"
+}

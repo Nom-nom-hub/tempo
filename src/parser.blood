@@ -941,6 +941,12 @@ pub fn p_stmt(mut p: Parser) -> Stmt fails { Raised } {
         let value = p_expr(mut p)?
         return Stmt.Return { value: .Some(value), line: line, col: col }
     }
+    if is_word(k.clone(), "step") {
+        p_bump(mut p)
+        let sname = p_expect_ident(mut p)?
+        let sbody = p_block(mut p)?
+        return Stmt.Step { name: sname, body: sbody, line: line, col: col }
+    }
     if is_word(k.clone(), "for") {
         p_bump(mut p)
         let pat = p_pattern(mut p)?

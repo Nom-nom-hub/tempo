@@ -87,6 +87,7 @@ pub enum Stmt {
     Raise { value: Expr, line: u64, col: u64 }
     Verify { cond: Expr, otherwise: VerifyElse, line: u64, col: u64 }
     For { pat: Pattern, iter: Expr, body: Vec<Stmt>, line: u64, col: u64 }
+    Step { name: str, body: Vec<Stmt>, line: u64, col: u64 }
     While { cond: Expr, body: Vec<Stmt>, line: u64, col: u64 }
     Break { line: u64, col: u64 }
     Continue { line: u64, col: u64 }
@@ -208,6 +209,14 @@ pub struct ImportDecl {
     pub col: u64
 }
 
+pub struct M5Migration {
+    pub from_version: u64
+    pub to_version: u64
+    pub op: str
+    pub field: str
+    pub value: str
+}
+
 pub struct MemoryDecl {
     pub name: str
     pub ns: str
@@ -223,6 +232,8 @@ pub struct MemoryDecl {
     pub session: bool
     pub line: u64
     pub col: u64
+    pub version: u64
+    pub migrations: Vec<M5Migration>
 }
 
 pub struct Program {

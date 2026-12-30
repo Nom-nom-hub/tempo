@@ -50,6 +50,51 @@ pub fn check_builtin(name: str, args: Vec<ArgTy>, line: u64, col: u64) -> Option
         arg_expect(args[0u64].clone(), Ty.Dur, "sleep")?
         return .Some(Ty.Unit)
     }
+    if name == "gather" {
+        need_count(name.clone(), args.clone(), 1u64, line, col)?
+        let ok = match args[0u64].clone().ty {
+            .List(_) => true,
+            .Any => true,
+            _ => false,
+        }
+        if !ok {
+            fail cerr("E_TYPE", "gather expects a list of Task values", line, col)
+        }
+        return .Some(Ty.List(Ty.Outcome(Ty.Any, Ty.Fail)))
+    }
+    if name == "first_ok" {
+        need_count(name.clone(), args.clone(), 1u64, line, col)?
+        let ok = match args[0u64].clone().ty {
+            .List(_) => true,
+            .Any => true,
+            _ => false,
+        }
+        if !ok {
+            fail cerr("E_TYPE", "first_ok expects a list of Task values", line, col)
+        }
+        return .Some(Ty.Outcome(Ty.Any, Ty.Fail))
+    }
+    if name == "ctx_set" {
+        need_count(name.clone(), args.clone(), 2u64, line, col)?
+        arg_expect(args[0u64].clone(), Ty.Text, "ctx_set")?
+        return .Some(Ty.Unit)
+    }
+    if name == "ctx_get" {
+        need_count(name.clone(), args.clone(), 1u64, line, col)?
+        arg_expect(args[0u64].clone(), Ty.Text, "ctx_get")?
+        return .Some(Ty.Maybe(Ty.Text))
+    }
+    if name == "mailbox_post" {
+        need_count(name.clone(), args.clone(), 2u64, line, col)?
+        arg_expect(args[0u64].clone(), Ty.Text, "mailbox_post")?
+        return .Some(Ty.Outcome(Ty.Unit, Ty.Fail))
+    }
+    if name == "mailbox_take" {
+        need_count(name.clone(), args.clone(), 2u64, line, col)?
+        arg_expect(args[0u64].clone(), Ty.Text, "mailbox_take")?
+        arg_expect(args[1u64].clone(), Ty.Dur, "mailbox_take")?
+        return .Some(Ty.Maybe(Ty.Text))
+    }
     if name == "len" {
         need_count(name.clone(), args.clone(), 1u64, line, col)?
         let t = args[0u64].clone().ty
@@ -290,9 +335,12 @@ pub fn field_type(ctx: Ctx, base: Ty, name: str, line: u64, col: u64) -> Ty fail
 }
 
 pub fn check_method(base: Ty, name: str, args: Vec<ArgTy>, line: u64, col: u64) -> Ty fails { Raised } {
-    no_named_args("method '${name}'", args.clone(), line, col)?
     match base.clone() {
         .Any => return Ty.Any,
+        _ => {},
+    }
+    no_named_args("method '${name}'", args.clone(), line, col)?
+    match base.clone() {
         .Param(pn) => {
             fail cerr("E_TYPE", "type parameter '${pn}' has no method '${name}'", line, col)
         },

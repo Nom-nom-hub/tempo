@@ -523,6 +523,9 @@ pub fn chk_free_in_block(stmts: Vec<Stmt>, bound: Vec<str>, mut out: Vec<str>) {
             },
             .Break { .. } => {}
             .Continue { .. } => {}
+            .Step { body, .. } => {
+                chk_free_in_block(body, b.clone(), mut out)
+            },
             .ExprStmt { expr, .. } => chk_free_in_expr(expr, b.clone(), mut out),
         }
         i = i + 1u64

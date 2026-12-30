@@ -944,6 +944,17 @@ pub fn parse_program(mut p: Parser) -> Program fails { Raised } {
                 p_bump(mut p)
                 let d = p_mem_decl(mut p, true, line, col)?
                 mems.push(d)
+            } else if is_word(k2.clone(), "agent") {
+                if is_pub {
+                    fail mkerr("E_PARSE", "'pub' cannot come before 'agent'", line, col)
+                }
+                p_bump(mut p)
+                let ads = p_agent_decls(mut p, line, col)?
+                let ai = 0u64
+                while ai < ads.len() {
+                    fns.push(ads[ai].clone())
+                    ai = ai + 1u64
+                }
             } else if is_later_decl_keyword(word_of(k2.clone())) {
                 let w = word_of(k2.clone())
                 fail mkerr("E_UNSUPPORTED", "declaration '${w}' is not part of Tempo M1", p_line(p), p_col(p))
