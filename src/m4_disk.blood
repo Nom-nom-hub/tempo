@@ -417,6 +417,21 @@ fn m4_file_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+fn m4_ps_state(pid: u64) -> str needs { std.sys.Host } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, "ps -o stat= -p ${pid} 2>/dev/null".clone())
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    match r {
+        .Ok(ch) => {
+            let _w: Result<Option<std.sys.Exit>, std.sys.IoError> = try { ch.wait_within(500000000u64)? }
+            let out: std.sys.Output = ch.close() ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 }
+            out.stdout.trim()
+        },
+        .Err(_) => "".clone(),
+    }
+}
+
 fn m4_pid_alive(pid: u64) -> bool needs { std.sys.Host } {
     if worker_pid_gone(pid) {
         return false
@@ -426,6 +441,12 @@ fn m4_pid_alive(pid: u64) -> bool needs { std.sys.Host } {
         let idx = std.text.find(stat.clone(), ") ".clone()) ?? 0u64
         let at = idx + 2u64
         if idx > 0u64 && at < stat.len() && stat[at..at + 1u64] == "Z" {
+            return false
+        }
+    }
+    if stat == "" {
+        let ps = m4_ps_state(pid)
+        if ps.starts_with("Z") {
             return false
         }
     }
@@ -441,7 +462,7 @@ fn m4_worker_pid(dir: str) -> u64 needs { std.sys.Host } {
 
 fn m4_kill_pid(pid: u64) needs { std.sys.Host } {
     let pid_s = "${pid}"
-    let script = "for c in $$(ps -o pid= --ppid ${pid_s} 2>/dev/null); do kill -9 -$$c 2>/dev/null; kill -9 $$c 2>/dev/null; done; kill -9 -${pid_s} 2>/dev/null; kill -9 ${pid_s} 2>/dev/null; exit 0"
+    let script = "ps -A -o pid=,ppid= 2>/dev/null | while read p pp; do if [ \"$$pp\" = \"${pid_s}\" ]; then kill -9 -$$p 2>/dev/null; kill -9 $$p 2>/dev/null; fi; done; kill -9 -${pid_s} 2>/dev/null; kill -9 ${pid_s} 2>/dev/null; exit 0"
     let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
     std.sys.arg(mut cmd, "-c".clone())
     std.sys.arg(mut cmd, script.clone())

@@ -814,7 +814,7 @@ fn real_task_cancel(handle: str) -> Value needs { std.sys.Fs, std.sys.Process, s
     std.sys.arg(mut cmd, "-c".clone())
     // Kill each direct child's process group too (a process.run child leads
     // its own group), then the task child's own group.
-    std.sys.arg(mut cmd, "for c in $$(ps -o pid= --ppid ${pid} 2>/dev/null); do kill -9 -$$c 2>/dev/null; kill -9 $$c 2>/dev/null; done; kill -9 -${pid} 2>/dev/null; kill -9 ${pid} 2>/dev/null; exit 0".clone())
+    std.sys.arg(mut cmd, "ps -A -o pid=,ppid= 2>/dev/null | while read p pp; do if [ \"$$pp\" = \"${pid}\" ]; then kill -9 -$$p 2>/dev/null; kill -9 $$p 2>/dev/null; fi; done; kill -9 -${pid} 2>/dev/null; kill -9 ${pid} 2>/dev/null; exit 0".clone())
     let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
     match r {
         .Ok(ch) => {

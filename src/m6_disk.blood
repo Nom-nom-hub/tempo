@@ -432,7 +432,7 @@ fn m6_cand_cleanup(dir: str) needs { std.sys.Host } {
     let pid = m6_cand_pid(dir.clone())
     if m6_cand_alive(pid) {
         let ps = "${pid}"
-        let script = "for c in $$(ps -o pid= --ppid ${ps} 2>/dev/null); do kill -9 -$$c 2>/dev/null; kill -9 $$c 2>/dev/null; done; kill -9 -${ps} 2>/dev/null; kill -9 ${ps} 2>/dev/null; exit 0"
+        let script = "ps -A -o pid=,ppid= 2>/dev/null | while read p pp; do if [ \"$$pp\" = \"${ps}\" ]; then kill -9 -$$p 2>/dev/null; kill -9 $$p 2>/dev/null; fi; done; kill -9 -${ps} 2>/dev/null; kill -9 ${ps} 2>/dev/null; exit 0"
         let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
         std.sys.arg(mut cmd, "-c".clone())
         std.sys.arg(mut cmd, script.clone())

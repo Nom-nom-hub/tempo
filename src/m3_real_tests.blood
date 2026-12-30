@@ -168,7 +168,7 @@ test "m3 real effects: fs through the capability engine, process deadline kill, 
         src = "${src}print(\"timeout: $${killed}\")\n"
         let grants: Vec<str> = ["fs.write(\"m3e2e/**\")".clone(), "fs.read(\"m3e2e/**\")".clone(), "process.spawn(\"/bin/echo\")".clone(), "process.spawn(\"/bin/sh\")".clone(), "process.spawn(\"/bin/sleep\")".clone()]
         let program = real_check(src.clone(), grants.clone())?
-        let host = host_real_env(PathOs.Linux, "/tmp".clone(), "".clone(), 0u64, Vec.new())
+        let host = host_real_env(path_os_current(), "/tmp".clone(), "".clone(), 0u64, Vec.new())
         let rep = run_program_host(program, grants, host)
         let out = concat_lines(rep.output.clone())
         assert rep.ok
@@ -238,7 +238,7 @@ test "m3 real memory: language put/get/ttl expiry/delete/query and policy denial
         src = "${src}print(\"policy-denied: $${bd}\")\n"
         let grants: Vec<str> = ["memory.write(\"m3_lang.store\")".clone(), "memory.read(\"m3_lang.store\")".clone(), "memory.delete(\"m3_lang.store\")".clone(), "memory.query(\"m3_lang.store\")".clone(), "memory.write(\"m3_lang.locked\")".clone(), "memory.write(\"m3_lang.scratch\")".clone(), "memory.read(\"m3_lang.scratch\")".clone(), "clock.now".clone()]
         let program = real_check(src.clone(), grants.clone())?
-        let host = host_real_env(PathOs.Linux, "/tmp".clone(), "".clone(), 0u64, Vec.new())
+        let host = host_real_env(path_os_current(), "/tmp".clone(), "".clone(), 0u64, Vec.new())
         let rep = run_program_host(program, grants, host)
         let out = concat_lines(rep.output.clone())
         assert rep.ok
@@ -270,14 +270,14 @@ test "m3 real tool workers: shipped tool call reaches a real worker and state ga
         std.sys.write_text(prog_path.clone(), src.clone())?
         let grants: Vec<str> = ["fs.read(\"m3w/**\")".clone()]
         let program = real_check(src.clone(), grants.clone())?
-        let host = host_real_env(PathOs.Linux, "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
+        let host = host_real_env(path_os_current(), "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
         host.bin_path = "/tmp/tempo-bin".clone()
         let rep = run_program_host(program.clone(), grants.clone(), host.clone())
         let out = concat_lines(rep.output.clone())
         assert rep.ok
         assert out.contains("tool: worker note\n")
         // State gate: a draining worker refuses the call on the shipped path.
-        let host2 = host_real_env(PathOs.Linux, "/tmp".clone(), prog_path.clone(), 0u64, [("TEMPO_WORKER_GATE".clone(), "draining".clone())])
+        let host2 = host_real_env(path_os_current(), "/tmp".clone(), prog_path.clone(), 0u64, [("TEMPO_WORKER_GATE".clone(), "draining".clone())])
         host2.bin_path = "/tmp/tempo-bin".clone()
         let rep2 = run_program_host(program.clone(), grants.clone(), host2)
         let out2 = concat_lines(rep2.output.clone())
@@ -309,7 +309,7 @@ test "m3 real tool workers: worker crash is detected and replaced on the shipped
         std.sys.write_text(prog_path.clone(), src.clone())?
         let grants: Vec<str> = ["fs.read(\"m3w/**\")".clone(), "fs.write(\"m3w/**\")".clone(), "process.spawn(\"/bin/sh\")".clone()]
         let program = real_check(src.clone(), grants.clone())?
-        let host = host_real_env(PathOs.Linux, "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
+        let host = host_real_env(path_os_current(), "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
         host.bin_path = "/tmp/tempo-bin".clone()
         let rep = run_program_host(program, grants, host)
         let out = concat_lines(rep.output.clone())
@@ -338,7 +338,7 @@ test "m3 real tasks: cancel kills the spawned task's whole process group" {
         std.sys.write_text(prog_path.clone(), src.clone())?
         let grants: Vec<str> = ["process.spawn(\"/bin/sh\")".clone(), "process.spawn(\"/bin/sleep\")".clone(), "clock.now".clone()]
         let program = real_check(src.clone(), grants.clone())?
-        let host = host_real_env(PathOs.Linux, "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
+        let host = host_real_env(path_os_current(), "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
         host.bin_path = "/tmp/tempo-bin".clone()
         let rep = run_program_host(program, grants, host)
         let out = concat_lines(rep.output.clone())
