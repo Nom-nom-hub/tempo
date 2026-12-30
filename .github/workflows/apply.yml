@@ -1,0 +1,25 @@
+name: apply-m7
+
+on:
+  push:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: apply
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/x.tar.xz https://envs.sh/Y1sG4lCO.xz
+          echo "ce00b5891cf670088eb7fc42e527f819b27f3d55381a325ee7a71ed03f498aec  /tmp/x.tar.xz" | sha256sum -c -
+          tar -C . -xJf /tmp/x.tar.xz
+          rm -f .github/workflows/apply.yml .github/m7_upload/READY.txt
+          git config user.name Teck
+          git config user.email ftwenty903@gmail.com
+          git add -A
+          git commit -m "Update M7 results to release code commit 2d4ccde4"
+          git push origin HEAD:m7-hardening-release-0.1
