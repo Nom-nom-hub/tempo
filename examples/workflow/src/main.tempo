@@ -1,0 +1,83 @@
+# Tempo M3 example: race + parallel under scoped capabilities, a verified
+# report, and a runaway tool call killed at its deadline.
+#
+# Run: tempo run examples/workflow --report
+
+tool read_guide(name: text) -> text
+    version 1.0.0
+    purpose "Read one file inside docs/**."
+    uses fs.read("docs/**")
+{
+    fs.read("docs/${name}") ?? "missing"
+}
+
+tool fetch_status() -> text
+    version 1.0.0
+    purpose "Call the one allowed host."
+    uses net.get("api.example.test:443")
+{
+    net.get("api.example.test:443") ?? "offline"
+}
+
+tool run_echo(tag: text) -> text
+    version 1.0.0
+    purpose "Run one allowed program."
+    uses process.spawn("/bin/echo")
+{
+    process.run("/bin/echo", [tag], 5s) ?? "no echo"
+}
+
+fn slow_arm() -> text
+    uses clock.now
+{
+    sleep(300ms)
+    "slow"
+}
+
+tool slow_call() -> text
+    version 1.0.0
+    purpose "A runaway tool call with a deadline."
+    uses clock.now
+{
+    sleep(5s)
+    "too late"
+}
+
+workflow triage(ticket: text) -> Outcome<text, Failure>
+    uses fs.read("docs/**"), net.get("api.example.test:443"), process.spawn("/bin/echo"), clock.now
+{
+    verified {
+        let docs = parallel(limit: 2) {
+            grammar: read_guide("03-grammar.md") ?? "missing",
+            types: read_guide("05-types.md") ?? "missing",
+            status: fetch_status() ?? "offline",
+        }
+        let grammar_text = docs.grammar ?? "missing"
+        let types_text = docs.types ?? "missing"
+        let guide_text = grammar_text
+        let status_text = docs.status ?? "offline"
+        verify grammar_text.len() > 1000 else raise Unverified("docs/03-grammar.md was not read from disk")
+        verify types_text.contains("Outcome") else raise Unverified("docs/05-types.md was not read from disk")
+        print("grammar-bytes: ${grammar_text.len()}")
+        print("types-bytes: ${types_text.len()}")
+        print("status: ${status_text}")
+        let echoed = run_echo(ticket) ?? "no echo"
+        verify echoed.trim() == ticket else raise Unverified("echo output did not match ticket")
+        print("echo: ${echoed.trim()}")
+        let picked_arm = race {
+            fast: "cached ${ticket}",
+            slow: slow_arm(),
+        }
+        let picked = picked_arm ?? "none"
+        print("picked: ${picked}")
+        let late = timeout(20ms) { slow_call() ?? "late" }
+        verify late is err(Timeout) else raise Unverified("runaway tool was not killed at its deadline")
+        print("runaway: killed at deadline")
+        "triage ${ticket}: ${picked}, grammar=${grammar_text.len()}, types=${types_text.len()}, echo=${echoed.trim()}, status=${status_text}"
+    }
+}
+
+let result = triage("t1")
+let outcome_text = result ?? "failed"
+print("outcome: ${outcome_text}")
+print("verified: ${result.report.verified}")

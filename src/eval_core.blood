@@ -144,7 +144,7 @@ pub fn eval_binary_vals(op: str, lv: Value, rv: Value, line: u64, col: u64) -> V
     }
 }
 
-pub fn eval_record_lit(ev: Ev, mut env: Env, name: str, fields: Vec<(str, Expr)>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_record_lit(ev: Ev, mut env: Env, name: str, fields: Vec<(str, Expr)>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
     if name == "" {
         let out_fields: Vec<(str, Value)> = Vec.new()
@@ -238,7 +238,7 @@ pub fn eval_record_lit(ev: Ev, mut env: Env, name: str, fields: Vec<(str, Expr)>
     fail throw_fail("Internal", "unknown record or case '${name}'", line, col)
 }
 
-pub fn eval_args(ev: Ev, mut env: Env, args: Vec<Arg>) -> ArgEval needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_args(ev: Ev, mut env: Env, args: Vec<Arg>) -> ArgEval needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let names: Vec<Option<str>> = Vec.new()
     let vals: Vec<Value> = Vec.new()
     let out: Vec<str> = Vec.new()
@@ -272,19 +272,67 @@ pub fn merge_out_simple(mut out: Vec<str>, more: Vec<str>) {
     }
 }
 
-pub fn eval_call(ev: Ev, mut env: Env, callee: Expr, args: Vec<Arg>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_call(ev: Ev, mut env: Env, callee: Expr, args: Vec<Arg>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     match callee {
         .Field { base, name, .. } => {
-            let av = eval_args(ev.clone(), mut env, args)?
-            let me = eval_method(ev, mut env, base, name, av.vals, line, col)?
-            let acc = Evaluated { val: me.val, out: av.out.clone(), steps: av.steps + me.steps, flow: .None }
-            merge_out(mut acc, me.out)
-            acc
+            let cap_mod: Option<str> = match base.clone() {
+                .Ident { name: bn, .. } => {
+                    if is_cap_module(bn.clone()) && env_get(env.clone(), bn.clone()).is_none() {
+                        .Some(bn)
+                    } else {
+                        .None
+                    }
+                },
+                _ => .None,
+            }
+            match cap_mod {
+                .Some(m) => {
+                    let av = eval_args(ev.clone(), mut env, args)?
+                    let ce = eval_m3_cap(ev, m, name, av.vals, "main".clone())
+                    let acc = Evaluated { val: ce.val, out: av.out.clone(), steps: av.steps + ce.steps, flow: .None }
+                    merge_out(mut acc, ce.out)
+                    acc
+                },
+                .None => {
+                    let av = eval_args(ev.clone(), mut env, args)?
+                    let mem_md: Option<MemoryDecl> = match base.clone() {
+                        .Ident { name: bn, .. } => match env_get(env.clone(), bn.clone()) {
+                            .None => if bn == "memory" { .None } else { mem_decl_by_name(ev.mems.clone(), bn.clone()) },
+                            .Some(_) => .None,
+                        },
+                        _ => .None,
+                    }
+                    match mem_md {
+                        .Some(md) => {
+                            let me = eval_mem_call(ev, md, name, av.names.clone(), av.vals.clone(), line, col)
+                            let acc = Evaluated { val: me.val, out: av.out.clone(), steps: av.steps + me.steps, flow: .None }
+                            merge_out(mut acc, me.out)
+                            acc
+                        },
+                        .None => {
+                            let me = eval_method(ev, mut env, base, name, av.vals, line, col)?
+                            let acc = Evaluated { val: me.val, out: av.out.clone(), steps: av.steps + me.steps, flow: .None }
+                            merge_out(mut acc, me.out)
+                            acc
+                        },
+                    }
+                },
+            }
         },
         .Ident { name, .. } => {
             let av = eval_args(ev.clone(), mut env, args)?
+            let fv = env_get(env.clone(), name.clone())
+            let is_fn_val = match fv.clone() {
+                .Some(v) => match v {
+                    .Rec { ty, .. } => ty == "Fn",
+                    _ => false,
+                },
+                .None => false,
+            }
             let res: Evaluated = {
-                if is_builtin_fn_name(name.clone()) {
+                if is_fn_val {
+                    eval_m3_fn_try(ev.clone(), fv, av.names.clone(), av.vals.clone(), line, col)?
+                } else if is_builtin_fn_name(name.clone()) {
                     eval_builtin(name.clone(), av.vals.clone(), line, col)?
                 } else if is_error_kind(name.clone()) {
                     let msg = if av.vals.len() == 1u64 {
@@ -379,7 +427,7 @@ pub fn eval_unary(op: str, v: Value, line: u64, col: u64) -> Value fails { Throw
     }
 }
 
-pub fn eval_expr(mut env: Env, ev: Ev, e: Expr) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_expr(mut env: Env, ev: Ev, e: Expr) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     match e {
         .UnitLit { .. } => mk_eval(Value.Unit, 1u64),
         .BoolLit { value, .. } => mk_eval(Value.Bool(value), 1u64),
@@ -409,6 +457,9 @@ pub fn eval_expr(mut env: Env, ev: Ev, e: Expr) -> Evaluated needs { std.tasks.T
             match local {
                 .Some(v) => mk_eval(v, 1u64),
                 .None => {
+                    if ev_find_fn(ev.clone(), name.clone()).is_some() {
+                        return mk_eval(Value.Rec { ty: "Fn".clone(), fields: [("name".clone(), Value.Text(name.clone()))] }, 1u64)
+                    }
                     if is_error_kind(name.clone()) {
                         return mk_eval(Value.Fail { kind: name.clone(), message: "", retryable: false }, 1u64)
                     }
@@ -644,15 +695,15 @@ pub fn eval_expr(mut env: Env, ev: Ev, e: Expr) -> Evaluated needs { std.tasks.T
         .Sequence { body, .. } => eval_sequence(ev, body, env),
         .Timeout { dur, body, line, col } => eval_timeout(ev, dur, body, mut env, line, col)?,
         .Verified { body, .. } => eval_verified(ev, body, env),
-        .Spawn { line, col, .. } => fail throw_fail("Internal", "'spawn' is not supported in M1", line, col),
-        .Cancel { line, col, .. } => fail throw_fail("Internal", "'cancel' is not supported in M1", line, col),
-        .Await { line, col, .. } => fail throw_fail("Internal", "'await' is not supported in M1", line, col),
-        .With { line, col, .. } => fail throw_fail("Internal", "'with' layers are not supported in M1", line, col),
+        .Spawn { expr, line, col } => eval_m3_spawn(ev, env.clone(), expr, line, col)?,
+        .Cancel { expr, line, col } => eval_m3_cancel(ev, mut env, expr, line, col)?,
+        .Await { expr, line, col } => eval_m3_await(ev, mut env, expr, line, col)?,
+        .With { layer, body, line, col } => eval_m3_with(ev, env.clone(), layer, body, line, col)?,
         .Block { body, .. } => eval_block(mut env, ev, body)?,
     }
 }
 
-pub fn eval_if_branches(ev: Ev, mut env: Env, yes: Vec<Stmt>, no: Option<ElseBranch>, b: bool) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_if_branches(ev: Ev, mut env: Env, yes: Vec<Stmt>, no: Option<ElseBranch>, b: bool) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     if b {
         return eval_block(mut env, ev, yes)?
     }
@@ -665,7 +716,7 @@ pub fn eval_if_branches(ev: Ev, mut env: Env, yes: Vec<Stmt>, no: Option<ElseBra
     }
 }
 
-pub fn eval_block(mut env: Env, ev: Ev, stmts: Vec<Stmt>) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_block(mut env: Env, ev: Ev, stmts: Vec<Stmt>) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let mark = env.vars.len()
     let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
     let i = 0u64
@@ -697,7 +748,7 @@ pub fn eval_block(mut env: Env, ev: Ev, stmts: Vec<Stmt>) -> Evaluated needs { s
     acc
 }
 
-pub fn eval_stmt(ev: Ev, mut env: Env, st: Stmt) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_stmt(ev: Ev, mut env: Env, st: Stmt) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     match st {
         .Let { pat, value, line, col, .. } => {
             let ve = eval_expr(mut env, ev, value)?

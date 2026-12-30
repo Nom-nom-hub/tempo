@@ -1,0 +1,274 @@
+namespace tempo
+
+// Tempo M3 execution reports and traces: versioned JSON report, spans, checks,
+// and the audit log line encoder. Report schema version is 1.
+
+pub const REPORT_SCHEMA: u64 = 1u64
+
+pub struct Span {
+    pub id: u64
+    pub parent: u64
+    pub kind: str
+    pub name: str
+    pub started_at: i64
+    pub duration_ns: i64
+    pub outcome: str
+    pub attempt: u64
+    pub bytes_in: u64
+    pub bytes_out: u64
+    pub version: str
+}
+
+pub struct Check {
+    pub name: str
+    pub passed: bool
+    pub span: u64
+}
+
+pub struct Trace {
+    pub spans: Vec<Span>
+    pub checks: Vec<Check>
+    pub caps: Vec<str>
+    pub next_id: u64
+}
+
+pub fn trace_new() -> Trace {
+    Trace { spans: Vec.new(), checks: Vec.new(), caps: Vec.new(), next_id: 1u64 }
+}
+
+pub fn span_new(id: u64, parent: u64, kind: str, name: str, started_at: i64, duration_ns: i64, outcome: str) -> Span {
+    Span { id: id, parent: parent, kind: kind.clone(), name: name.clone(), started_at: started_at, duration_ns: duration_ns, outcome: outcome.clone(), attempt: 1u64, bytes_in: 0u64, bytes_out: 0u64, version: "".clone() }
+}
+
+pub fn trace_add_span(trace: Trace, s: Span) -> (Trace, u64) {
+    let out = trace.clone()
+    let id = out.next_id
+    out.next_id = id + 1u64
+    let mut_s = s.clone()
+    mut_s.id = id
+    out.spans.push(mut_s)
+    (out, id)
+}
+
+pub fn trace_add(trace: Trace, parent: u64, kind: str, name: str, started_at: i64, duration_ns: i64, outcome: str) -> (Trace, u64) {
+    let out = trace.clone()
+    let id = out.next_id
+    out.next_id = id + 1u64
+    out.spans.push(span_new(id, parent, kind.clone(), name.clone(), started_at, duration_ns, outcome.clone()))
+    (out, id)
+}
+
+pub fn trace_add_check(trace: Trace, name: str, passed: bool, span: u64) -> Trace {
+    let out = trace.clone()
+    out.checks.push(Check { name: name.clone(), passed: passed, span: span })
+    out
+}
+
+pub fn trace_add_cap(trace: Trace, cap: str) -> Trace {
+    let out = trace.clone()
+    if !ev_name_in(out.caps.clone(), cap.clone()) {
+        out.caps.push(cap.clone())
+    }
+    out
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out = "${out}\\\""
+        } else if b == 92u8 {
+            out = "${out}\\\\"
+        } else if b == 10u8 {
+            out = "${out}\\n"
+        } else if b == 13u8 {
+            out = "${out}\\r"
+        } else if b == 9u8 {
+            out = "${out}\\t"
+        } else {
+            let one = s[i..i + 1u64].clone()
+            out = "${out}${one}"
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn span_json(s: Span) -> str {
+    "{\"id\":${s.id},\"parent\":${s.parent},\"kind\":\"${json_escape(s.kind)}\",\"name\":\"${json_escape(s.name)}\",\"started_at\":${s.started_at},\"duration_ns\":${s.duration_ns},\"outcome\":\"${json_escape(s.outcome)}\",\"attempt\":${s.attempt},\"bytes_in\":${s.bytes_in},\"bytes_out\":${s.bytes_out},\"version\":\"${json_escape(s.version)}\"}"
+}
+
+pub fn check_json(c: Check) -> str {
+    let p = if c.passed { "true" } else { "false" }
+    "{\"name\":\"${json_escape(c.name)}\",\"passed\":${p},\"span\":${c.span}}"
+}
+
+pub fn report_schema() -> str {
+    "{\"schema\":${REPORT_SCHEMA},\"fields\":[\"schema\",\"ok\",\"verified\",\"steps\",\"duration_ns\",\"failed_step\",\"checks\",\"capabilities_used\",\"trace\"]}"
+}
+
+/// Versioned JSON report (schema 1). The same field set is used for verified
+/// blocks, tool calls, and whole runs.
+pub fn report_json(ok: bool, verified: bool, steps: u64, duration_ns: i64, trace: Trace, failed_step: Option<str>) -> str {
+    let ok_s = if ok { "true" } else { "false" }
+    let ver_s = if verified { "true" } else { "false" }
+    let fs_s = match failed_step {
+        .Some(n) => "\"${json_escape(n)}\"",
+        .None => "null".clone(),
+    }
+    let checks = ""
+    let i = 0u64
+    while i < trace.checks.len() {
+        if i > 0u64 {
+            checks = "${checks},"
+        }
+        checks = "${checks}${check_json(trace.checks[i].clone())}"
+        i = i + 1u64
+    }
+    let caps = ""
+    let i = 0u64
+    while i < trace.caps.len() {
+        if i > 0u64 {
+            caps = "${caps},"
+        }
+        caps = "${caps}\"${json_escape(trace.caps[i])}\""
+        i = i + 1u64
+    }
+    let spans = ""
+    let i = 0u64
+    while i < trace.spans.len() {
+        if i > 0u64 {
+            spans = "${spans},"
+        }
+        spans = "${spans}${span_json(trace.spans[i].clone())}"
+        i = i + 1u64
+    }
+    "{\"schema\":${REPORT_SCHEMA},\"ok\":${ok_s},\"verified\":${ver_s},\"steps\":${steps},\"duration_ns\":${duration_ns},\"failed_step\":${fs_s},\"checks\":[${checks}],\"capabilities_used\":[${caps}],\"trace\":[${spans}]}"
+}
+
+/// Text rendering of spans for `tempo run --report`.
+pub fn report_spans_text(trace: Trace) -> str {
+    let out = "spans:\n"
+    let i = 0u64
+    while i < trace.spans.len() {
+        let s = trace.spans[i].clone()
+        out = "${out}  #${s.id} parent=${s.parent} ${s.kind} ${s.name} ${s.outcome} ${s.duration_ns}ns\n"
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < trace.checks.len() {
+        let c = trace.checks[j].clone()
+        let p = if c.passed { "ok" } else { "FAIL" }
+        out = "${out}  check ${c.name} ${p}\n"
+        j = j + 1u64
+    }
+    let k = 0u64
+    while k < trace.caps.len() {
+        out = "${out}  cap ${trace.caps[k]}\n"
+        k = k + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Report values in the Tempo value model
+// ---------------------------------------------------------------------------
+
+pub fn span_value(s: Span) -> Value {
+    let fields: Vec<(str, Value)> = [
+        ("id", Value.Int(s.id.to_i64())),
+        ("parent", Value.Int(s.parent.to_i64())),
+        ("kind", Value.Text(s.kind.clone())),
+        ("name", Value.Text(s.name.clone())),
+        ("started_at", Value.Int(s.started_at)),
+        ("duration", Value.Dur(s.duration_ns)),
+        ("outcome", Value.Text(s.outcome.clone())),
+        ("attempt", Value.Int(s.attempt.to_i64())),
+        ("bytes_in", Value.Int(s.bytes_in.to_i64())),
+        ("bytes_out", Value.Int(s.bytes_out.to_i64())),
+        ("version", Value.Text(s.version.clone())),
+    ]
+    Value.Rec { ty: "Span".clone(), fields: fields }
+}
+
+pub fn check_value(c: Check) -> Value {
+    let fields: Vec<(str, Value)> = [
+        ("name", Value.Text(c.name.clone())),
+        ("passed", Value.Bool(c.passed)),
+        ("span", Value.Int(c.span.to_i64())),
+    ]
+    Value.Rec { ty: "Check".clone(), fields: fields }
+}
+
+/// Build the `Report` record including trace, checks, and capabilities_used.
+pub fn report_value(ok: bool, verified: bool, steps: u64, duration_ns: i64, trace: Trace, failed_step: Option<str>, side_effect_committed: bool) -> Value {
+    let fs: Value = match failed_step {
+        .Some(s) => Value.Some(Value.Text(s.clone())),
+        .None => Value.NoneV,
+    }
+    let sv: Vec<Value> = Vec.new()
+    let i = 0u64
+    while i < trace.spans.len() {
+        sv.push(span_value(trace.spans[i].clone()))
+        i = i + 1u64
+    }
+    let cv: Vec<Value> = Vec.new()
+    let i = 0u64
+    while i < trace.checks.len() {
+        cv.push(check_value(trace.checks[i].clone()))
+        i = i + 1u64
+    }
+    let capsv: Vec<Value> = Vec.new()
+    let i = 0u64
+    while i < trace.caps.len() {
+        capsv.push(Value.Text(trace.caps[i].clone()))
+        i = i + 1u64
+    }
+    let fields: Vec<(str, Value)> = [
+        ("ok", Value.Bool(ok)),
+        ("verified", Value.Bool(verified)),
+        ("steps", Value.Int(steps.to_i64())),
+        ("duration", Value.Dur(duration_ns)),
+        ("trace", Value.List(sv)),
+        ("checks", Value.List(cv)),
+        ("capabilities_used", Value.List(capsv)),
+        ("failed_step", fs),
+        ("side_effect_committed", Value.Bool(side_effect_committed)),
+    ]
+    Value.Rec { ty: "Report".clone(), fields: fields }
+}
+
+pub fn report_field_count(r: Value) -> u64 {
+    match r {
+        .Rec { fields, .. } => fields.len(),
+        _ => 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audit log: append-only text lines, one JSON object per entry
+// ---------------------------------------------------------------------------
+
+pub fn audit_log_lines(entries: Vec<AuditEntry>) -> str {
+    let out = ""
+    let i = 0u64
+    while i < entries.len() {
+        out = "${out}${audit_json(entries[i].clone())}\n"
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn audit_count_outcome(entries: Vec<AuditEntry>, outcome: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].outcome == outcome {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}

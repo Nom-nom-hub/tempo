@@ -4,11 +4,11 @@ namespace tempo
 // evaluator, contracts, reports, and the parallel combinators.
 // Run with: cd src && blood test --engine vm
 
-priv fn run_src(src: str) -> RunReport needs { std.tasks.Tasks } {
+priv fn run_src(src: str) -> RunReport needs {  std.tasks.Tasks , HostOps } {
     match parse(src.clone()) {
-        .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col },
+        .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col, engine: "tree-walk".clone(), fallback: "" },
         .Ok(p) => match check(p) {
-            .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col },
+            .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col, engine: "tree-walk".clone(), fallback: "" },
             .Ok(cp) => run_program(cp),
         },
     }
@@ -34,7 +34,7 @@ priv fn ec_code(src: str) -> str {
     }
 }
 
-priv fn timed(src: str) -> (RunReport, u64) needs { std.tasks.Tasks } {
+priv fn timed(src: str) -> (RunReport, u64) needs {  std.tasks.Tasks , HostOps } {
     let t0 = std.tasks.fiber_now()
     let r = run_src(src)
     let t1 = std.tasks.fiber_now()
@@ -46,7 +46,7 @@ priv fn timed(src: str) -> (RunReport, u64) needs { std.tasks.Tasks } {
 // ---------------------------------------------------------------------------
 
 test "lexer: numbers, durations, strings, comments" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let q = "\""
         let hash = "#"
         let raw_line = "print(r#${q}a\\nb $${x}${q}${hash})\n"
@@ -58,7 +58,7 @@ test "lexer: numbers, durations, strings, comments" {
     }
 }
 
-test "parser: rejects M2+ declarations and bad syntax" {
+test "parser: accepts memory declarations, rejects later declarations and bad syntax" {
     let codes = ""
     codes = "${codes}${ec_code("agent a\n    purpose \"x\"\n{\n}\n")},"
     codes = "${codes}${ec_code("memory m\n    kind kv of int keyed by text\n")},"
@@ -69,13 +69,17 @@ test "parser: rejects M2+ declarations and bad syntax" {
     codes = "${codes}${ec_code("print(\"abc)\n")},"
     codes = "${codes}${ec_code("fn f( {\n")},"
     codes = "${codes}${ec_code("let x = \n")}"
-    let expected = "E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_LEX,E_LEX,E_PARSE,E_PARSE"
+    let expected = "E_UNSUPPORTED,ok,ok,E_UNSUPPORTED,E_UNSUPPORTED,E_LEX,E_LEX,E_PARSE,E_PARSE"
+    match parse("memory m\n    kind kv of int keyed by text\n") {
+        .Ok(prog) => assert prog.mems.len() == 1u64,
+        .Err(_) => assert false,
+    }
     assert codes == expected
 }
 
 test "parser: tool metadata and clauses are recorded" {
     let src = "tool double(n: int) -> int\n    version 1.0.0\n    purpose \"Double a number.\"\n    uses clock.now\n    raises ToolError\n    requires n >= 0\n    ensures result >= 0\n{\n    n * 2\n}\n"
-    let report = provide { std.tasks.Tasks.Deterministic } { run_src(src) }
+    let report = provide { std.tasks.Tasks.Deterministic, HostOps.Sim } { run_src(src) }
     assert report.ok
     match parse(src) {
         .Ok(prog) => {
@@ -95,7 +99,7 @@ test "parser: tool metadata and clauses are recorded" {
 
 test "parser: comments, pub, workflow, anonymous records, semicolons" {
     let src = "pub fn one() -> int { 1 }\nworkflow flow(x: int) -> int raises Failure {\n    let row = { a: x, b: \"t\" }\n    row.a\n}\nlet r = { a: one(), b: \"x\" }\nprint(r.a); print(r.b)\n"
-    let r = provide { std.tasks.Tasks.Deterministic } { run_src(src) }
+    let r = provide { std.tasks.Tasks.Deterministic, HostOps.Sim } { run_src(src) }
     assert r.ok
     assert concat_lines(r.output) == "1\nx\n"
 }
@@ -140,7 +144,7 @@ print(o ?? -1)
 print(name)
 print(p.x + ORIGIN.x)
 "#;
-    let r = provide { std.tasks.Tasks.Deterministic } { run_src(src) }
+    let r = provide { std.tasks.Tasks.Deterministic, HostOps.Sim } { run_src(src) }
     assert r.ok
     assert concat_lines(r.output) == "6\n-1\n0\n2\nshape\n1\n"
 }
@@ -162,12 +166,12 @@ test "checker: error codes for bad programs" {
     codes = "${codes}${ec_code("break\n")},"
     codes = "${codes}${ec_code("fn f() -> int {\n    verify true else {\n        let y = 1\n    }\n    1\n}\n")},"
     codes = "${codes}${ec_code("let o: Outcome<int, MyError> = ok(1)\n")}"
-    let expected = "E_TYPE,E_NAME,E_ARITY,E_NAME,E_TYPE,E_TYPE,E_TYPE,ok,E_UNSUPPORTED,E_UNSUPPORTED,E_NAME,E_TYPE,E_TYPE,E_TYPE,E_TYPE"
+    let expected = "E_TYPE,E_NAME,E_ARITY,E_NAME,E_TYPE,E_TYPE,E_TYPE,ok,ok,E_TYPE,E_NAME,E_TYPE,E_TYPE,E_TYPE,E_TYPE"
     assert codes == expected
 }
 
 test "checker: constants see only earlier constants" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let bad = ec_code("const A: int = B\nconst B: int = 1\nprint(A)\n")
         assert bad == "E_NAME"
         let r = run_src("const B: int = 1\nconst A: int = B + 1\nprint(A)\n")
@@ -184,7 +188,7 @@ test "checker: constants see only earlier constants" {
 // ---------------------------------------------------------------------------
 
 test "eval: checked arithmetic and short-circuit logic" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let r = run_src("print(2 + 3 * 4 - 6 / 2)\nprint(7 / -2)\nprint(7 % -3)\nprint(-(3))\nprint(true or false and false)\nprint(not false)\nprint(1 < 2 and 2 <= 2)\nprint(3 != 4)\nprint(1.5 * 2.0)\nfn boom() -> bool { raise \"no\" }\nprint(false and boom())\nprint(true or boom())\n")
         assert r.ok
         assert concat_lines(r.output) == "11\n-3\n1\n-3\ntrue\ntrue\ntrue\ntrue\n3.0\nfalse\ntrue\n"
@@ -208,7 +212,7 @@ test "eval: checked arithmetic and short-circuit logic" {
 }
 
 test "eval: text methods and interpolation" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = r#"print("abc".len())
 print("  hi  ".trim())
 print("abc".is_empty())
@@ -234,7 +238,7 @@ print("v=${some(3)} m=${none} l=${[1, 2]}")
 }
 
 test "eval: lists, maps, records, enums, when, patterns" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = r#"record Point { x: int, y: int, label: text = "p" }
 enum Shape {
     Dot
@@ -327,7 +331,7 @@ print(words)
 }
 
 test "eval: builtins abs, min, max, range, str, len, ok, err, some, map" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = r#"print(abs(-3))
 print(abs(-2.5))
 print(min(3, 1))
@@ -354,7 +358,7 @@ print(none)
 // ---------------------------------------------------------------------------
 
 test "eval: functions, defaults, named args, requires and ensures" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = r#"fn fib(n: int) -> int {
     if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
 }
@@ -403,7 +407,7 @@ print(f.b ?? 0)
 }
 
 test "eval: ?, ??, when on Outcome and maybe, verify, failure fields" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = r#"fn half(n: int) -> Outcome<int, Failure> {
     if n % 2 == 0 {
         ok(n / 2)
@@ -465,7 +469,7 @@ when "none" {
 }
 
 test "eval: verify else raise, raise value kinds, unhandled failure keeps output" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let r = run_src("verify 1 + 1 == 2\nprint(\"after\")\nlet x = 4\nverify x > 10 else raise Unverified(\"too small\")\nprint(\"not reached\")\n")
         assert !r.ok
         assert concat_lines(r.output) == "after\n"
@@ -497,7 +501,7 @@ test "eval: verify else raise, raise value kinds, unhandled failure keeps output
 // ---------------------------------------------------------------------------
 
 test "tool pipeline: requires, ensures, body failure, reports" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = r#"tool twice(n: int) -> int
     version 1.2.0
     purpose "Double a positive number."
@@ -542,7 +546,7 @@ print(risky(7) ?? -1)
 }
 
 test "verified block: report fields, duration, failure classification" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = r#"fn good() -> Outcome<int, Failure> {
     verified {
         sleep(5ms)
@@ -596,7 +600,7 @@ print(x.report.failed_step)
 // ---------------------------------------------------------------------------
 
 test "parallel: limit bounds concurrency, output stays in declaration order" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let body = r#"fn noisy(tag: text, delay: duration) -> text {
     sleep(delay)
     print(tag)
@@ -627,7 +631,7 @@ print(r.mid)
 }
 
 test "parallel: limit below one is a Usage failure" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let r = run_src("let p = parallel(limit: 0) {\n    a: 1,\n}\nprint(p)\n")
         assert !r.ok
         assert r.error == "Usage: parallel limit must be at least 1"
@@ -638,7 +642,7 @@ test "parallel: limit below one is a Usage failure" {
 }
 
 test "race: fastest arm wins, losers are cancelled, virtual time is bounded" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = r#"fn slow(tag: text, delay: duration) -> text {
     sleep(delay)
     tag
@@ -672,7 +676,7 @@ print(deadline)
 }
 
 test "timeout: returns err(Timeout) at the deadline, keeps fast values" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let slow_src = "let r = timeout(10ms) {\n    sleep(50ms)\n    \"done\"\n}\nprint(r)\n"
         let (rs, slow) = timed(slow_src)
         assert rs.ok
@@ -694,7 +698,7 @@ test "timeout: returns err(Timeout) at the deadline, keeps fast values" {
 }
 
 test "all: waits for every arm, raises the first declared failure" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let ok_src = r#"fn work(tag: text, delay: duration, value: int) -> int {
     sleep(delay)
     print(tag)
@@ -731,7 +735,7 @@ print(a)
 }
 
 test "sequence: ordered steps, ? stops at the first failure" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = r#"let r = sequence {
     print("one")
     let a = timeout(1ms) {
@@ -764,7 +768,7 @@ print(r ?? -1)
 }
 
 test "parallel: sibling failure stays local, nested combinators work" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = r#"fn bad() -> int raises Unavailable {
     sleep(5ms)
     raise Unavailable("offline")

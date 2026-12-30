@@ -245,3 +245,53 @@ current package directory using `std.sys.write_text`. The package fixture in
   backends), `mcp` + `jsonrpc` (MCP server), `verify` (tests of scheduler and
   memory invariants). No package is added without a test and a capability
   review; TLS/crypto packages are not used for trusted paths while unaudited.
+
+
+## M3 implementation notes (2026-12-30)
+
+All M3 runtime modules are pure Blood in `src/` (`runtime_caps.blood`,
+`runtime_sched.blood`, `runtime_workers.blood`, `runtime_memory.blood`,
+`runtime_report.blood`, `bytecode.blood`, `eval_m3.blood`) so `blood test
+--engine vm` runs them without Clang or OS effects.
+
+- Bytecode: `compile_program(program)` returns `CompileOut { ok, ops, reason }`;
+  `vm_exec` runs the stack VM; `run_program_auto(program, prefer_vm)` chooses
+  bytecode or tree-walk and records `engine` and `fallback` in `RunReport`.
+  Bytecode covers pure statements/expressions only; impure or unsupported
+  constructs fail compilation with a reason and fall back to tree-walk.
+- Capability enforcement: `cap_check(grants, uses, atom, target)` is the single
+  enforcement point; `fs` paths are normalized per OS (Linux, macOS, Windows)
+  before the glob check; `memory` is part of the same atom set. The evaluator
+  calls `ev_narrow` on fn/tool entry (runtime attenuation) and re-checks every
+  capability call. Static `E_CAP` denies calls not covered by the caller's
+  `uses` row.
+- Host effects go through `HostOps` (`src/runtime_host.blood`): `HostOps.Sim`
+  is the deterministic `HostSim` used by VM tests (`host_sim_workflow()` seeds
+  `docs/guide.md`, `api.example.test:443`, `echo`, `/bin/echo`); `HostOps.Real`
+  is used by native `tempo run` and performs real `fs.read/write/exists/delete/
+  list`, `process.run` (piped output, exit code, deadline kills process tree),
+  `net.get/post` over TCP sockets (HTTP 200 only), `env.read`, `clock.now`,
+  `random.next`, `secret.get` (`***`), and `spawn`/`await`/`cancel`.
+- Real tasks: `spawn` starts a child `tempo run --no-vm` process with
+  `TEMPO_TASK_SPAWN=<ordinal>`, result in a file under
+  `/tmp/tempo-m3-tasks-<pid>/`; `await` polls that file; `cancel` sends
+  `SIGKILL` to the child pid only (not its process group). Real `tempo run`
+  forces tree-walk and reports `HostOps.now_ns()` duration.
+- Worker pool: `src/runtime_workers.blood` is the pure request/response model;
+  `src/runtime_workers_real.blood` spawns `/bin/sh <script>` workers with a
+  line protocol (hello/gate/call/result/shutdown), state gating, crash
+  detect/replace, and abort-group kill on deadline. It is tested natively
+  (`m3_real_tests.blood`) and wired into evaluator tool calls on native runs:
+  a tool call spawns a real worker process for the tool, passes the state gate
+  (`TEMPO_WORKER_GATE`), and replaces a crashed worker once. In-process
+  dispatch stays only behind `TEMPO_INPROC_TOOLS=1` or on the VM engine.
+- Memory declarations: `memory` and `session memory` are parsed, checked and
+  evaluated (`put`, `get`, `delete`/`remove`, `keys`/`query`) with capability
+  checks (`memory.read/write/delete/query`) and engine policy/TTL checks. On
+  native runs the store is a file per namespace under `/tmp/tempo-m3-memory/`;
+  kind `table` is accepted but uses the KV methods (field queries are open).
+- CLI: `tempo run --report` prints spans and the JSON report;
+  `--vm`/`--no-vm` choose the engine preference. Real `tempo run` always uses
+  the real host path. `net.*` was tested only against a local loopback HTTP
+  server; `examples/workflow` reports `status: offline` because
+  `api.example.test:443` does not resolve here.

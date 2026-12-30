@@ -72,7 +72,7 @@ pub fn pcmd_check_pkg(pf: PkgFiles) -> CliOut {
     }
 }
 
-pub fn pcmd_run_pkg(pf: PkgFiles) -> CliOut needs { std.tasks.Tasks } {
+pub fn pcmd_run_pkg(pf: PkgFiles) -> CliOut needs { std.tasks.Tasks, HostOps } {
     match pcmd_load_program(pf.clone()) {
         .Err(e) => pcmd_diag(pf.manifest.entry.clone(), e),
         .Ok(program) => {
@@ -135,7 +135,7 @@ pub fn pcmd_stubs_label(stubs: Vec<str>) -> str {
     "${s}]"
 }
 
-pub fn pcmd_test_pkg(pf: PkgFiles) -> CliOut needs { std.tasks.Tasks } {
+pub fn pcmd_test_pkg(pf: PkgFiles) -> CliOut needs { std.tasks.Tasks, HostOps } {
     match pcmd_load_program(pf.clone()) {
         .Err(e) => pcmd_diag(pf.manifest.entry.clone(), e),
         .Ok(program) => {

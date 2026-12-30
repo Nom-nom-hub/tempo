@@ -1,0 +1,947 @@
+namespace tempo
+
+// Tempo M3 real host layer.
+//
+// Every capability call and task operation goes through the HostOps service.
+// `HostOps.Sim` keeps the deterministic host used by VM scheduler tests; it
+// never touches the OS. `HostOps.Real` performs real OS calls through
+// `std.sys.Host`: real files, real programs, real sockets, real child
+// processes for tasks.
+
+pub shareable service HostOps {
+    fn perform(host: HostSim, module: str, method: str, target: str, argv: Vec<Value>) -> (Value, HostSim);
+    fn task_start(host: HostSim, grants: Vec<str>) -> (Value, HostSim);
+    fn task_await(host: HostSim, handle: str) -> (Value, HostSim);
+    fn task_cancel(host: HostSim, handle: str) -> (Value, HostSim);
+    fn replay_next(host: HostSim) -> (Value, HostSim);
+    fn now_ns(host: HostSim) -> (Value, HostSim);
+    fn mem_op(host: HostSim, md: MemoryDecl, method: str, key: str, value: str, ttl_ns: i64, has_ttl: bool, identity: str) -> (Value, HostSim);
+    fn tool_call(host: HostSim, grants: Vec<str>, tool: str, arg: str) -> (Value, HostSim);
+}
+
+// ---------------------------------------------------------------------------
+// Sim layer: deterministic, no OS calls.
+// ---------------------------------------------------------------------------
+
+pub layer HostOps.Sim: HostOps {
+    fn perform(host: HostSim, module: str, method: str, target: str, argv: Vec<Value>) -> (Value, HostSim) {
+        let atom = "${module}.${method}"
+        cap_sim_perform(host.clone(), module, method, atom, target, argv)
+    }
+
+    fn task_start(host: HostSim, grants: Vec<str>) -> (Value, HostSim) {
+        let _ = grants
+        let e = Value.Err { error: mk_fail("Unsupported".clone(), "real task start needs HostOps.Real".clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
+        (e, host.clone())
+    }
+
+    fn task_await(host: HostSim, handle: str) -> (Value, HostSim) {
+        let _ = handle
+        let e = Value.Err { error: mk_fail("Unsupported".clone(), "real task await needs HostOps.Real".clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
+        (e, host.clone())
+    }
+
+    fn task_cancel(host: HostSim, handle: str) -> (Value, HostSim) {
+        let _ = handle
+        (Value.Unit, host.clone())
+    }
+
+    fn replay_next(host: HostSim) -> (Value, HostSim) {
+        (Value.Int(0i64), host.clone())
+    }
+
+    fn now_ns(host: HostSim) -> (Value, HostSim) {
+        (Value.Int(host.now_ns), host.clone())
+    }
+
+    fn mem_op(host: HostSim, md: MemoryDecl, method: str, key: str, value: str, ttl_ns: i64, has_ttl: bool, identity: str) -> (Value, HostSim) {
+        let _ = md
+        let _ = method
+        let _ = key
+        let _ = value
+        let _ = ttl_ns
+        let _ = has_ttl
+        let _ = identity
+        let e = Value.Err { error: mk_fail("Unsupported".clone(), "language memory needs HostOps.Real".clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
+        (e, host.clone())
+    }
+
+    fn tool_call(host: HostSim, grants: Vec<str>, tool: str, arg: str) -> (Value, HostSim) {
+        let _ = grants
+        let _ = tool
+        let _ = arg
+        let e = Value.Err { error: mk_fail("Unsupported".clone(), "real tool workers need HostOps.Real".clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
+        (e, host.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capability dispatch through HostOps (same decision logic as cap_do, with
+// the effect performed by the active layer).
+// ---------------------------------------------------------------------------
+
+pub fn cap_do_host(grants: Vec<str>, uses: Vec<str>, host: HostSim, module: str, method: str, argv: Vec<Value>, caller: str, seq: u64) -> CapDo needs { HostOps } {
+    let atom = "${module}.${method}"
+    if module == "net" && method == "post" {
+        atom = "net.post".clone()
+    }
+    if module == "process" && method == "run" {
+        atom = "process.spawn".clone()
+    }
+    if module == "env" && method == "read" {
+        atom = "env.read".clone()
+    }
+    if module == "clock" && method == "now" {
+        atom = "clock.now".clone()
+    }
+    if module == "random" && method == "next" {
+        atom = "random".clone()
+    }
+    if module == "net" && method == "get" {
+        atom = "net.get".clone()
+    }
+    if module == "secret" && method == "get" {
+        atom = "secret".clone()
+    }
+    if module == "fs" && method == "read" {
+        atom = "fs.read".clone()
+    }
+    if module == "fs" && method == "list" {
+        atom = "fs.read".clone()
+    }
+    if module == "fs" && method == "exists" {
+        atom = "fs.read".clone()
+    }
+    if module == "fs" && method == "write" {
+        atom = "fs.write".clone()
+    }
+    if module == "fs" && method == "delete" {
+        atom = "fs.write".clone()
+    }
+    let audit: Vec<AuditEntry> = Vec.new()
+    let target = cap_target(module.clone(), method.clone(), argv.clone())
+    let known = (module == "fs" && (method == "read" || method == "write" || method == "list" || method == "exists" || method == "delete"))
+        || (module == "net" && (method == "get" || method == "post"))
+        || (module == "process" && method == "run")
+        || (module == "env" && method == "read")
+        || (module == "clock" && method == "now")
+        || (module == "random" && method == "next")
+        || (module == "secret" && method == "get")
+    if !known {
+        audit.push(AuditEntry { seq: seq, time_ns: host.now_ns, caller: caller.clone(), atom: atom.clone(), target: target.clone(), outcome: "denied".clone(), task_id: 0u64 })
+        return CapDo { out: err_fail("Denied", "unknown capability function '${module}.${method}'"), audit: audit, host: host.clone(), used: "", allowed: false }
+    }
+    let path_target = target.clone()
+    if module == "fs" {
+        match path_normalize(target.clone(), host.os) {
+            .Err(reason) => {
+                audit.push(AuditEntry { seq: seq, time_ns: host.now_ns, caller: caller.clone(), atom: atom.clone(), target: target.clone(), outcome: "denied".clone(), task_id: 0u64 })
+                return CapDo { out: err_fail("Denied", "path '${target}' rejected: ${reason}"), audit: audit, host: host.clone(), used: atom.clone(), allowed: false }
+            },
+            .Ok(np) => {
+                path_target = np
+            },
+        }
+    }
+    let dec0 = cap_check(grants.clone(), uses.clone(), atom.clone(), path_target.clone())
+    let dec = match dec0 {
+        .Denied(r) => {
+            if module == "fs" && method == "list" {
+                cap_check(grants.clone(), uses.clone(), atom.clone(), "${path_target}/_".clone())
+            } else {
+                CapDecision.Denied(r)
+            }
+        },
+        .Allowed => CapDecision.Allowed,
+    }
+    match dec {
+        .Denied(reason) => {
+            audit.push(AuditEntry { seq: seq, time_ns: host.now_ns, caller: caller.clone(), atom: atom.clone(), target: target.clone(), outcome: "denied".clone(), task_id: 0u64 })
+            CapDo { out: err_fail("Denied", reason), audit: audit, host: host.clone(), used: atom.clone(), allowed: false }
+        },
+        .Allowed => {
+            audit.push(AuditEntry { seq: seq, time_ns: host.now_ns, caller: caller.clone(), atom: atom.clone(), target: path_target.clone(), outcome: "allowed".clone(), task_id: 0u64 })
+            let res = HostOps.perform(host.clone(), module.clone(), method.clone(), path_target.clone(), argv.clone())
+            CapDo { out: res.0, audit: audit, host: res.1, used: atom.clone(), allowed: true }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task result encoding (single-line payload shared with the replayed child).
+// ---------------------------------------------------------------------------
+
+pub fn task_value_encode(v: Value) -> str {
+    let vv = v.clone()
+    match vv {
+        .Int(n) => "int:${n}",
+        .Bool(b) => if b { "bool:true".clone() } else { "bool:false".clone() },
+        .Text(s) => {
+            let esc = s.replace("\n".clone(), "\\n".clone())
+            "text:${esc}"
+        },
+        .NoneV => "none:".clone(),
+        .Unit => "unit:".clone(),
+        _ => {
+            let shown = show(v)
+            let esc = shown.replace("\n".clone(), "\\n".clone())
+            "show:${esc}"
+        },
+    }
+}
+
+pub fn task_value_decode(enc: str) -> Value {
+    if enc.starts_with("int:") {
+        let body = std.text.strip_prefix(enc.clone(), "int:".clone()) ?? "".clone()
+        let n = std.text.parse_i64(body) ?? 0i64
+        return Value.Int(n)
+    }
+    if enc.starts_with("bool:") {
+        let body = std.text.strip_prefix(enc.clone(), "bool:".clone()) ?? "".clone()
+        if body == "true" {
+            return Value.Bool(true)
+        }
+        return Value.Bool(false)
+    }
+    if enc.starts_with("text:") {
+        let body = std.text.strip_prefix(enc.clone(), "text:".clone()) ?? "".clone()
+        return Value.Text(std.text.replace(body.clone(), "\\n".clone(), "\n".clone()))
+    }
+    if enc.starts_with("none:") {
+        return Value.NoneV
+    }
+    if enc.starts_with("unit:") {
+        return Value.Unit
+    }
+    if enc.starts_with("show:") {
+        let body = std.text.strip_prefix(enc.clone(), "show:".clone()) ?? "".clone()
+        return Value.Text(std.text.replace(body.clone(), "\\n".clone(), "\n".clone()))
+    }
+    Value.Text(enc.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Real layer helpers.
+// ---------------------------------------------------------------------------
+
+pub fn host_env_get(host: HostSim, key: str) -> Option<str> {
+    let i = 0u64
+    let found: Option<str> = .None
+    while i < host.env.len() {
+        let kv = host.env[i].clone()
+        if kv.0 == key {
+            found = .Some(kv.1.clone())
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn host_real_env(os: PathOs, fs_root: str, prog_path: str, task_mode: u64, env: Vec<(str, str)>) -> HostSim {
+    let h = host_real_new(os, fs_root, prog_path)
+    h.env = env.clone()
+    h.task_mode = task_mode
+    h
+}
+
+pub fn real_path(host: HostSim, target: str) -> str {
+    if host.fs_root.len == 0u64 {
+        return target.clone()
+    }
+    let last = host.fs_root[host.fs_root.len - 1u64..host.fs_root.len]
+    if last == "/" {
+        return "${host.fs_root}${target}"
+    }
+    "${host.fs_root}/${target}"
+}
+
+fn io_msg(e: std.sys.IoError) -> str {
+    let s: str = ""
+    e.show(mut s)
+    s
+}
+
+fn errno_msg(e: std.os.Errno) -> str {
+    let s: str = ""
+    e.show(mut s)
+    s
+}
+
+fn real_err(kind: str, message: str) -> Value {
+    err_fail(kind.clone(), message.clone())
+}
+
+fn real_ok_text(t: str) -> Value {
+    Value.Ok { value: Value.Text(t.clone()), report: make_report(true, true, 1u64, 0i64, .None) }
+}
+
+fn real_ok_unit() -> Value {
+    Value.Ok { value: Value.Unit, report: make_report(true, true, 1u64, 0i64, .None) }
+}
+
+fn real_ok_bool(b: bool) -> Value {
+    Value.Ok { value: Value.Bool(b), report: make_report(true, true, 1u64, 0i64, .None) }
+}
+
+fn real_read_text(p: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.sys.IoError } {
+    let bs: Vec<u8> = std.sys.Fs.read(p)?
+    std.text.from_utf8_lossy(bs)
+}
+
+fn real_write_text(p: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.write_text(p, text)?
+    true
+}
+
+fn real_remove(p: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Fs.remove(p)?
+    true
+}
+
+fn real_fs(host: HostSim, method: str, target: str, argv: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let p = real_path(host.clone(), target.clone())
+    if method == "read" {
+        let r: Result<str, std.sys.IoError> = try { real_read_text(p.clone())? }
+        match r {
+            .Ok(t) => real_ok_text(t),
+            .Err(e) => real_err("Io", "fs.read '${p}': ${io_msg(e)}"),
+        }
+    } else if method == "write" {
+        let text = if argv.len() > 1u64 { text_arg(argv[1u64].clone()) } else { "".clone() }
+        let r: Result<bool, std.sys.IoError> = try { real_write_text(p.clone(), text.clone())? }
+        match r {
+            .Ok(_) => real_ok_unit(),
+            .Err(e) => real_err("Io", "fs.write '${p}': ${io_msg(e)}"),
+        }
+    } else if method == "exists" {
+        let r: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(p.clone())? }
+        match r {
+            .Ok(b) => real_ok_bool(b),
+            .Err(e) => real_err("Io", "fs.exists '${p}': ${io_msg(e)}"),
+        }
+    } else if method == "delete" {
+        let r: Result<bool, std.sys.IoError> = try { real_remove(p.clone())? }
+        match r {
+            .Ok(_) => real_ok_unit(),
+            .Err(e) => real_err("Io", "fs.delete '${p}': ${io_msg(e)}"),
+        }
+    } else if method == "list" {
+        let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(p.clone())? }
+        match r {
+            .Ok(entries) => {
+                let out: str = ""
+                let i = 0u64
+                while i < entries.len() {
+                    if i > 0u64 {
+                        out.push("\n".clone())
+                    }
+                    out.push(entries[i].name.clone())
+                    i = i + 1u64
+                }
+                real_ok_text(out)
+            },
+            .Err(e) => real_err("Io", "fs.list '${p}': ${io_msg(e)}"),
+        }
+    } else {
+        real_err("Denied", "unknown fs function '${method}'")
+    }
+}
+
+fn real_process(host: HostSim, target: str, argv: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let _ = host
+    let prog = target.clone()
+    let cmd: std.sys.Command = std.sys.command(prog.clone())
+    if argv.len() > 1u64 {
+        let av = argv[1u64].clone()
+        match av {
+            .List(items) => {
+                let i = 0u64
+                while i < items.len() {
+                    let a = text_arg(items[i].clone())
+                    std.sys.arg(mut cmd, a)
+                    i = i + 1u64
+                }
+            },
+            _ => {},
+        }
+    }
+    let timeout_ns = 0u64
+    if argv.len() > 2u64 {
+        let dv = argv[2u64].clone()
+        match dv {
+            .Dur(ns) => {
+                if ns > 0i64 {
+                    timeout_ns = ns.to_u64()
+                }
+            },
+            _ => {},
+        }
+    }
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    let child = match r {
+        .Ok(c) => c,
+        .Err(e) => return real_err("Io", "process.run '${prog}' could not start: ${io_msg(e)}"),
+    }
+    let pid = child.pid()
+    let wait_ns = if timeout_ns > 0u64 { timeout_ns } else { 300000000000u64 }
+    let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try { child.wait_within(wait_ns)? }
+    match w {
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            real_err("Io", "process.run '${prog}': ${io_msg(e)}")
+        },
+        .Ok(.None) => {
+            std.sys.IoChild.abort(move child)
+            let _ = pid
+            real_err("Timeout", "process '${prog}' killed at deadline (${timeout_ns}ns)")
+        },
+        .Ok(.Some(ex)) => {
+            let out: std.sys.Output = child.close() ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 }
+            match ex {
+                std.sys.Exit.Code { code } => {
+                    if code == 0u8 {
+                        real_ok_text(out.stdout.clone())
+                    } else {
+                        let er = out.stderr.clone()
+                        real_err("Nonzero", "process '${prog}' exited with code ${code}: ${er.trim()}")
+                    }
+                },
+                std.sys.Exit.Signal { number } => real_err("Nonzero", "process '${prog}' ended by signal ${number}"),
+                std.sys.Exit.Unknown => real_err("Nonzero", "process '${prog}' ended with unknown status"),
+            }
+        },
+    }
+}
+
+fn real_send(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, bytes)?
+    true
+}
+
+fn real_http(target: str, method: str, body: str) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let hostport = target.clone()
+    let path = "/".clone()
+    let slash: Result<u64, std.NotFound> = try { std.text.find(target.clone(), "/".clone())? }
+    match slash {
+        .Ok(i) => {
+            hostport = target[0u64..i].clone()
+            path = target[i..target.len].clone()
+        },
+        .Err(_) => {},
+    }
+    let addr_r: Result<std.sys.SocketAddr, std.Malformed> = try { std.sys.SocketAddr.parse(hostport.clone())? }
+    let addr = match addr_r {
+        .Ok(a) => a,
+        .Err(_) => return real_err("Denied", "net target '${target}' is not an ip:port address"),
+    }
+    let conn: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.connect(addr, .None)? }
+    let fd = match conn {
+        .Ok(f) => f,
+        .Err(e) => return real_err("Io", "net connect '${hostport}': ${io_msg(e)}"),
+    }
+    let req: str = "${method} ${path} HTTP/1.1\r\nHost: ${hostport}\r\nConnection: close\r\n"
+    if method == "POST" {
+        req.push("Content-Type: text/plain\r\n")
+        req.push("Content-Length: ${body.len}\r\n")
+    }
+    req.push("\r\n")
+    req.push(body.clone())
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx.push_str(req.clone())
+    let sent: Result<bool, std.sys.IoError> = try { real_send(fd, tx.view_of())? }
+    match sent {
+        .Ok(_) => {},
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            return real_err("Io", "net send '${hostport}': ${io_msg(e)}")
+        },
+    }
+    let raw: str = ""
+    let i = 0u64
+    while i < 256u64 {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let rr: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut chunk, 8192u64)? }
+        match rr {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                raw.push(std.bytes.Bytes.into_str_lossy(move chunk))
+            },
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return real_err("Io", "net recv '${hostport}': ${io_msg(e)}")
+            },
+        }
+        i = i + 1u64
+    }
+    std.sys.Net.close_quiet(move fd)
+    let sep = "\r\n\r\n".clone()
+    let found: Result<u64, std.NotFound> = try { std.text.find(raw.clone(), sep.clone())? }
+    match found {
+        .Ok(at) => {
+            let head = raw[0u64..at].clone()
+            let resp_body = raw[at + 4u64..raw.len].clone()
+            if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
+                real_ok_text(resp_body)
+            } else {
+                let first_end: Result<u64, std.NotFound> = try { std.text.find(head.clone(), "\r\n".clone())? }
+                let line = match first_end {
+                    .Ok(e) => head[0u64..e].clone(),
+                    .Err(_) => head.clone(),
+                }
+                real_err("Http", "net '${target}' answered: ${line}")
+            }
+        },
+        .Err(_) => real_err("Http", "net '${target}' returned no HTTP response"),
+    }
+}
+
+fn real_perform(host: HostSim, module: str, method: str, target: str, argv: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    if module == "fs" {
+        return real_fs(host.clone(), method.clone(), target.clone(), argv.clone())
+    }
+    if module == "process" {
+        return real_process(host.clone(), target.clone(), argv.clone())
+    }
+    if module == "net" {
+        if method == "get" {
+            return real_http(target.clone(), "GET".clone(), "".clone())
+        }
+        if method == "post" {
+            let body = if argv.len() > 1u64 { text_arg(argv[1u64].clone()) } else { "".clone() }
+            return real_http(target.clone(), "POST".clone(), body)
+        }
+        return real_err("Denied", "unknown net function '${method}'")
+    }
+    if module == "env" {
+        match host_env_get(host.clone(), target.clone()) {
+            .Some(v) => {
+                let o = Value.Ok { value: Value.Some(Value.Text(v.clone())), report: make_report(true, true, 1u64, 0i64, .None) }
+                return o
+            },
+            .None => {
+                let o = Value.Ok { value: Value.NoneV, report: make_report(true, true, 1u64, 0i64, .None) }
+                return o
+            },
+        }
+    }
+    if module == "clock" {
+        let now = std.sys.Clock.now()
+        return real_ok_text("${now}")
+    }
+    if module == "random" {
+        let r: Result<Vec<u8>, std.os.Errno> = try { std.sys.Random.bytes(8u64)? }
+        match r {
+            .Ok(bs) => {
+                let acc = 0u64
+                let i = 0u64
+                while i < bs.len() {
+                    acc = acc * 256u64 + bs[i].to_u64()
+                    i = i + 1u64
+                }
+                let n = (acc % 1000000007u64).to_i64()
+                return real_ok_text("${n}")
+            },
+            .Err(e) => return real_err("Io", "random: ${errno_msg(e)}"),
+        }
+    }
+    if module == "secret" {
+        return real_ok_text("***".clone())
+    }
+    real_err("Denied", "unknown capability '${module}.${method}'")
+}
+
+fn task_dir() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    "/tmp/tempo-m3-tasks-${std.sys.Process.pid()}".clone()
+}
+
+fn task_seq_next() -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let dir = task_dir()
+    let mk: Result<bool, std.sys.IoError> = try { real_make_dir(dir.clone())? }
+    let _ = mk
+    let seq_path = "${dir}/seq"
+    let exists: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(seq_path.clone())? }
+    let cur = 0u64
+    match exists {
+        .Ok(true) => {
+            let r: Result<str, std.sys.IoError> = try { real_read_text(seq_path.clone())? }
+            match r {
+                .Ok(t) => {
+                    cur = std.text.parse_u64(t.trim()) ?? 0u64
+                },
+                .Err(_) => {},
+            }
+        },
+        _ => {},
+    }
+    let nxt = cur + 1u64
+    let wr: Result<bool, std.sys.IoError> = try { real_write_text(seq_path.clone(), "${nxt}")? }
+    let _ = wr
+    nxt
+}
+
+fn real_make_dir(p: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(p)?
+    true
+}
+
+fn real_task_start(host: HostSim, grants: Vec<str>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    if host.prog_path.len == 0u64 {
+        return real_err("Internal", "real spawn needs a program path; run through `tempo run <path>`")
+    }
+    let seq = task_seq_next()
+    let dir = task_dir()
+    let result_path = "${dir}/t${seq}.out".clone()
+    let bin = host.bin_path.clone()
+    if bin.len == 0u64 {
+        let sp: Result<str, std.sys.IoError> = try { std.sys.Process.self_path()? }
+        match sp {
+            .Ok(p) => {
+                bin = p
+            },
+            .Err(e) => return real_err("Io", "spawn cannot find tempo binary: ${io_msg(e)}"),
+        }
+    }
+    let prog = host.prog_path.clone()
+    let script = "exec \"${bin}\" run \"${prog}\" --no-vm > \"${result_path}\" 2>&1"
+    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, script.clone())
+    let path_env = host_env_get(host.clone(), "PATH".clone()) ?? "/usr/bin:/bin".clone()
+    let home_env = host_env_get(host.clone(), "HOME".clone()) ?? "/tmp".clone()
+    let gstr = ""
+    let gi = 0u64
+    while gi < grants.len() {
+        if gi > 0u64 {
+            gstr = "${gstr};;"
+        }
+        gstr = "${gstr}${grants[gi]}"
+        gi = gi + 1u64
+    }
+    let env: Vec<str> = ["TEMPO_TASK_SPAWN=${seq}".clone(), "TEMPO_TASK_GRANTS=${gstr}".clone(), "PATH=${path_env}", "HOME=${home_env}"]
+    cmd.env = .Some(env.clone())
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    let child = match r {
+        .Ok(c) => c,
+        .Err(e) => return real_err("Io", "spawn could not start tempo task: ${io_msg(e)}"),
+    }
+    let pid = child.pid()
+    match std.sys.IoChild.detach(move child) {
+        std.Result.Ok { value: p2 } => {
+            let _ = p2
+        },
+        std.Result.Err { error: std.sys.IoDetachError { child: ch2, error: _e2 } } => {
+            std.sys.IoChild.abort(move ch2)
+        },
+    }
+    real_ok_text("${pid}|${result_path}")
+}
+
+fn real_replay_next() -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    task_seq_next()
+}
+
+fn split_handle(handle: str) -> (str, str) {
+    let bar: Result<u64, std.NotFound> = try { std.text.find(handle.clone(), "|".clone())? }
+    match bar {
+        .Ok(i) => (handle[0u64..i].clone(), handle[i + 1u64..handle.len].clone()),
+        .Err(_) => ("".clone(), handle.clone()),
+    }
+}
+
+fn marker_outcome(line: str) -> Option<Value> {
+    if line.starts_with("__TEMPO_TASK_OK__") {
+        let enc = std.text.strip_prefix(line.clone(), "__TEMPO_TASK_OK__".clone()) ?? "".clone()
+        let v = task_value_decode(enc.clone())
+        return .Some(Value.Ok { value: v, report: make_report(true, true, 1u64, 0i64, .None) })
+    }
+    if line.starts_with("__TEMPO_TASK_ERR__") {
+        let body = std.text.strip_prefix(line.clone(), "__TEMPO_TASK_ERR__".clone()) ?? "".clone()
+        let msg = std.text.replace(body.clone(), "\\n".clone(), "\n".clone())
+        return .Some(Value.Err { error: mk_fail("Failure".clone(), msg, false), report: make_report(false, true, 1u64, 0i64, .None) })
+    }
+    .None
+}
+
+fn find_marker(content: str) -> Option<Value> {
+    let start = 0u64
+    let n = content.len
+    while start <= n {
+        let rest = content[start..n]
+        let nl: Result<u64, std.NotFound> = try { std.text.find(rest.clone(), "\n".clone())? }
+        let end = match nl {
+            .Ok(i) => start + i,
+            .Err(_) => n,
+        }
+        let line = content[start..end]
+        match marker_outcome(line.clone()) {
+            .Some(v) => return .Some(v),
+            .None => {},
+        }
+        if end >= n {
+            break
+        }
+        start = end + 1u64
+    }
+    .None
+}
+
+fn real_task_await(handle: str) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let parts = split_handle(handle.clone())
+    let pid = parts.0
+    let path = parts.1
+    if path.len == 0u64 {
+        return real_err("Internal", "task handle '${handle}' is malformed")
+    }
+    let waited = 0u64
+    while waited < 12000u64 {
+        let ex: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(path.clone())? }
+        let have = false
+        match ex {
+            .Ok(b) => {
+                have = b
+            },
+            .Err(_) => {},
+        }
+        if have {
+            let rr: Result<str, std.sys.IoError> = try { real_read_text(path.clone())? }
+            match rr {
+                .Ok(content) => {
+                    match find_marker(content.clone()) {
+                        .Some(v) => return v,
+                        .None => {},
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        waited = waited + 1u64
+    }
+    let _ = pid
+    real_err("Timeout", "await timed out waiting for task '${handle}'")
+}
+
+fn real_task_cancel(handle: str) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let parts = split_handle(handle.clone())
+    let pid_text = parts.0
+    if pid_text.len == 0u64 {
+        return real_err("Internal", "task handle '${handle}' is malformed")
+    }
+    let pid = std.text.parse_u64(pid_text.clone()) ?? 0u64
+    if pid == 0u64 {
+        return real_err("Internal", "task handle '${handle}' has no pid")
+    }
+    // Kill the child's whole process group (negative pid). The task child is
+    // started through spawn_io, so it leads its own group; grandchildren are
+    // in the same group and die with it.
+    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    // Kill each direct child's process group too (a process.run child leads
+    // its own group), then the task child's own group.
+    std.sys.arg(mut cmd, "for c in $$(ps -o pid= --ppid ${pid} 2>/dev/null); do kill -9 -$$c 2>/dev/null; kill -9 $$c 2>/dev/null; done; kill -9 -${pid} 2>/dev/null; kill -9 ${pid} 2>/dev/null; exit 0".clone())
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    match r {
+        .Ok(ch) => {
+            let _w: Result<Option<std.sys.Exit>, std.sys.IoError> = try { ch.wait_within(2000000000u64)? }
+            let _out: std.sys.Output = ch.close() ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 }
+            real_ok_unit()
+        },
+        .Err(_) => real_err("Io", "cancel task pid ${pid}: could not run kill"),
+    }
+}
+
+fn real_kill(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.os.Errno } {
+    std.sys.Process.kill(pid, 9i32)?
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Real layer.
+// ---------------------------------------------------------------------------
+
+pub layer HostOps.Real: HostOps needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    fn perform(host: HostSim, module: str, method: str, target: str, argv: Vec<Value>) -> (Value, HostSim) {
+        let v = real_perform(host.clone(), module.clone(), method.clone(), target.clone(), argv.clone())
+        (v, host.clone())
+    }
+
+    fn task_start(host: HostSim, grants: Vec<str>) -> (Value, HostSim) {
+        let _ = grants
+        let v = real_task_start(host.clone(), grants.clone())
+        (v, host.clone())
+    }
+
+    fn task_await(host: HostSim, handle: str) -> (Value, HostSim) {
+        let v = real_task_await(handle.clone())
+        (v, host.clone())
+    }
+
+    fn task_cancel(host: HostSim, handle: str) -> (Value, HostSim) {
+        let v = real_task_cancel(handle.clone())
+        (v, host.clone())
+    }
+
+    fn replay_next(host: HostSim) -> (Value, HostSim) {
+        let n = real_replay_next()
+        (Value.Int(n.to_i64()), host.clone())
+    }
+
+    fn now_ns(host: HostSim) -> (Value, HostSim) {
+        let n = std.sys.Clock.now().to_i64()
+        (Value.Int(n), host.clone())
+    }
+
+    fn mem_op(host: HostSim, md: MemoryDecl, method: str, key: str, value: str, ttl_ns: i64, has_ttl: bool, identity: str) -> (Value, HostSim) {
+        let v = real_mem_op(md.clone(), method.clone(), key.clone(), value.clone(), ttl_ns, has_ttl, identity.clone())
+        (v, host.clone())
+    }
+
+    fn tool_call(host: HostSim, grants: Vec<str>, tool: str, arg: str) -> (Value, HostSim) {
+        let v = real_tool_call(host.clone(), grants.clone(), tool.clone(), arg.clone())
+        (v, host.clone())
+    }
+}
+
+fn tool_outcome_err(msg: str) -> Value {
+    Value.Err { error: mk_fail("ToolError".clone(), msg.clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
+}
+
+fn real_tool_spawn_once(host: HostSim, grants: Vec<str>, tool: str, arg: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    if host.prog_path.len == 0u64 {
+        return "ERR:no program path".clone()
+    }
+    let bin = host.bin_path.clone()
+    let mut_bin = bin.clone()
+    if mut_bin.len == 0u64 {
+        let sp: Result<str, std.sys.IoError> = try { std.sys.Process.self_path()? }
+        match sp {
+            .Ok(p) => { mut_bin = p },
+            .Err(_) => return "ERR:cannot find tempo binary".clone(),
+        }
+    }
+    let cmd: std.sys.Command = std.sys.command(mut_bin.clone())
+    std.sys.arg(mut cmd, "run".clone())
+    std.sys.arg(mut cmd, host.prog_path.clone())
+    std.sys.arg(mut cmd, "--no-vm".clone())
+    let gstr = ""
+    let gi = 0u64
+    while gi < grants.len() {
+        if gi > 0u64 {
+            gstr = "${gstr};;"
+        }
+        gstr = "${gstr}${grants[gi]}"
+        gi = gi + 1u64
+    }
+    let gate = host_env_get(host.clone(), "TEMPO_WORKER_GATE".clone()) ?? "active".clone()
+    let path_env = host_env_get(host.clone(), "PATH".clone()) ?? "/usr/bin:/bin".clone()
+    let home_env = host_env_get(host.clone(), "HOME".clone()) ?? "/tmp".clone()
+    let env: Vec<str> = ["TEMPO_TOOL_WORKER=${tool}".clone(), "TEMPO_TOOL_ARG=${arg}".clone(), "TEMPO_TOOL_GRANTS=${gstr}".clone(), "TEMPO_FS_ROOT=${host.fs_root}".clone(), "TEMPO_WORKER_GATE=${gate}".clone(), "TEMPO_INPROC_TOOLS=0".clone(), "PATH=${path_env}", "HOME=${home_env}"]
+    cmd.env = .Some(env.clone())
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    match r {
+        .Err(e) => "ERR:spawn failed: ${io_msg(e)}".clone(),
+        .Ok(child) => {
+            let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try { child.wait_within(12000000000u64)? }
+            match w {
+                .Ok(.Some(_)) => {
+                    let out: std.sys.Output = child.close() ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 }
+                    let text = out.stdout.clone()
+                    let mut_line = "".clone()
+                    let lines = text.split("\n")
+                    let i = 0u64
+                    while i < lines.len() {
+                        let ln = lines[i].clone()
+                        if ln.starts_with("__TEMPO_TOOL_OK__") {
+                            mut_line = ln
+                        } else if ln.starts_with("__TEMPO_TOOL_ERR__") {
+                            mut_line = ln
+                        }
+                        i = i + 1u64
+                    }
+                    if mut_line == "" {
+                        "CRASH".clone()
+                    } else {
+                        mut_line
+                    }
+                },
+                .Ok(.None) => {
+                    std.sys.IoChild.abort(move child)
+                    "ERR:worker timed out".clone()
+                },
+                .Err(e) => {
+                    std.sys.IoChild.abort(move child)
+                    "ERR:worker wait failed: ${io_msg(e)}".clone()
+                },
+            }
+        },
+    }
+}
+
+fn real_tool_call(host: HostSim, grants: Vec<str>, tool: str, arg: str) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let mut_res = real_tool_spawn_once(host.clone(), grants.clone(), tool.clone(), arg.clone())
+    if mut_res == "CRASH" {
+        // Worker crashed: detect EOF/missing marker, spawn replacement and retry once.
+        mut_res = real_tool_spawn_once(host.clone(), grants.clone(), tool.clone(), arg.clone())
+    }
+    if mut_res == "CRASH" {
+        return tool_outcome_err("worker crashed twice for tool '${tool}'".clone())
+    }
+    if mut_res.starts_with("__TEMPO_TOOL_OK__") {
+        let body = std.text.strip_prefix(mut_res.clone(), "__TEMPO_TOOL_OK__".clone()) ?? "".clone()
+        let text = std.text.replace(body.clone(), "\\n".clone(), "\n".clone())
+        return Value.Ok { value: Value.Text(text), report: make_report(true, true, 1u64, 0i64, .None) }
+    }
+    if mut_res.starts_with("__TEMPO_TOOL_ERR__") {
+        let body = std.text.strip_prefix(mut_res.clone(), "__TEMPO_TOOL_ERR__".clone()) ?? "".clone()
+        let text = std.text.replace(body.clone(), "\\n".clone(), "\n".clone())
+        return tool_outcome_err(text)
+    }
+    if mut_res.starts_with("ERR:") {
+        let body = std.text.strip_prefix(mut_res.clone(), "ERR:".clone()) ?? "".clone()
+        return tool_outcome_err(body)
+    }
+    tool_outcome_err(mut_res.clone())
+}
+
+pub fn cmd_tool_worker_real(program: Program, tool: str, arg: str, grants: Vec<str>, fs_root: str, path: str, gate: str) -> CliOut needs { std.tasks.Tasks, HostOps, std.sys.Env } {
+    if gate != "active" {
+        return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__state-gated: ${gate}\n", err: "" }
+    }
+    let mut_d: Option<FnDecl> = .None
+    let i = 0u64
+    while i < program.fns.len() {
+        let d = program.fns[i].clone()
+        if d.kind == "tool" && d.name == tool {
+            mut_d = .Some(d)
+        }
+        i = i + 1u64
+    }
+    let d = match mut_d.clone() {
+        .Some(x) => x,
+        .None => return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__unknown tool '${tool}'\n", err: "" },
+    }
+    let env = std.sys.Env.vars()
+    let h0 = host_real_env(PathOs.Linux, fs_root.clone(), path.clone(), 0u64, env)
+    let h = h0.clone()
+    h.env.push(("TEMPO_INPROC_TOOLS".clone(), "1".clone()))
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), host: h.clone() }
+    let arg_names: Vec<Option<str>> = if d.params.len() > 0u64 { [.Some(d.params[0u64].name.clone())] } else { Vec.new() }
+    let arg_vals: Vec<Value> = if d.params.len() > 0u64 { [Value.Text(arg.clone())] } else { Vec.new() }
+    let e = eval_tool(ev, d.clone(), arg_names, arg_vals, d.line, d.col)
+    let text = match e.val.clone() {
+        .Ok { value, .. } => match value {
+            .Text(t) => t,
+            other => show(other),
+        },
+        .Err { error, .. } => {
+            let msg = fail_text(error)
+            let esc = std.text.replace(msg.clone(), "\n".clone(), "\\n".clone())
+            return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__${esc}\n", err: "" }
+        },
+        other => show(other),
+    }
+    let esc = std.text.replace(text.clone(), "\n".clone(), "\\n".clone())
+    CliOut { code: 0u8, out: "__TEMPO_TOOL_OK__${esc}\n", err: "" }
+}

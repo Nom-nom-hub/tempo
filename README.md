@@ -4,7 +4,7 @@ A scripting language engineered for AI agents: native primitives for parallel
 work, tools, agent coordination, persistent memory, verified results, and
 capability-scoped system access. Implemented in [Blood](https://github.com/anomalyco/blood).
 
-Status: **M2 types, modules, packages, and tools as declarations**. The Blood
+Status: **M3 runtime engine, scheduler, capabilities, workers (model), memory (model), and reports** on top of **M2 types, modules, packages, and tools as declarations**. The Blood
 package in `src/` contains the M1 grammar/checker/evaluator plus the M2
 static checker, module linker, package manifest/lock, tool JSON Schema,
 declared-state registry, and the `tempo` CLI (`run`, `check`, `test`, `tool
@@ -191,6 +191,41 @@ let winner = race {
 - **Diagnostics:** new codes `E_CAP`, `E_RAISE`, `E_CONSTRAINT`, `E_OUTCOME`,
   `E_REF`, `E_DAG`, `E_MODULE`, `E_PKG`, `E_LOCK`, `E_TOOL`, each with a
   failure test.
+
+## What M3 adds
+
+- Bytecode compiler and stack VM for pure constructs; other constructs fall
+  back to the tree-walk evaluator, and `RunReport` says which engine ran.
+- Deterministic scheduler (`src/runtime_sched.blood`) and evaluator support for
+  `parallel(limit:)`, `all`, `race`, `timeout`, `sequence`, `tools`,
+  `verified`, `spawn`/`await`/`cancel`/`with`, `Task<T>`, `any`, `fn` values.
+- Capability engine (`src/runtime_caps.blood`): deny by default, single
+  `cap_check`, attenuation, per-OS path normalization, static `E_CAP` and
+  runtime re-check, audit log, and stdlib cap calls `fs.*`, `net.*`,
+  `process.*`, `env.read`, `clock.now`, `random.next`, `secret.get`.
+- Tool worker pool model (`src/runtime_workers.blood`), report/audit module
+  (`src/runtime_report.blood`), memory engine (`src/runtime_memory.blood`).
+- `examples/workflow/`: `race` + `parallel` + `timeout` + `verified` under
+  scoped grants, run with `tempo run --report`.
+- Tests: 136 on the Blood VM engine (43 M3 tests).
+
+Now real on native builds (`tempo run`): `fs.*`, `process.run` (args, output,
+deadline kill), `net.get/post` over TCP sockets, `spawn`/`await`/`cancel`
+(child process + result file), and `examples/workflow` reads real `docs/**` and
+runs `/bin/echo`. `src/runtime_workers_real.blood` runs real worker processes
+with piped RPC, state gate, crash detect/replace, and timeout process-tree
+kill (4 native tests in `src/m3_real_tests.blood`).
+
+In M3 now also real: `memory` and `session memory` declarations parse, check and
+run (`put`, `get`, `delete`/`remove`, `keys`/`query`), with TTL and policy checks
+through the memory engine and capability engine; on native runs tool calls go to
+a real worker process (in-process only when `TEMPO_INPROC_TOOLS=1`), with the
+state gate and crash replacement; `spawn` cancel kills the task child's process
+group and its children. `src/m3_bench_tests.blood` is in the repo. Still open:
+table-kind field queries, persistent file config, comparisons with other
+runtimes, and non-Linux native runs. Benchmark numbers are Linux x86_64 only.
+See `docs/13-roadmap.md` M3 status and
+`docs/06-parallel.md` §6.12.
 
 ## What M1 covers
 

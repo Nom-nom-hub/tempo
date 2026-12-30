@@ -1,0 +1,166 @@
+namespace tempo
+
+// Tempo M3 real worker processes.
+//
+// A worker is a real child process (`std.sys.spawn_io`, own process group)
+// that speaks a line protocol over its stdin/stdout pipes:
+//
+//   parent -> worker:  hello|<name>            worker -> parent: hello|ready|<pid>
+//   parent -> worker:  gate|<state>            worker -> parent: gate|ok|<state>
+//   parent -> worker:  call|<tool>|<arg>       worker -> parent: result|ok|<text>
+//                                                               result|err|<text>
+//                      call|crash|...          worker exits without a result
+//                      call|hang|...           worker blocks (timeout test)
+//   parent -> worker:  shutdown                worker -> parent: bye|<pid>, exit 0
+//
+// A timeout aborts the worker's whole process group (`IoChild.abort`). A
+// crashed worker is detected as EOF on the pipe; the caller then spawns a
+// replacement. The deterministic scheduler model in `runtime_workers.blood`
+// stays for VM scheduler tests; this module is the real-process path and is
+// tested on the native engine in `m3_real_tests.blood`.
+
+pub struct WorkerError {
+    pub message: str
+}
+
+pub struct WorkerReply {
+    pub ok: bool
+    pub text: str
+}
+
+/// Start a real worker process and complete the hello handshake.
+/// `script` is run by `/bin/sh`; `name` identifies the worker.
+pub fn worker_spawn(script: str, name: str) -> std.sys.IoChild needs { std.sys.Host } fails { WorkerError } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, script.clone())
+    let c: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) ?? fail WorkerError { message: "worker spawn failed".clone() }
+    let hello = "hello|${name}\n"
+    let w: Result<bool, std.sys.IoError> = try { worker_write(mut c, hello.clone())? }
+    match w {
+        .Ok(_) => {},
+        .Err(e) => {
+            std.sys.IoChild.abort(move c)
+            fail WorkerError { message: "worker hello write failed: ${worker_io_msg(e)}".clone() }
+        },
+    }
+    let line = worker_read(mut c, 5000000000u64)
+    match line {
+        .Ok(l) => {
+            if !l.starts_with("hello|ready|") {
+                std.sys.IoChild.abort(move c)
+                fail WorkerError { message: "worker hello reply was '${l}'".clone() }
+            }
+        },
+        .Err(reason) => {
+            std.sys.IoChild.abort(move c)
+            fail WorkerError { message: "worker hello failed: ${reason}".clone() }
+        },
+    }
+    c
+}
+
+fn worker_io_msg(e: std.sys.IoError) -> str {
+    let s: str = ""
+    e.show(mut s)
+    s
+}
+
+fn worker_write(mut c: std.sys.IoChild, text: str) -> bool fails { std.sys.IoError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(text)
+    std.sys.IoChild.write_all(mut c, b.view_of())?
+    true
+}
+
+/// Read one newline-terminated line from the worker's stdout within `deadline_ns`.
+/// Returns Err("timeout") when no line arrives in time and Err("eof") when the
+/// worker closed the pipe (crash or exit).
+pub fn worker_read(mut c: std.sys.IoChild, deadline_ns: u64) -> Result<str, str> needs { std.sys.Host } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r: Result<u64, std.sys.IoError> = try { std.sys.IoChild.read_stdout_within(mut c, mut buf, deadline_ns)? }
+    match r {
+        .Ok(n) => {
+            if n == 0u64 {
+                return Result.Err { error: "eof".clone() }
+            }
+            let text = std.text.from_utf8_lossy(std.bytes.Bytes.view_of(buf))
+            return Result.Ok { value: text.trim().clone() }
+        },
+        .Err(e) => {
+            let msg = worker_io_msg(e)
+            if msg.contains("timed out") || msg.contains("Timed out") {
+                return Result.Err { error: "timeout".clone() }
+            }
+            return Result.Err { error: "eof".clone() }
+        },
+    }
+}
+
+/// Change the worker's state gate (`active`, `draining`, ...).
+pub fn worker_gate(mut c: std.sys.IoChild, state: str) -> Result<str, str> needs { std.sys.Host } {
+    let w: Result<bool, std.sys.IoError> = try { worker_write(mut c, "gate|${state}\n")? }
+    match w {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err { error: "write failed: ${worker_io_msg(e)}".clone() },
+    }
+    worker_read(mut c, 5000000000u64)
+}
+
+/// Send one tool call and wait for its result. `Err("timeout")` means the
+/// caller must abort the worker (whole process tree); `Err("eof")` means the
+/// worker crashed and must be replaced.
+pub fn worker_call(mut c: std.sys.IoChild, tool: str, arg: str, deadline_ns: u64) -> Result<WorkerReply, str> needs { std.sys.Host } {
+    let w: Result<bool, std.sys.IoError> = try { worker_write(mut c, "call|${tool}|${arg}\n")? }
+    match w {
+        .Ok(_) => {},
+        .Err(e) => return Result.Err { error: "write failed: ${worker_io_msg(e)}".clone() },
+    }
+    let line = worker_read(mut c, deadline_ns)
+    match line {
+        .Ok(l) => {
+            if l.starts_with("result|ok|") {
+                let payload = std.text.strip_prefix(l.clone(), "result|ok|".clone()) ?? "".clone()
+                return Result.Ok { value: WorkerReply { ok: true, text: payload } }
+            }
+            if l.starts_with("result|err|") {
+                let payload = std.text.strip_prefix(l.clone(), "result|err|".clone()) ?? "".clone()
+                return Result.Ok { value: WorkerReply { ok: false, text: payload } }
+            }
+            if l == "" {
+                return Result.Err { error: "eof".clone() }
+            }
+            return Result.Err { error: "protocol error: '${l}'".clone() }
+        },
+        .Err(reason) => Result.Err { error: reason },
+    }
+}
+
+/// Kill the worker and its whole process group now.
+pub fn worker_kill(move c: std.sys.IoChild) needs { std.sys.Host } {
+    std.sys.IoChild.abort(move c)
+}
+
+/// Ask the worker to exit cleanly and reap it. Returns its exit code (or 255).
+pub fn worker_shutdown(move c: std.sys.IoChild) -> u64 needs { std.sys.Host } {
+    let _w: Result<bool, std.sys.IoError> = try { worker_write(mut c, "shutdown|\n")? }
+    let _reply = worker_read(mut c, 2000000000u64)
+    let out: std.sys.Output = std.sys.IoChild.close(move c) ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 }
+    match out.status {
+        std.sys.Exit.Code { code } => code.to_u64(),
+        _ => 255u64,
+    }
+}
+
+/// True when no process with `pid` exists (`kill(pid, 0)` fails with ESRCH).
+pub fn worker_pid_gone(pid: u64) -> bool needs { std.sys.Host } {
+    let r: Result<bool, std.os.Errno> = try { worker_probe(pid)? }
+    match r {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+fn worker_probe(pid: u64) -> bool needs { std.sys.Host } fails { std.os.Errno } {
+    std.sys.Process.kill(pid, 0i32)?
+    true
+}

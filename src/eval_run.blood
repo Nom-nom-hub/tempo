@@ -64,7 +64,7 @@ pub fn result_value(be: Evaluated) -> Value {
     }
 }
 
-pub fn bind_fn_env(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Env needs { std.tasks.Tasks } fails { Throw } {
+pub fn bind_fn_env(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Env needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let env = Env { vars: Vec.new() }
     let c = 0u64
     while c < ev.consts.len() {
@@ -146,7 +146,8 @@ priv fn ret_kind(d: FnDecl) -> str {
     }
 }
 
-pub fn call_fn(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn call_fn(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    let ev = ev_narrow(ev, d.clone())
     let env = bind_fn_env(ev.clone(), d.clone(), arg_names, arg_vals, line, col)?
     let rk = ret_kind(d.clone())
     let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
@@ -222,7 +223,23 @@ pub fn call_fn(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Val
     acc
 }
 
-pub fn eval_tool(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } {
+pub fn eval_tool(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } {
+    let inproc = match host_env_get(ev.host.clone(), "TEMPO_INPROC_TOOLS".clone()) {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    if ev.host.real && !inproc {
+        let arg = if arg_vals.len() > 0u64 {
+            match arg_vals[0u64].clone() {
+                .Text(t) => t,
+                other => show(other),
+            }
+        } else {
+            "".clone()
+        }
+        let r = HostOps.tool_call(ev.host.clone(), ev.grants.clone(), d.name.clone(), arg)
+        return Evaluated { val: r.0, out: Vec.new(), steps: 2u64, flow: .None }
+    }
     let t0 = std.tasks.fiber_now()
     let r: Result<Evaluated, Throw> = try tool_inner(ev.clone(), d.clone(), arg_names.clone(), arg_vals.clone(), line, col, t0)
     match r {
@@ -237,7 +254,8 @@ pub fn eval_tool(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<V
     }
 }
 
-pub fn tool_inner(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64, t0: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn tool_inner(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64, t0: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    let ev = ev_narrow(ev, d.clone())
     let env = bind_fn_env(ev.clone(), d.clone(), arg_names, arg_vals, line, col)?
     let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
     let i = 0u64
@@ -311,7 +329,7 @@ pub fn tool_inner(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<
 // ---------------------------------------------------------------------------
 
 /// Callback boundary for parallel and race arms.
-pub fn eval_par_arm(ev: Ev, e: Expr, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+pub fn eval_par_arm(ev: Ev, e: Expr, env: Env) -> Evaluated needs { std.tasks.Tasks, HostOps } {
     let local = Env { vars: env.vars.clone() }
     let r: Result<Evaluated, Throw> = try eval_expr(mut local, ev, e)
     match r {
@@ -328,7 +346,7 @@ pub fn eval_par_arm(ev: Ev, e: Expr, env: Env) -> Evaluated needs { std.tasks.Ta
 }
 
 /// Callback boundary for `all` arms: Ok/Err is an internal success envelope.
-pub fn eval_all_arm(ev: Ev, e: Expr, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+pub fn eval_all_arm(ev: Ev, e: Expr, env: Env) -> Evaluated needs { std.tasks.Tasks, HostOps } {
     let local = Env { vars: env.vars.clone() }
     let r: Result<Evaluated, Throw> = try eval_expr(mut local, ev, e)
     match r {
@@ -714,7 +732,7 @@ pub fn ev_topo_order(n: u64, deps: Vec<Vec<u64>>) -> Option<Vec<u64>> {
 }
 
 /// Parallel with dependencies: deterministic sequential topological order.
-pub fn ev_eval_parallel_dep(ev: Ev, arms: Vec<(str, Expr)>, env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn ev_eval_parallel_dep(ev: Ev, arms: Vec<(str, Expr)>, env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let n = arms.len()
     let deps = ev_all_arm_deps(arms.clone())
     let order = match ev_topo_order(n, deps.clone()) {
@@ -780,7 +798,7 @@ pub fn ev_eval_parallel_dep(ev: Ev, arms: Vec<(str, Expr)>, env: Env, line: u64,
 }
 
 /// `all` with dependencies: deterministic sequential topological order.
-pub fn ev_eval_all_dep(ev: Ev, arms: Vec<(str, Expr)>, env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn ev_eval_all_dep(ev: Ev, arms: Vec<(str, Expr)>, env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let n = arms.len()
     let deps = ev_all_arm_deps(arms.clone())
     let order = match ev_topo_order(n, deps.clone()) {
@@ -866,7 +884,7 @@ pub fn ev_eval_all_dep(ev: Ev, arms: Vec<(str, Expr)>, env: Env, line: u64, col:
     acc
 }
 
-pub fn eval_parallel(ev: Ev, limit: Option<Expr>, arms: Vec<(str, Expr)>, mut env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_parallel(ev: Ev, limit: Option<Expr>, arms: Vec<(str, Expr)>, mut env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let n = arms.len()
     let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
     let lim: u64 = n
@@ -918,7 +936,7 @@ pub fn eval_parallel(ev: Ev, limit: Option<Expr>, arms: Vec<(str, Expr)>, mut en
     acc
 }
 
-pub fn eval_all(ev: Ev, arms: Vec<(str, Expr)>, mut env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_all(ev: Ev, arms: Vec<(str, Expr)>, mut env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let n = arms.len()
     let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
     if n == 0u64 {
@@ -966,11 +984,11 @@ pub fn eval_all(ev: Ev, arms: Vec<(str, Expr)>, mut env: Env, line: u64, col: u6
     acc
 }
 
-pub fn eval_race_arm(ev: Ev, e: Expr, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+pub fn eval_race_arm(ev: Ev, e: Expr, env: Env) -> Evaluated needs { std.tasks.Tasks, HostOps } {
     eval_par_arm(ev, e, env)
 }
 
-pub fn race_group(ev: Ev, arms: Vec<(Option<str>, Expr)>, lo: u64, hi: u64, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+pub fn race_group(ev: Ev, arms: Vec<(Option<str>, Expr)>, lo: u64, hi: u64, env: Env) -> Evaluated needs { std.tasks.Tasks, HostOps } {
     let count = hi - lo
     if count == 1u64 {
         return eval_race_arm(ev, arms[lo].1.clone(), env)
@@ -991,11 +1009,11 @@ pub fn race_group(ev: Ev, arms: Vec<(Option<str>, Expr)>, lo: u64, hi: u64, env:
 }
 
 /// Non-recursive wrapper so the race closure never calls a recursive function.
-pub fn race_half(ev: Ev, arms: Vec<(Option<str>, Expr)>, lo: u64, hi: u64, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+pub fn race_half(ev: Ev, arms: Vec<(Option<str>, Expr)>, lo: u64, hi: u64, env: Env) -> Evaluated needs { std.tasks.Tasks, HostOps } {
     race_group(ev, arms, lo, hi, env)
 }
 
-pub fn eval_race(ev: Ev, arms: Vec<(Option<str>, Expr)>, env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_race(ev: Ev, arms: Vec<(Option<str>, Expr)>, env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let n = arms.len()
     if n == 0u64 {
         fail throw_fail("Internal", "race needs at least one arm", line, col)
@@ -1005,7 +1023,7 @@ pub fn eval_race(ev: Ev, arms: Vec<(Option<str>, Expr)>, env: Env, line: u64, co
     Evaluated { val: winner.val, out: winner.out, steps: winner.steps + 1u64, flow: .None }
 }
 
-pub fn timeout_body_wrap(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+pub fn timeout_body_wrap(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std.tasks.Tasks, HostOps } {
     let local = Env { vars: env.vars.clone() }
     let r: Result<Evaluated, Throw> = try eval_block(mut local, ev, body)
     match r {
@@ -1026,7 +1044,7 @@ pub fn timeout_body_wrap(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs {
     }
 }
 
-pub fn eval_timeout(ev: Ev, dur: Expr, body: Vec<Stmt>, mut env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_timeout(ev: Ev, dur: Expr, body: Vec<Stmt>, mut env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let t0 = std.tasks.fiber_now()
     let dr: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), dur)
     let dev = match dr {
@@ -1067,7 +1085,7 @@ pub fn eval_timeout(ev: Ev, dur: Expr, body: Vec<Stmt>, mut env: Env, line: u64,
     acc
 }
 
-pub fn eval_sequence(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+pub fn eval_sequence(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std.tasks.Tasks, HostOps } {
     let local = Env { vars: env.vars.clone() }
     let r: Result<Evaluated, Throw> = try eval_block(mut local, ev, body)
     match r {
@@ -1099,7 +1117,7 @@ pub fn fail_kind_of(v: Value) -> str {
     }
 }
 
-pub fn eval_verified(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+pub fn eval_verified(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std.tasks.Tasks, HostOps } {
     let t0 = std.tasks.fiber_now()
     let local = Env { vars: env.vars.clone() }
     let r: Result<Evaluated, Throw> = try eval_block(mut local, ev, body)
@@ -1154,10 +1172,12 @@ pub struct RunReport {
     pub error: str
     pub error_line: u64
     pub error_col: u64
+    pub engine: str
+    pub fallback: str
 }
 
-pub fn run_program(program: Program) -> RunReport needs { std.tasks.Tasks } {
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new() }
+pub fn run_program(program: Program) -> RunReport needs { std.tasks.Tasks, HostOps } {
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), mems: program.mems.clone(), host: host_sim_new(PathOs.Linux) }
     let env = Env { vars: Vec.new() }
     let i = 0u64
     while i < program.consts.len() {
@@ -1169,16 +1189,35 @@ pub fn run_program(program: Program) -> RunReport needs { std.tasks.Tasks } {
                 env.vars.push((c.name.clone(), ce.val))
             },
             .Err(er) => {
-                return RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col }
+                return RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col, engine: "tree-walk".clone(), fallback: "" }
             }
         }
         i = i + 1u64
     }
     let r: Result<Evaluated, Throw> = try eval_block(mut env, ev.clone(), program.stmts.clone())
     match r {
-        .Ok(te) => RunReport { ok: true, value: show(result_value(te.clone())), output: te.out.clone(), steps: te.steps, error: "", error_line: 0u64, error_col: 0u64 },
-        .Err(er) => RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col },
+        .Ok(te) => RunReport { ok: true, value: show(result_value(te.clone())), output: te.out.clone(), steps: te.steps, error: "", error_line: 0u64, error_col: 0u64, engine: "tree-walk".clone(), fallback: "" },
+        .Err(er) => RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col, engine: "tree-walk".clone(), fallback: "" },
     }
+}
+
+/// Run a checked program. With `prefer_vm` the bytecode compiler and VM are
+/// tried first; any construct outside the compiled subset falls back to the
+/// tree-walking evaluator and records why in `fallback`.
+pub fn run_program_auto(program: Program, prefer_vm: bool) -> RunReport needs { std.tasks.Tasks, HostOps } {
+    if prefer_vm {
+        let c = compile_program(program.clone())
+        if c.ok {
+            let r = vm_exec(c.program)
+            return RunReport { ok: r.ok, value: r.value, output: r.output, steps: r.steps, error: r.error, error_line: 0u64, error_col: 0u64, engine: "bytecode".clone(), fallback: "" }
+        }
+        let mut_r = run_program(program)
+        mut_r.engine = "tree-walk".clone()
+        mut_r.fallback = c.reason.clone()
+        return mut_r
+    }
+    let rep = run_program(program)
+    rep
 }
 
 pub struct TestOutcome {
@@ -1218,8 +1257,8 @@ pub struct TestReport {
     pub error: str
 }
 
-pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks } {
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new() }
+pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks, HostOps } {
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), mems: program.mems.clone(), host: host_sim_new(PathOs.Linux) }
     let env = Env { vars: Vec.new() }
     let i = 0u64
     while i < program.consts.len() {

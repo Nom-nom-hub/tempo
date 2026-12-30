@@ -231,6 +231,81 @@ end to end. A stage 1 proof already runs on Blood's VM engine (`proof/`).
 | Benchmark suite | measurement plan `docs/06-parallel.md` §6.12 | M2 parse/check corpus in `src/bench_lib.blood` (numbers in M2 status), M3 scheduler, M4 tool/memory |
 | Cross-platform build instructions | `docs/12-platform.md`, `docs/01` §1.7 | verified per OS each milestone |
 
+
+### M3 status (2026-12-30)
+
+M3 runtime pieces that run on the Blood VM engine and `blood check`:
+
+- Bytecode compiler and stack VM in `src/bytecode.blood`. Covered on bytecode:
+  integer/bool/text literals, interpolation, lists, variables/assignment,
+  unary and binary operators except `and`/`or`, `??`, `if`/`else`, `while`,
+  pure functions and pure builtins/methods. Every other construct emits
+  `Op.Fail`, `compile_program` reports `ok:false` with a reason, and
+  `run_program_auto` runs the tree-walk evaluator instead. `RunReport` records
+  `engine` and `fallback`; `tempo run --vm/--no-vm/--report` select and show it.
+- Deterministic scheduler in `src/runtime_sched.blood`: worker limit, dependency
+  graph, failed-dependency skip, per-task timeout, cooperative cancel, hard
+  cancel with grace, `race` with `cancel_except`, scope cancel. `parallel(limit:)`,
+  `race`, `timeout`, `sequence`, `tools`, `verified` run in the evaluator and
+  fall back to tree-walk. `spawn`/`await`/`cancel`/`with` and `Task<T>`, `any`,
+  `fn(...)` values are accepted by checker and evaluator; `spawn` runs eagerly
+  and `cancel` on a value is a no-op (real cancellation lives in the scheduler
+  model and in `parallel`/`race`/`timeout`). `Channel`, `Stream`, `Tool`,
+  `Session`, `Table` remain `E_UNSUPPORTED` in M3.
+- Capability engine in `src/runtime_caps.blood`: one `cap_check(grants, uses,
+  atom, target)` for `fs`, `net`, `process`, `env`, `clock`, `random`, `secret`,
+  `memory`; deny by default, empty uses = no authority, attenuation by
+  intersection, per-OS path normalization, glob filters, audit log. Static check
+  (`E_CAP`) and static row narrowing for `fs.*`, `net.*`, `process.run`,
+  `env.read`, `clock.now`, `random.next`, `secret.get`; runtime re-checks the
+  narrowed row. Host effects go through `HostOps` (`src/runtime_host.blood`):
+  `HostOps.Sim` is deterministic (VM tests); `HostOps.Real` performs real OS
+  `fs.*` (inside grant root only; escapes and ungranted paths denied),
+  `process.run` (real args/output/exit, deadline kill of process tree),
+  `net.get/post` over TCP sockets (HTTP 200 only; tested against a local
+  loopback server only), `env.read`, `clock.now`, `random.next`, `secret.get`.
+  `tempo run` always uses the real host and tree-walk engine.
+- Tasks: `spawn`/`await`/`cancel` are real in native runs: child
+  `tempo run --no-vm` process, result file, poll await, `SIGKILL` of the direct
+  child pid and its process group plus direct children on cancel; a native
+  test covers a task whose child starts its own child.
+- Tool worker pool: `src/runtime_workers.blood` is the request/response model;
+  `src/runtime_workers_real.blood` spawns real `/bin/sh` workers with piped
+  line RPC, state gate, crash detect/replace, and timeout kill of the worker
+  process group. Covered by 4 native tests (`src/m3_real_tests.blood`).
+  On native runs evaluator tool calls go to a real worker process
+  (`HostOps.Real.tool_call`); the state gate is checked and a crashed worker is
+  replaced once. In-process stays only behind `TEMPO_INPROC_TOOLS=1`.
+- Reports and audit in `src/runtime_report.blood`: schema v1, spans, verified
+  checks, JSON escaping, audit entries; `tempo run --report` prints spans.
+- Memory engine in `src/runtime_memory.blood`: memory and file backends
+  (`MemFs`), TTL, policies, conditional put, delete, query, serialization.
+  The `memory` language declaration is still rejected with `E_UNSUPPORTED`
+  (not wired into parser/checker/evaluator in M3).
+- Stdlib capability functions `fs.read/write/list/exists/delete`, `net.get/post`,
+  `process.run/spawn` exist in the evaluator and route through `HostOps`
+  (real on native `tempo run`, simulated in VM tests).
+- Example: `examples/workflow/` uses `parallel(limit: 2)`, `race`, `timeout`
+  and `verified` with scoped grants; on native `tempo run --report` it reads
+  real `docs/03-grammar.md` (18,528 bytes) and `docs/05-types.md` (14,117
+  bytes), runs `/bin/echo`, kills a runaway at its deadline, and verifies the
+  report (`verified: true`, `steps: 137`, real span duration). Simulator
+  coverage remains in `src/m3_eval_tests.blood`.
+- Tests: 136 on the Blood VM engine (`blood check` ok; `blood test --engine
+  vm`: 136 passed, 0 failed; 9 native-only tests refused). Native full run:
+  88 executed, 88 passed, 0 failed, 57 VM-fiber tests refused; `-k "m3 real"`
+  8/8 passed; `-k "m3 bench"` passed. `src/m3_bench_tests.blood` is in the repo.
+  Benchmark numbers are Linux x86_64 only.
+- Benchmarks: first M3 numbers are in `docs/06-parallel.md` §6.12 (commit
+  `67e15d4`): spawn+run 8,591 ns/task, model cancel 7,188 ns/task, real worker
+  hard kill at 30 ms deadline 30.764630 ms (3 samples, Linux x86_64, AMD Ryzen
+  7 3800X, 2 vCPUs, Blood 0.0.26). No Go/Tokio/Node/Python comparison numbers
+  (not installed).
+- Not done / not tested: table-kind field queries; memory file backend config;
+  `net.*` only tested against local loopback; benchmark numbers Linux x86_64
+  only (no Windows/macOS native run); no memory-per-task, fan-out, race-overhead
+  or VM-vs-native throughput numbers; no Go/Tokio/Node/Python comparison runs.
+
 ## 13.3 Risks and mitigations
 
 | Risk | Likelihood | Impact | Mitigation / trigger |

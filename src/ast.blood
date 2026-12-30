@@ -208,6 +208,23 @@ pub struct ImportDecl {
     pub col: u64
 }
 
+pub struct MemoryDecl {
+    pub name: str
+    pub ns: str
+    pub kind: str
+    pub value_type: TypeExpr
+    pub key_field: str
+    pub ttl_default_ns: i64
+    pub ttl_max_ns: i64
+    pub allow_read: Vec<str>
+    pub allow_write: Vec<str>
+    pub allow_delete: Vec<str>
+    pub allow_query: Vec<str>
+    pub session: bool
+    pub line: u64
+    pub col: u64
+}
+
 pub struct Program {
     pub module_name: str
     pub imports: Vec<ImportDecl>
@@ -217,6 +234,7 @@ pub struct Program {
     pub aliases: Vec<AliasDecl>
     pub consts: Vec<ConstDecl>
     pub tests: Vec<TestDecl>
+    pub mems: Vec<MemoryDecl>
     pub stmts: Vec<Stmt>
 }
 

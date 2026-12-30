@@ -1,0 +1,571 @@
+namespace tempo
+
+// Tempo M3 tool worker pool: request/response protocol and a deterministic
+// pool model. Workers are simulated processes on the VM engine: each has a
+// process id, handles one call at a time, is killed as a whole process tree
+// on deadline/cancel, and is replaced after a kill or crash. The OS-backed
+// worker process loop is the native adapter (runtime_host.blood).
+
+pub enum WorkerMsg {
+    Hello { version: str }
+    Call { id: u64, tool: str, input: str }
+    Result { id: u64, ok: bool, payload: str }
+    Cancel { id: u64 }
+    Log { text: str }
+    Shutdown
+}
+
+fn list_has_str(xs: Vec<str>, s: str) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == s {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn worker_esc(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 {
+            out = "${out}\\\\"
+        } else if b == 124u8 {
+            out = "${out}\\p"
+        } else if b == 10u8 {
+            out = "${out}\\n"
+        } else {
+            let one = s[i..i + 1u64].clone()
+            out = "${out}${one}"
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn worker_unesc(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1u64 < s.len() {
+            let n = s.byte(i + 1u64)
+            if n == 112u8 {
+                out = "${out}|"
+            } else if n == 110u8 {
+                out = "${out}\n"
+            } else {
+                out = "${out}\\"
+            }
+            i = i + 2u64
+        } else {
+            let one = s[i..i + 1u64].clone()
+            out = "${out}${one}"
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn worker_encode(m: WorkerMsg) -> str {
+    match m {
+        .Hello { version } => "hello|${worker_esc(version)}",
+        .Call { id, tool, input } => "call|${id}|${worker_esc(tool)}|${worker_esc(input)}",
+        .Result { id, ok, payload } => {
+            let flag = if ok { "ok" } else { "err" }
+            "result|${id}|${flag}|${worker_esc(payload)}"
+        },
+        .Cancel { id } => "cancel|${id}",
+        .Log { text } => "log|${worker_esc(text)}",
+        .Shutdown => "shutdown".clone(),
+    }
+}
+
+pub fn text_parse_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.len() == 0u64 {
+        return .None
+    }
+    let acc = 0u64
+    let ok = true
+    let i = 0u64
+    while i < t.len() && ok {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 {
+            ok = false
+        } else {
+            let next = acc * 10u64 + (b - 48u8).to_u64()
+            if next / 10u64 != acc {
+                ok = false
+            } else {
+                acc = next
+            }
+        }
+        i = i + 1u64
+    }
+    if ok {
+        .Some(acc)
+    } else {
+        .None
+    }
+}
+
+pub fn text_parse_i64(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() > 0u64 && t.byte(0u64) == 45u8 {
+        let rest = t[1u64..t.len()].clone()
+        match text_parse_u64(rest) {
+            .Some(v) => {
+                if v > 9223372036854775807u64 {
+                    return .None
+                }
+                return .Some(0i64 - v.to_i64())
+            },
+            .None => return .None,
+        }
+    }
+    match text_parse_u64(t) {
+        .Some(v) => {
+            if v > 9223372036854775807u64 {
+                return .None
+            }
+            .Some(v.to_i64())
+        },
+        .None => .None,
+    }
+}
+
+pub fn worker_decode(line: str) -> Result<WorkerMsg, str> {
+    let parts = line.trim().split("|")
+    if parts.len() == 0u64 {
+        return .Err("empty worker message")
+    }
+    let tag = parts[0u64].clone()
+    if tag == "hello" && parts.len() == 2u64 {
+        return .Ok(WorkerMsg.Hello { version: worker_unesc(parts[1u64].clone()) })
+    }
+    if tag == "shutdown" && parts.len() == 1u64 {
+        return .Ok(WorkerMsg.Shutdown)
+    }
+    if tag == "log" && parts.len() == 2u64 {
+        return .Ok(WorkerMsg.Log { text: worker_unesc(parts[1u64].clone()) })
+    }
+    if tag == "cancel" && parts.len() == 2u64 {
+        match text_parse_u64(parts[1u64].clone()) {
+            .Some(id) => return .Ok(WorkerMsg.Cancel { id: id }),
+            .None => return .Err("bad cancel id"),
+        }
+    }
+    if tag == "call" && parts.len() == 4u64 {
+        match text_parse_u64(parts[1u64].clone()) {
+            .Some(id) => return .Ok(WorkerMsg.Call { id: id, tool: worker_unesc(parts[2u64].clone()), input: worker_unesc(parts[3u64].clone()) }),
+            .None => return .Err("bad call id"),
+        }
+    }
+    if tag == "result" && parts.len() == 4u64 {
+        match text_parse_u64(parts[1u64].clone()) {
+            .Some(id) => {
+                let ok = parts[2u64] == "ok"
+                if parts[2u64] != "ok" && parts[2u64] != "err" {
+                    return .Err("bad result flag")
+                }
+                return .Ok(WorkerMsg.Result { id: id, ok: ok, payload: worker_unesc(parts[3u64].clone()) })
+            },
+            .None => return .Err("bad result id"),
+        }
+    }
+    .Err("unknown worker message '${tag}'")
+}
+
+// ---------------------------------------------------------------------------
+// Pool state
+// ---------------------------------------------------------------------------
+
+pub enum WState {
+    Idle
+    Busy { call_id: u64 }
+    Dead
+}
+
+pub fn wstate_is(a: WState, b: WState) -> bool {
+    match a {
+        .Idle => match b {
+            .Idle => true,
+            _ => false,
+        },
+        .Busy { call_id } => match b {
+            .Busy { call_id: c2 } => call_id == c2,
+            _ => false,
+        },
+        .Dead => match b {
+            .Dead => true,
+            _ => false,
+        },
+    }
+}
+
+pub struct Worker {
+    pub id: u64
+    pub pid: u64
+    pub state: WState
+    pub calls: u64
+}
+
+pub struct WCall {
+    pub id: u64
+    pub tool: str
+    pub state: str
+    pub script: str
+    pub cost_ns: i64
+    pub deadline: Option<i64>
+    pub started_at: i64
+    pub worker_id: u64
+}
+
+pub struct WReply {
+    pub id: u64
+    pub ok: bool
+    pub kind: str
+    pub payload: str
+    pub retryable: bool
+    pub stage: str
+}
+
+pub struct WorkerPool {
+    pub now: i64
+    pub size: u64
+    pub next_worker: u64
+    pub next_pid: u64
+    pub next_call: u64
+    pub seq: u64
+    pub workers: Vec<Worker>
+    pub queue: Vec<WCall>
+    pub running: Vec<WCall>
+    pub replies: Vec<WReply>
+    pub audit: Vec<AuditEntry>
+    pub kills: u64
+    pub replaces: u64
+}
+
+pub fn pool_new(size: u64) -> WorkerPool {
+    let n = if size < 1u64 { 1u64 } else { size }
+    let ws: Vec<Worker> = Vec.new()
+    let i = 0u64
+    while i < n {
+        ws.push(Worker { id: i + 1u64, pid: 100u64 + i, state: WState.Idle, calls: 0u64 })
+        i = i + 1u64
+    }
+    WorkerPool { now: 0i64, size: n, next_worker: n + 1u64, next_pid: 100u64 + n, next_call: 1u64, seq: 1u64, workers: ws, queue: Vec.new(), running: Vec.new(), replies: Vec.new(), audit: Vec.new(), kills: 0u64, replaces: 0u64 }
+}
+
+priv fn pool_audit(mut p: WorkerPool, kind: str, target: str, outcome: str) {
+    p.seq = p.seq + 1u64
+    p.audit.push(AuditEntry { seq: p.seq, time_ns: p.now, caller: "pool".clone(), atom: kind.clone(), target: target.clone(), outcome: outcome.clone(), task_id: 0u64 })
+}
+
+pub fn pool_find_reply(p: WorkerPool, id: u64) -> Option<WReply> {
+    let found: Option<WReply> = .None
+    let i = 0u64
+    while i < p.replies.len() {
+        if p.replies[i].id == id && found.is_none() {
+            found = .Some(p.replies[i].clone())
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn pool_idle_worker(p: WorkerPool) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < p.workers.len() {
+        if wstate_is(p.workers[i].state.clone(), WState.Idle) && found.is_none() {
+            found = .Some(i)
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn pool_worker_index(p: WorkerPool, wid: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < p.workers.len() {
+        if p.workers[i].id == wid && found.is_none() {
+            found = .Some(i)
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+/// Replace a killed/crashed worker: a fresh process id, idle, counted in
+/// `kills` and `replaces`, with audit lines.
+priv fn pool_replace_worker(mut p: WorkerPool, wi: u64, kind: str) {
+    let old_pid = p.workers[wi].pid
+    let pid = p.next_pid
+    p.next_pid = pid + 1u64
+    p.workers[wi].pid = pid
+    p.workers[wi].state = WState.Idle
+    p.kills = p.kills + 1u64
+    p.replaces = p.replaces + 1u64
+    pool_audit(mut p, kind.clone(), "pid=${old_pid}".clone(), "killed".clone())
+    pool_audit(mut p, "worker_replaced".clone(), "pid=${pid}".clone(), "started".clone())
+}
+
+priv fn pool_start_queued(mut p: WorkerPool) {
+    let more = true
+    while more && p.queue.len() > 0u64 {
+        match pool_idle_worker(p.clone()) {
+            .Some(wi) => {
+                let c = p.queue[0u64].clone()
+                let rest: Vec<WCall> = Vec.new()
+                let i = 1u64
+                while i < p.queue.len() {
+                    rest.push(p.queue[i].clone())
+                    i = i + 1u64
+                }
+                p.queue = rest
+                let c2 = c.clone()
+                c2.started_at = p.now
+                c2.worker_id = p.workers[wi].id
+                p.workers[wi].state = WState.Busy { call_id: c.id }
+                p.workers[wi].calls = p.workers[wi].calls + 1u64
+                p.running.push(c2)
+                pool_audit(mut p, "worker_start".clone(), c.tool.clone(), "pid=${p.workers[wi].pid}".clone())
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+}
+
+pub fn pool_submit(p: WorkerPool, tool: str, state: str, script: str, cost_ns: i64, deadline: Option<i64>) -> (WorkerPool, u64) {
+    let q = p.clone()
+    let id = q.next_call
+    q.next_call = id + 1u64
+    let c = WCall { id: id, tool: tool.clone(), state: state.clone(), script: script.clone(), cost_ns: cost_ns, deadline: deadline.clone(), started_at: 0i64, worker_id: 0u64 }
+    pool_audit(mut q, "worker_submit".clone(), tool.clone(), "queued".clone())
+    q.queue.push(c)
+    pool_start_queued(mut q)
+    (q, id)
+}
+
+/// Settle finished calls at `now`, then start queued calls on idle workers.
+/// Deadlines kill the worker process tree and replace the worker; crashes do
+/// the same and report a retryable Internal failure.
+pub fn pool_step(p: WorkerPool, now: i64) -> WorkerPool {
+    let q = p.clone()
+    q.now = now
+    let kept: Vec<WCall> = Vec.new()
+    let i = 0u64
+    while i < q.running.len() {
+        let c = q.running[i].clone()
+        let due = now >= c.started_at + c.cost_ns
+        let mut_done = false
+        if c.script == "ok" && due {
+            q.replies.push(WReply { id: c.id, ok: true, kind: "".clone(), payload: "result of ${c.tool}".clone(), retryable: false, stage: "running".clone() })
+            match pool_worker_index(q.clone(), c.worker_id) {
+                .Some(w) => {
+                    q.workers[w].state = WState.Idle
+                },
+                .None => {},
+            }
+            pool_audit(mut q, "worker_result".clone(), c.tool.clone(), "ok".clone())
+            mut_done = true
+        } else if c.script == "crash" && due {
+            q.replies.push(WReply { id: c.id, ok: false, kind: "Internal".clone(), payload: "tool worker terminated".clone(), retryable: true, stage: "running".clone() })
+            match pool_worker_index(q.clone(), c.worker_id) {
+                .Some(w) => pool_replace_worker(mut q, w, "worker_crashed".clone()),
+                .None => {},
+            }
+            pool_audit(mut q, "worker_crashed".clone(), c.tool.clone(), "terminated".clone())
+            mut_done = true
+        } else if c.script == "hang" {
+            match c.deadline.clone() {
+                .Some(d) => {
+                    if now >= d {
+                        q.replies.push(WReply { id: c.id, ok: false, kind: "Timeout".clone(), payload: "tool killed at deadline".clone(), retryable: false, stage: "running".clone() })
+                        match pool_worker_index(q.clone(), c.worker_id) {
+                            .Some(w) => pool_replace_worker(mut q, w, "deadline_kill".clone()),
+                            .None => {},
+                        }
+                        pool_audit(mut q, "deadline_kill".clone(), c.tool.clone(), "killed".clone())
+                        mut_done = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !mut_done {
+            kept.push(c)
+        }
+        i = i + 1u64
+    }
+    q.running = kept
+    pool_start_queued(mut q)
+    q
+}
+
+pub fn pool_cancel(p: WorkerPool, call_id: u64) -> WorkerPool {
+    let q = p.clone()
+    let qi: Option<u64> = .None
+    let i = 0u64
+    while i < q.queue.len() {
+        if q.queue[i].id == call_id && qi.is_none() {
+            qi = .Some(i)
+        }
+        i = i + 1u64
+    }
+    match qi {
+        .Some(idx) => {
+            let c = q.queue[idx].clone()
+            let kept: Vec<WCall> = Vec.new()
+            let j = 0u64
+            while j < q.queue.len() {
+                if j != idx {
+                    kept.push(q.queue[j].clone())
+                }
+                j = j + 1u64
+            }
+            q.queue = kept
+            q.replies.push(WReply { id: call_id, ok: false, kind: "Cancelled".clone(), payload: "cancelled before start".clone(), retryable: false, stage: "queue".clone() })
+            pool_audit(mut q, "worker_cancel".clone(), c.tool.clone(), "cancelled".clone())
+        },
+        .None => {},
+    }
+    let ri: Option<u64> = .None
+    let i = 0u64
+    while i < q.running.len() {
+        if q.running[i].id == call_id && ri.is_none() {
+            ri = .Some(i)
+        }
+        i = i + 1u64
+    }
+    match ri {
+        .Some(idx) => {
+            let c = q.running[idx].clone()
+            let kept: Vec<WCall> = Vec.new()
+            let j = 0u64
+            while j < q.running.len() {
+                if j != idx {
+                    kept.push(q.running[j].clone())
+                }
+                j = j + 1u64
+            }
+            q.running = kept
+            match pool_worker_index(q.clone(), c.worker_id) {
+                .Some(w) => pool_replace_worker(mut q, w, "worker_killed".clone()),
+                .None => {},
+            }
+            q.replies.push(WReply { id: call_id, ok: false, kind: "Cancelled".clone(), payload: "cancelled; worker process tree killed".clone(), retryable: false, stage: "running".clone() })
+            pool_audit(mut q, "worker_cancel".clone(), c.tool.clone(), "killed".clone())
+        },
+        .None => {},
+    }
+    q
+}
+
+priv fn pool_next_event(p: WorkerPool) -> Option<i64> {
+    let best: Option<i64> = .None
+    let i = 0u64
+    while i < p.running.len() {
+        let c = p.running[i].clone()
+        if c.script == "hang" {
+            match c.deadline.clone() {
+                .Some(d) => {
+                    match best.clone() {
+                        .None => {
+                            best = .Some(d)
+                        },
+                        .Some(b) => {
+                            if d < b {
+                                best = .Some(d)
+                            }
+                        },
+                    }
+                },
+                .None => {},
+            }
+        } else {
+            let end = c.started_at + c.cost_ns
+            match best.clone() {
+                .None => {
+                    best = .Some(end)
+                },
+                .Some(b) => {
+                    if end < b {
+                        best = .Some(end)
+                    }
+                },
+            }
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+/// Blocking call in the simulated pool: submit, then step until the reply is
+/// ready. Advances the pool clock to the next finish or deadline event.
+pub fn pool_call(p: WorkerPool, tool: str, state: str, script: str, cost_ns: i64, deadline: Option<i64>) -> (WorkerPool, WReply) {
+    let r = pool_submit(p, tool.clone(), state.clone(), script, cost_ns, deadline)
+    pool_wait_reply(r.0, r.1)
+}
+
+pub fn pool_wait_reply(p: WorkerPool, id: u64) -> (WorkerPool, WReply) {
+    let cur = p.clone()
+    let guard = 0u64
+    while guard < 100000u64 {
+        cur = pool_step(cur.clone(), cur.now)
+        match pool_find_reply(cur.clone(), id) {
+            .Some(rep) => {
+                return (cur, rep)
+            },
+            .None => {},
+        }
+        match pool_next_event(cur.clone()) {
+            .Some(t) => {
+                if t > cur.now {
+                    cur.now = t
+                }
+            },
+            .None => {
+                guard = 100000u64
+            },
+        }
+        guard = guard + 1u64
+    }
+    let r = WReply { id: id, ok: false, kind: "Internal".clone(), payload: "worker pool made no progress".clone(), retryable: false, stage: "pool".clone() }
+    (cur, r)
+}
+
+/// Dispatch through the registry state gate. Only tools in state "active"
+/// reach a worker; "declared" and "candidate" tools are refused before any
+/// worker is touched.
+pub fn pool_dispatch(p: WorkerPool, tool: str, state: str, script: str, cost_ns: i64, deadline: Option<i64>) -> (WorkerPool, WReply) {
+    if state != "active" {
+        let q = p.clone()
+        pool_audit(mut q, "tool_refused".clone(), tool.clone(), "state=${state}".clone())
+        let r = WReply { id: 0u64, ok: false, kind: "Denied".clone(), payload: "tool '${tool}' is in state '${state}', not active".clone(), retryable: false, stage: "registry".clone() }
+        return (q, r)
+    }
+    pool_call(p, tool, state, script, cost_ns, deadline)
+}
+
+pub fn pool_audit_text(p: WorkerPool) -> str {
+    audit_log_lines(p.audit.clone())
+}
+
+pub fn pool_worker_pids(p: WorkerPool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < p.workers.len() {
+        out.push(p.workers[i].pid)
+        i = i + 1u64
+    }
+    out
+}

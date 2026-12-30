@@ -44,11 +44,11 @@ priv fn m2c_msg(src: str) -> str {
     }
 }
 
-priv fn m2c_run(src: str) -> RunReport needs { std.tasks.Tasks } {
+priv fn m2c_run(src: str) -> RunReport needs {  std.tasks.Tasks , HostOps } {
     match parse(src.clone()) {
-        .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col },
+        .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col, engine: "tree-walk".clone(), fallback: "" },
         .Ok(p) => match check(p) {
-            .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col },
+            .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col, engine: "tree-walk".clone(), fallback: "" },
             .Ok(cp) => run_program(cp),
         },
     }
@@ -61,7 +61,7 @@ priv fn m2c_run(src: str) -> RunReport needs { std.tasks.Tasks } {
 test "m2 checker: generic function inference and explicit type args" {
     let id_src = "fn id<T>(x: T) -> T { x }\nprint(id(3))\n"
     assert m2c_check(id_src.clone()) == "ok"
-    let r = provide { std.tasks.Tasks.Deterministic } { m2c_run(id_src) }
+    let r = provide { std.tasks.Tasks.Deterministic, HostOps.Sim } { m2c_run(id_src) }
     assert r.ok
     assert concat_lines(r.output) == "3\n"
 
@@ -110,7 +110,7 @@ test "m2 checker: built-in constraints Orderable, Textual, Equatable, Hashable" 
 test "m2 checker: generic records and generic enums" {
     let rec_ok = "record Page<T> {\n    items: list<T>\n    next: maybe<int> = none\n}\nlet p: Page<int> = Page { items: [1, 2] }\nprint(p.items.len())\n"
     assert m2c_check(rec_ok.clone()) == "ok"
-    let r = provide { std.tasks.Tasks.Deterministic } { m2c_run(rec_ok) }
+    let r = provide { std.tasks.Tasks.Deterministic, HostOps.Sim } { m2c_run(rec_ok) }
     assert r.ok
     assert concat_lines(r.output) == "2\n"
 
@@ -138,7 +138,7 @@ test "m2 checker: generic records and generic enums" {
 test "m2 checker: Outcome custom error types" {
     let custom_ok = "enum MyErr {\n    Bad(text)\n    Worse\n}\nfn f(okv: bool) -> Outcome<int, MyErr> {\n    if okv {\n        ok(1)\n    } else {\n        err(Bad(\"no\"))\n    }\n}\nlet a = f(true)\nlet b = f(false) ?? -1\nprint(a ?? 0)\nprint(b)\n"
     assert m2c_check(custom_ok.clone()) == "ok"
-    let r = provide { std.tasks.Tasks.Deterministic } { m2c_run(custom_ok) }
+    let r = provide { std.tasks.Tasks.Deterministic, HostOps.Sim } { m2c_run(custom_ok) }
     assert r.ok
     assert concat_lines(r.output) == "1\n-1\n"
 
@@ -234,25 +234,24 @@ test "m2 checker: raises rows" {
 // Memory and agent reference checks
 // ---------------------------------------------------------------------------
 
-test "m2 checker: memory and agent references fail with E_REF" {
-    let mem_use = "fn f() -> int uses memory.read(\"team.owners\") { 0 }\n"
-    assert m2c_code(mem_use.clone()) == "E_REF"
-    assert m2c_msg(mem_use).contains("team.owners")
-    assert m2c_msg("fn f() -> int uses memory.read(\"team.owners\") { 0 }\n").contains("M3")
-
+test "m2 checker: memory declarations and agent references" {
+    let mem_src = "memory store\n    kind kv of text keyed by text\n    namespace \"team.owners\"\n    allow read { main }\nfn f() -> int uses memory.read(\"team.owners\") { 0 }\n"
+    assert m2c_check(mem_src) == "ok"
+    let g: Vec<str> = ["memory.read(\"team.owners\")".clone()]
+    assert m2c_check_with(mem_src.clone(), g, true) == "ok"
+    let unknown = "fn f() -> int uses memory.read(\"missing.ns\") { 0 }\n"
+    assert m2c_code(unknown.clone()) == "E_REF"
+    assert m2c_msg(unknown).contains("missing.ns")
     let mem_type = "fn f(x: Memory<int, text>) -> int { 0 }\n"
-    assert m2c_code(mem_type) == "E_REF"
+    assert m2c_check(mem_type) == "ok"
     let ag_type = "fn f(x: Agent<resolver>) -> int { 0 }\n"
     assert m2c_code(ag_type.clone()) == "E_REF"
     assert m2c_msg(ag_type).contains("resolver")
     let ag_start = "fn f() -> int {\n    resolver.start(name: \"a\")\n    0\n}\n"
     assert m2c_code(ag_start.clone()) == "E_REF"
     assert m2c_msg(ag_start).contains("resolver")
-    let mem_grant = "fn f() -> int { 0 }\n"
-    let g: Vec<str> = ["memory.read(\"team.owners\")"]
-    assert m2c_check_with(mem_grant, g, true).starts_with("E_REF ")
-    let ag_use = "fn f() -> int uses agent.resolver { 0 }\n"
-    assert m2c_code(ag_use) == "E_REF"
+    let gramt = "fn f() -> int uses agent.resolver { 0 }\n"
+    assert m2c_code(gramt) == "E_REF"
 }
 
 // ---------------------------------------------------------------------------

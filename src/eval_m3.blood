@@ -1,0 +1,427 @@
+namespace tempo
+
+// Tempo M3 evaluator integration: tasks (spawn/await/cancel), first-class
+// function values, capability-routed stdlib calls (fs/net/process/env/clock/
+// random/secret), runtime attenuation, and the host-run entry point.
+
+pub fn is_cap_module(name: str) -> bool {
+    name == "fs" || name == "net" || name == "process" || name == "env" || name == "clock" || name == "random" || name == "secret"
+}
+
+/// Narrow the caller's authority to a callee's declared `uses` row.
+pub fn ev_narrow(ev: Ev, d: FnDecl) -> Ev {
+    let e = ev.clone()
+    e.grants = cap_narrow(ev.grants.clone(), d.uses.clone())
+    e.uses = d.uses.clone()
+    e
+}
+
+pub fn eval_m3_cap(ev: Ev, module: str, method: str, argv: Vec<Value>, caller: str) -> Evaluated needs { HostOps } {
+    let r = cap_do_host(ev.grants.clone(), ev.uses.clone(), ev.host.clone(), module.clone(), method.clone(), argv, caller, 1u64)
+    let steps = if r.allowed { 1u64 } else { 2u64 }
+    Evaluated { val: r.out, out: Vec.new(), steps: steps, flow: .None }
+}
+
+pub fn task_handle_of(v: Value) -> str {
+    match v {
+        .Rec { ty, fields } => {
+            if ty != "Task" {
+                return "".clone()
+            }
+            match enum_field(fields, "handle".clone()) {
+                .Some(.Text(h)) => h,
+                _ => "".clone(),
+            }
+        },
+        _ => "".clone(),
+    }
+}
+
+pub fn task_value(state: str, outcome: Value) -> Value {
+    Value.Rec { ty: "Task".clone(), fields: [("id".clone(), Value.Int(1i64)), ("state".clone(), Value.Text(state.clone())), ("outcome".clone(), outcome.clone())] }
+}
+
+fn task_outcome_of(v: Value, line: u64, col: u64) -> Value fails { Throw } {
+    let vv = v.clone()
+    match vv {
+        .Rec { ty, fields } => {
+            if ty != "Task" {
+                fail throw_fail("Internal", "await/cancel needs a Task, got record '${ty}'", line, col)
+            }
+            match enum_field(fields, "outcome".clone()) {
+                .Some(o) => o,
+                .None => fail throw_fail("Internal", "task has no outcome", line, col),
+            }
+        },
+        other => {
+            let s = show(other)
+            fail throw_fail("Internal", "await/cancel needs a Task, got ${s}", line, col)
+        },
+    }
+}
+
+pub fn eval_m3_spawn(ev: Ev, env: Env, expr: Expr, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    let _ = line
+    let _ = col
+    let h = ev.host.clone()
+    // Replayed task child: run only the spawn expression whose 1-based ordinal
+    // matches TEMPO_TASK_SPAWN, print the result marker, and end the run.
+    if h.task_mode > 0u64 {
+        let ord = HostOps.replay_next(h.clone())
+        let n = match ord.0 {
+            .Int(k) => k.to_u64(),
+            _ => 0u64,
+        }
+        if n == h.task_mode {
+            let inner = Env { vars: env.vars.clone() }
+            let r: Result<Evaluated, Throw> = try eval_expr(mut inner, ev.clone(), expr)
+            match r {
+                .Ok(ie) => {
+                    let enc = task_value_encode(ie.val.clone())
+                    let out = ie.out.clone()
+                    out.push("__TEMPO_TASK_OK__${enc}\n")
+                    return Evaluated { val: Value.Unit, out: out, steps: ie.steps + 1u64, flow: .Some(Flow.Return(Value.Unit)) }
+                },
+                .Err(er) => {
+                    let msg = fail_text(er.value.clone())
+                    let esc = msg.replace("\n".clone(), "\\n".clone())
+                    let out = er.out.clone()
+                    out.push("__TEMPO_TASK_ERR__${esc}\n")
+                    return Evaluated { val: Value.Unit, out: out, steps: 1u64, flow: .Some(Flow.Return(Value.Unit)) }
+                },
+            }
+        }
+        return Evaluated { val: task_value("skipped".clone(), Value.Unit), out: Vec.new(), steps: 1u64, flow: .None }
+    }
+    // Real spawn: start a real child process that runs this spawn expression
+    // and report a task handle the parent can await or cancel.
+    if h.real {
+        let ts = HostOps.task_start(h.clone(), ev.grants.clone())
+        match ts.0.clone() {
+            .Ok { value, .. } => {
+                let handle = text_arg(value)
+                let fields: Vec<(str, Value)> = [("id".clone(), Value.Int(1i64)), ("state".clone(), Value.Text("running".clone())), ("outcome".clone(), Value.Unit), ("handle".clone(), Value.Text(handle))]
+                return Evaluated { val: Value.Rec { ty: "Task".clone(), fields: fields }, out: Vec.new(), steps: 1u64, flow: .None }
+            },
+            .Err { error, .. } => {
+                let fields: Vec<(str, Value)> = [("id".clone(), Value.Int(1i64)), ("state".clone(), Value.Text("failed".clone())), ("outcome".clone(), Value.Err { error: error, report: make_report(false, true, 1u64, 0i64, .None) }), ("handle".clone(), Value.Text("".clone()))]
+                return Evaluated { val: Value.Rec { ty: "Task".clone(), fields: fields }, out: Vec.new(), steps: 1u64, flow: .None }
+            },
+            _ => {},
+        }
+        return Evaluated { val: task_value("failed".clone(), Value.Unit), out: Vec.new(), steps: 1u64, flow: .None }
+    }
+    // Sim spawn (scheduler tests): evaluate now and hold the outcome.
+    let inner = Env { vars: env.vars.clone() }
+    let r: Result<Evaluated, Throw> = try eval_expr(mut inner, ev.clone(), expr)
+    match r {
+        .Ok(ie) => {
+            let outcome = ok_val(ie.val.clone())
+            Evaluated { val: task_value("done".clone(), outcome), out: ie.out, steps: ie.steps + 1u64, flow: .None }
+        },
+        .Err(er) => {
+            let f = to_failure(er.value.clone())
+            let outcome = Value.Err { error: f, report: make_report(false, true, 1u64, 0i64, .None) }
+            Evaluated { val: task_value("failed".clone(), outcome), out: er.out, steps: 1u64, flow: .None }
+        },
+    }
+}
+
+pub fn eval_m3_await(ev: Ev, mut env: Env, expr: Expr, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    let ie = eval_expr(mut env, ev.clone(), expr)?
+    let handle = task_handle_of(ie.val.clone())
+    if handle != "" {
+        let r = HostOps.task_await(ev.host.clone(), handle.clone())
+        return Evaluated { val: r.0, out: ie.out, steps: ie.steps + 1u64, flow: .None }
+    }
+    let outcome = task_outcome_of(ie.val, line, col)?
+    Evaluated { val: outcome, out: ie.out, steps: ie.steps + 1u64, flow: .None }
+}
+
+pub fn eval_m3_cancel(ev: Ev, mut env: Env, expr: Expr, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    let ie = eval_expr(mut env, ev.clone(), expr)?
+    let handle = task_handle_of(ie.val.clone())
+    if handle != "" {
+        let r = HostOps.task_cancel(ev.host.clone(), handle.clone())
+        let _ = r.0
+        return Evaluated { val: Value.Unit, out: ie.out, steps: ie.steps + 1u64, flow: .None }
+    }
+    let _o = task_outcome_of(ie.val, line, col)?
+    Evaluated { val: Value.Unit, out: ie.out, steps: ie.steps + 1u64, flow: .None }
+}
+
+pub fn eval_m3_with(ev: Ev, env: Env, layer: Expr, body: Vec<Stmt>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    let lr_env = Env { vars: env.vars.clone() }
+    let lr: Result<Evaluated, Throw> = try eval_expr(mut lr_env, ev.clone(), layer)
+    let le = match lr {
+        .Ok(x) => x,
+        .Err(er) => fail Throw { value: er.value, line: er.line, col: er.col, out: er.out },
+    }
+    match le.val.clone() {
+        .Err { .. } => Evaluated { val: le.val, out: le.out, steps: le.steps + 1u64, flow: .None },
+        _ => {
+            let inner = Env { vars: env.vars.clone() }
+            let br: Result<Evaluated, Throw> = try eval_block(mut inner, ev.clone(), body)
+            match br {
+                .Ok(be) => {
+                    let v = result_value(be.clone())
+                    let report = make_report(true, true, be.steps + 1u64, 0i64, .None)
+                    Evaluated { val: Value.Ok { value: v, report: report }, out: be.out, steps: le.steps + be.steps + 2u64, flow: .None }
+                },
+                .Err(er) => {
+                    let f = to_failure(er.value)
+                    let report = make_report(false, true, 1u64, 0i64, .None)
+                    Evaluated { val: Value.Err { error: f, report: report }, out: er.out, steps: le.steps + 2u64, flow: .None }
+                },
+            }
+        },
+    }
+}
+
+/// Dispatch a call to a function value (`let f = double; f(3)`).
+pub fn eval_m3_fn_value(ev: Ev, fv: Option<Value>, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    let name = match fv {
+        .Some(v) => match v {
+            .Rec { ty, fields } => {
+                if ty == "Fn" {
+                    match enum_field(fields, "name".clone()) {
+                        .Some(.Text(n)) => n,
+                        _ => "".clone(),
+                    }
+                } else {
+                    "".clone()
+                }
+            },
+            _ => "".clone(),
+        },
+        .None => "".clone(),
+    }
+    if name == "" {
+        let nonev: Option<Evaluated> = .None
+        let _ = nonev
+        fail throw_fail("Internal", "not a function value", line, col)
+    }
+    match ev_find_fn(ev.clone(), name.clone()) {
+        .Some(d) => {
+            if d.kind == "tool" {
+                eval_tool(ev, d, arg_names, arg_vals, line, col)
+            } else {
+                call_fn(ev, d, arg_names, arg_vals, line, col)?
+            }
+        },
+        .None => fail throw_fail("Internal", "unknown function '${name}'", line, col),
+    }
+}
+
+pub fn eval_m3_fn_try(ev: Ev, fv: Option<Value>, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    let is_fn = match fv.clone() {
+        .Some(v) => match v {
+            .Rec { ty, .. } => ty == "Fn",
+            _ => false,
+        },
+        .None => false,
+    }
+    if is_fn {
+        return eval_m3_fn_value(ev, fv, arg_names, arg_vals, line, col)?
+    }
+    fail throw_fail("Internal", "not a function value", line, col)
+}
+
+/// Deterministic host used for package runs on the VM engine: one doc file
+/// under docs/**, one allowed host, and one allowed program.
+pub fn host_sim_workflow() -> HostSim {
+    let h = host_sim_new(PathOs.Linux)
+    let h2 = host_with_file(h.clone(), "docs/guide.md".clone(), "Tempo workflow guide".clone())
+    let h3 = host_with_host(h2.clone(), "api.example.test:443".clone(), "status=ok".clone())
+    let h4 = host_with_program(h3.clone(), "echo".clone(), "hello from echo".clone())
+    host_with_program(h4.clone(), "/bin/echo".clone(), "hello from echo".clone())
+}
+
+pub fn run_program_host(program: Program, grants: Vec<str>, host: HostSim) -> RunReport needs { std.tasks.Tasks, HostOps } {
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), host: host.clone() }
+    let env = Env { vars: Vec.new() }
+    let i = 0u64
+    while i < program.consts.len() {
+        let c = program.consts[i].clone()
+        let r: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), c.value.clone())
+        match r {
+            .Ok(ce) => {
+                ev.consts.push((c.name.clone(), ce.val.clone()))
+                env.vars.push((c.name.clone(), ce.val))
+            },
+            .Err(er) => {
+                return RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col, engine: "tree-walk".clone(), fallback: "" }
+            },
+        }
+        i = i + 1u64
+    }
+    let r: Result<Evaluated, Throw> = try eval_block(mut env, ev.clone(), program.stmts.clone())
+    match r {
+        .Ok(te) => RunReport { ok: true, value: show(result_value(te.clone())), output: te.out.clone(), steps: te.steps, error: "", error_line: 0u64, error_col: 0u64, engine: "tree-walk".clone(), fallback: "" },
+        .Err(er) => RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col, engine: "tree-walk".clone(), fallback: "" },
+    }
+}
+
+/// Run with the bytecode VM when possible; capability calls and tools make
+/// the compiler fall back to the tree-walking evaluator with host grants.
+pub fn run_program_host_auto(program: Program, grants: Vec<str>, host: HostSim, prefer_vm: bool) -> RunReport needs { std.tasks.Tasks, HostOps } {
+    if prefer_vm {
+        let c = compile_program(program.clone())
+        if c.ok {
+            let r = vm_exec(c.program)
+            return RunReport { ok: r.ok, value: r.value, output: r.output, steps: r.steps, error: r.error, error_line: 0u64, error_col: 0u64, engine: "bytecode".clone(), fallback: "" }
+        }
+        let mut_r = run_program_host(program, grants, host)
+        mut_r.engine = "tree-walk".clone()
+        mut_r.fallback = c.reason.clone()
+        return mut_r
+    }
+    run_program_host(program, grants, host)
+}
+
+/// Render a run result, with spans and the JSON report when `report` is true.
+pub fn render_run(path: str, rep: RunReport, report: bool, dur: i64) -> CliOut {
+    let out_text = concat_lines(rep.output.clone())
+    if !report {
+        if rep.ok {
+            return CliOut { code: 0u8, out: out_text, err: "" }
+        }
+        return CliOut { code: 1u8, out: out_text, err: "tempo: runtime failure: ${rep.error}\n  at ${path}:${rep.error_line}:${rep.error_col}\n" }
+    }
+    let t0trace = trace_new()
+    let a = trace_add(t0trace.clone(), 0u64, "run".clone(), path.clone(), 0i64, dur, if rep.ok { "ok".clone() } else { "failed".clone() })
+    let t1trace = trace_add_check(a.0.clone(), "run_ok".clone(), rep.ok, a.1)
+    let failed: Option<str> = if rep.ok { .None } else { .Some("run".clone()) }
+    let report_body = report_json(rep.ok, rep.ok, rep.steps, dur, t1trace.clone(), failed)
+    let spans = report_spans_text(t1trace)
+    let extra = if rep.fallback != "" { "engine: ${rep.engine} (fallback: ${rep.fallback})\n" } else { "engine: ${rep.engine}\n" }
+    if rep.ok {
+        CliOut { code: 0u8, out: "${out_text}${spans}${extra}${report_body}\n", err: "" }
+    } else {
+        CliOut { code: 1u8, out: "${out_text}${spans}${extra}${report_body}\n", err: "tempo: runtime failure: ${rep.error}\n  at ${path}:${rep.error_line}:${rep.error_col}\n" }
+    }
+}
+
+/// `tempo run --report`: runs the program and renders spans and the JSON report.
+pub fn cmd_run_opts(path: str, src: str, report: bool, prefer_vm: bool) -> CliOut needs { std.tasks.Tasks, HostOps } {
+    match load_checked(path.clone(), src) {
+        .Err(co) => co,
+        .Ok(program) => {
+            let t0 = std.tasks.fiber_now()
+            let rep = run_program_auto(program, prefer_vm)
+            let t1 = std.tasks.fiber_now()
+            let dur = (t1 - t0).to_i64()
+            render_run(path, rep, report, dur)
+        },
+    }
+}
+
+/// `tempo run file.tempo --report` on the real host: real files, real programs.
+pub fn cmd_run_opts_real(path: str, src: str, report: bool, prefer_vm: bool, fs_root: str, prog_path: str) -> CliOut needs { std.tasks.Tasks, HostOps, std.sys.Env } {
+    match load_checked(path.clone(), src) {
+        .Err(co) => co,
+        .Ok(program) => {
+            let _ = prefer_vm
+            let env = std.sys.Env.vars()
+            let host = host_real_env(PathOs.Linux, fs_root.clone(), prog_path.clone(), 0u64, env)
+            let t0: i64 = match HostOps.now_ns(host.clone()).0 { .Int(n) => n, _ => 0i64 }
+            let rep = run_program_host(program, Vec.new(), host.clone())
+            let t1: i64 = match HostOps.now_ns(host).0 { .Int(n) => n, _ => 0i64 }
+            let dur: i64 = t1 - t0
+            render_run(path, rep, report, dur)
+        },
+    }
+}
+
+/// Package run with manifest grants and the deterministic workflow host.
+pub fn cmd_run_pkg_opts(pf: PkgFiles, report: bool, prefer_vm: bool) -> CliOut needs { std.tasks.Tasks, HostOps } {
+    match pcmd_load_program(pf.clone()) {
+        .Err(e) => pcmd_diag(pf.manifest.entry.clone(), e),
+        .Ok(program) => {
+            let t0 = std.tasks.fiber_now()
+            let rep = run_program_host_auto(program, pf.manifest.grants.clone(), host_sim_workflow(), prefer_vm)
+            let t1 = std.tasks.fiber_now()
+            let dur = (t1 - t0).to_i64()
+            render_run(pf.manifest.entry.clone(), rep, report, dur)
+        },
+    }
+}
+
+/// Package run on the real host (`tempo run <pkg> --report`): real files under
+/// the granted roots, real programs, real sockets. `prog_path` is the runnable
+/// target handed to task children (`spawn`).
+pub fn cmd_run_pkg_real(pf: PkgFiles, report: bool, prefer_vm: bool, fs_root: str, prog_path: str) -> CliOut needs { std.tasks.Tasks, HostOps, std.sys.Env } {
+    match pcmd_load_program(pf.clone()) {
+        .Err(e) => pcmd_diag(pf.manifest.entry.clone(), e),
+        .Ok(program) => {
+            let _ = prefer_vm
+            let env = std.sys.Env.vars()
+            let host = host_real_env(PathOs.Linux, fs_root.clone(), prog_path.clone(), 0u64, env)
+            let t0: i64 = match HostOps.now_ns(host.clone()).0 { .Int(n) => n, _ => 0i64 }
+            let rep = run_program_host(program, pf.manifest.grants.clone(), host.clone())
+            let t1: i64 = match HostOps.now_ns(host).0 { .Int(n) => n, _ => 0i64 }
+            let dur: i64 = t1 - t0
+            render_run(pf.manifest.entry.clone(), rep, report, dur)
+        },
+    }
+}
+
+/// Package task child: replay the spawn expression in a package program.
+pub fn cmd_run_pkg_task(pf: PkgFiles, task_mode: u64, fs_root: str, prog_path: str) -> CliOut needs { std.tasks.Tasks, HostOps, std.sys.Env } {
+    match pcmd_load_program(pf.clone()) {
+        .Err(e) => pcmd_diag(pf.manifest.entry.clone(), e),
+        .Ok(program) => {
+            let env = std.sys.Env.vars()
+            let host = host_real_env(PathOs.Linux, fs_root.clone(), prog_path.clone(), task_mode, env)
+            let rep = run_program_host(program, pf.manifest.grants.clone(), host)
+            let out = concat_lines(rep.output.clone())
+            if rep.ok {
+                CliOut { code: 0u8, out: out, err: "" }
+            } else {
+                CliOut { code: 1u8, out: out, err: "tempo task: ${rep.error}\n" }
+            }
+        },
+    }
+}
+
+/// Replayed task child: run the program with `TEMPO_TASK_SPAWN=<ordinal>` and
+/// return its output, which carries the spawn result marker.
+pub fn cmd_run_task_child(path: str, src: str, task_mode: u64) -> CliOut needs { std.tasks.Tasks, HostOps, std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let gtxt = ""
+    let vi = 0u64
+    while vi < vars.len() {
+        let kv = vars[vi].clone()
+        if kv.0 == "TEMPO_TASK_GRANTS" {
+            gtxt = kv.1.clone()
+        }
+        vi = vi + 1u64
+    }
+    let grants: Vec<str> = Vec.new()
+    if gtxt != "" {
+        let parts = gtxt.split(";;")
+        let pi = 0u64
+        while pi < parts.len() {
+            if parts[pi] != "" {
+                grants.push(parts[pi].clone())
+            }
+            pi = pi + 1u64
+        }
+    }
+    let p = match parse(src) {
+        .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line(path.clone(), e) },
+        .Ok(x) => x,
+    }
+    let program = match check_with(p, CheckOpts { grants: grants.clone(), enforce_grants: grants.len() > 0u64 }) {
+        .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line(path.clone(), e) },
+        .Ok(cp) => cp,
+    }
+    let host = host_real_task(PathOs.Linux, "".clone(), path.clone(), task_mode)
+    let rep = run_program_host(program, grants.clone(), host)
+    let out = concat_lines(rep.output.clone())
+    if rep.ok {
+        CliOut { code: 0u8, out: out, err: "" }
+    } else {
+        CliOut { code: 1u8, out: out, err: "tempo task: ${rep.error}\n" }
+    }
+}

@@ -214,11 +214,33 @@ let report = sequence {
   and capability context.
 - Output text is per task and flushed in the order defined in §4.6.
 
-## 6.12 Measurement plan (no claims yet)
+## 6.12 Measurement plan and first M3 numbers
 
 Performance targets are set only after measurement on one machine with release
-builds. The M4 benchmark suite will compare against established runtimes with
-equivalent programs:
+builds.
+
+### M3 measured numbers (2026-12-30)
+
+- Commit: `67e15d48c641196cd8427ecf8a9e70e041a7c584` (branch
+  `m3-runtime-scheduler-caps`, PR #4).
+- Machine: Linux x86_64 sandbox, AMD Ryzen 7 3800X (2 vCPUs), Blood 0.0.26,
+  native build with the `zig cc` clang wrapper.
+- Command: `cd src && BLOOD_CC=/tmp/zigbin/clang blood test --engine native -k
+  "m3 bench"` (`src/m3_bench_tests.blood` (in the repo), 3 samples; the test writes
+  `/tmp/m3_bench_result.txt`). These numbers are Linux x86_64 only.
+
+| Measurement | Result | Sample |
+|---|---|---|
+| Scheduler spawn + run + join, no-op task | 8,591 ns/task | 3 |
+| Cooperative cancel, model task | 7,188 ns/task | 3 |
+| Real worker process hard kill (30 ms deadline, `sleep 30` child incl.) | 30.764630 ms | 3 |
+
+These cover only the Tempo side. No comparison numbers are published: Go,
+Rust/Tokio, Node.js and Python runtimes are not installed in this sandbox, so
+no equivalent benchmark program was run in them. Memory per idle task and per
+parked worker, bounded fan-out/fan-in, race overhead, and VM vs native test
+throughput are not measured in M3. The M4 benchmark suite will compare against
+established runtimes with equivalent programs:
 
 - task spawn + join overhead (no-op tasks, 10k iterations): Tempo worker
   pool vs Go goroutines, Rust Tokio tasks, Node.js promises, Python asyncio;

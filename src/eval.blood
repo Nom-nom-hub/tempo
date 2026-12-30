@@ -50,6 +50,10 @@ pub struct Ev {
     pub records: Vec<RecordDecl>
     pub enums: Vec<EnumDecl>
     pub consts: Vec<(str, Value)>
+    pub grants: Vec<str>
+    pub uses: Vec<str>
+    pub mems: Vec<MemoryDecl>
+    pub host: HostSim
 }
 
 pub fn mk_eval(val: Value, steps: u64) -> Evaluated {

@@ -1,0 +1,839 @@
+namespace tempo
+
+// Tempo M3 capability engine: atoms, filters, attenuation, one enforcement
+// point per atom, path normalization per OS, audit entries, and a
+// deterministic host simulator used by the VM engine. No OS effects happen
+// here; the native adapters in runtime_host.blood call cap_check first.
+
+pub enum CapDecision {
+    Allowed
+    Denied(str)
+}
+
+pub enum PathOs {
+    Linux
+    Windows
+    Macos
+}
+
+pub struct AuditEntry {
+    pub seq: u64
+    pub time_ns: i64
+    pub caller: str
+    pub atom: str
+    pub target: str
+    pub outcome: str
+    pub task_id: u64
+}
+
+pub fn audit_json(e: AuditEntry) -> str {
+    "{\"seq\":${e.seq},\"time_ns\":${e.time_ns},\"caller\":\"${e.caller}\",\"atom\":\"${e.atom}\",\"target\":\"${e.target}\",\"outcome\":\"${e.outcome}\",\"task_id\":${e.task_id}}"
+}
+
+pub fn path_os_from(name: str) -> PathOs {
+    if name == "windows" {
+        return PathOs.Windows
+    }
+    if name == "macos" {
+        return PathOs.Macos
+    }
+    PathOs.Linux
+}
+
+pub fn path_os_name(os: PathOs) -> str {
+    match os {
+        .Linux => "linux",
+        .Windows => "windows",
+        .Macos => "macos",
+    }
+}
+
+pub fn cap_is_atom(atom: str) -> bool {
+    atom == "fs.read" || atom == "fs.write" || atom == "fs.delete"
+        || atom == "net.get" || atom == "net.post" || atom == "net.http"
+        || atom == "net.listen" || atom == "net.socket"
+        || atom == "process.spawn" || atom == "env.read"
+        || atom == "clock.now" || atom == "random" || atom == "secret"
+        || atom == "secret.reveal" || atom == "memory.read" || atom == "memory.write"
+        || atom == "memory.delete" || atom == "memory.query"
+        || atom == "agent.call" || atom == "model.use" || atom == "channel"
+        || atom == "code.load"
+}
+
+pub fn text_index_of(s: str, ch: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == ch && found.is_none() {
+            found = .Some(i)
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+/// Parse `atom("filter")` or a bare `atom` into (atom, filter).
+pub fn cap_parse(raw: str) -> (str, str) {
+    let s = raw.trim()
+    let open = text_index_of(s.clone(), 40u8)
+    match open {
+        .Some(i) => {
+            let atom = s[0u64..i].trim()
+            let rest = s[i + 1u64..s.len()].trim()
+            let body = rest
+            if body.ends_with(")") {
+                body = body[0u64..body.len() - 1u64].trim()
+            }
+            if body.len() >= 2u64 && body.byte(0u64) == 34u8 && body.byte(body.len() - 1u64) == 34u8 {
+                body = body[1u64..body.len() - 1u64].clone()
+            }
+            (atom, body)
+        },
+        .None => (s, "".clone()),
+    }
+}
+
+pub fn cap_ctx_parse(caps: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let i = 0u64
+    while i < caps.len() {
+        let p = cap_parse(caps[i].clone())
+        let dup = false
+        let k = 0u64
+        while k < out.len() {
+            if out[k].0 == p.0 && out[k].1 == p.1 {
+                dup = true
+            }
+            k = k + 1u64
+        }
+        if !dup && cap_is_atom(p.0.clone()) {
+            out.push((p.0, p.1))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn cap_ctx_strings(ctx: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < ctx.len() {
+        let c = ctx[i].clone()
+        if c.1 == "" {
+            out.push(c.0.clone())
+        } else {
+            out.push("${c.0}(\"${c.1}\")")
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn strip_dot_slash(s: str) -> str {
+    let out = s.clone()
+    while out.starts_with("./") {
+        out = out[2u64..out.len()].clone()
+    }
+    out
+}
+
+pub fn path_basename(p: str) -> str {
+    let i = p.len()
+    let start = 0u64
+    let done = false
+    while i > 0u64 && !done {
+        i = i - 1u64
+        if p.byte(i) == 47u8 || p.byte(i) == 92u8 {
+            start = i + 1u64
+            done = true
+        }
+    }
+    p[start..p.len()].clone()
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let bs: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            bs.push(b + 32u8)
+        } else {
+            bs.push(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8(bs) ?? ""
+}
+
+/// Byte-level glob: `*` matches within one path segment, `**` crosses `/`,
+/// `?` matches one non-slash byte.
+pub fn glob_match(pat: str, text: str) -> bool {
+    glob_at(pat, 0u64, text, 0u64)
+}
+
+priv fn glob_at(pat: str, pi: u64, text: str, ti: u64) -> bool {
+    if pi >= pat.len() {
+        return ti >= text.len()
+    }
+    let c = pat.byte(pi)
+    if c == 42u8 {
+        if pi + 1u64 < pat.len() && pat.byte(pi + 1u64) == 42u8 {
+            let k = ti
+            let found = false
+            while k <= text.len() && !found {
+                if glob_at(pat.clone(), pi + 2u64, text.clone(), k) {
+                    found = true
+                }
+                k = k + 1u64
+            }
+            return found
+        }
+        let k = ti
+        let found = false
+        let stop = false
+        while !found && !stop {
+            if glob_at(pat.clone(), pi + 1u64, text.clone(), k) {
+                found = true
+            } else if k >= text.len() || text.byte(k) == 47u8 {
+                stop = true
+            } else {
+                k = k + 1u64
+            }
+        }
+        return found
+    }
+    if ti >= text.len() {
+        return false
+    }
+    if c == 63u8 {
+        if text.byte(ti) == 47u8 {
+            return false
+        }
+        return glob_at(pat.clone(), pi + 1u64, text.clone(), ti + 1u64)
+    }
+    if c == text.byte(ti) {
+        return glob_at(pat.clone(), pi + 1u64, text.clone(), ti + 1u64)
+    }
+    false
+}
+
+/// True when a granted filter admits `target` for this atom.
+/// A bare atom (empty filter or `*`) admits every target.
+pub fn cap_filter_admits(atom: str, filter: str, target: str) -> bool {
+    if atom == "clock.now" || atom == "random" || atom == "channel" {
+        return true
+    }
+    if filter == "" || filter == "*" {
+        return true
+    }
+    if atom == "process.spawn" {
+        if glob_match(filter.clone(), target.clone()) {
+            return true
+        }
+        let base = path_basename(target.clone())
+        if filter == base {
+            return true
+        }
+        if glob_match(filter.clone(), base) {
+            return true
+        }
+        return false
+    }
+    if atom.starts_with("fs.") {
+        let f = strip_dot_slash(filter.clone())
+        let t = target.clone()
+        if glob_match(f.clone(), t.clone()) {
+            return true
+        }
+        return false
+    }
+    glob_match(filter, target)
+}
+
+/// Every needed capability must be covered by some granted capability.
+pub fn cap_covers(granted: Vec<(str, str)>, needed: Vec<(str, str)>) -> bool {
+    let i = 0u64
+    while i < needed.len() {
+        let n = needed[i].clone()
+        let ok = false
+        let k = 0u64
+        while k < granted.len() && !ok {
+            let g = granted[k].clone()
+            if g.0 == n.0 && cap_filter_admits(n.0.clone(), g.1.clone(), n.1.clone()) {
+                ok = true
+            }
+            k = k + 1u64
+        }
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Conservative intersection: keep the narrower filter when one covers the
+/// other, drop the atom when neither does.
+pub fn cap_intersect(a: Vec<(str, str)>, b: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let i = 0u64
+    while i < a.len() {
+        let x = a[i].clone()
+        let j = 0u64
+        while j < b.len() {
+            let y = b[j].clone()
+            if x.0 == y.0 {
+                if cap_filter_admits(x.0.clone(), x.1.clone(), y.1.clone()) {
+                    let dup = false
+                    let k = 0u64
+                    while k < out.len() {
+                        if out[k].0 == x.0 && out[k].1 == y.1 {
+                            dup = true
+                        }
+                        k = k + 1u64
+                    }
+                    if !dup {
+                        out.push((x.0.clone(), y.1.clone()))
+                    }
+                } else if cap_filter_admits(y.0.clone(), y.1.clone(), x.1.clone()) {
+                    let dup = false
+                    let k = 0u64
+                    while k < out.len() {
+                        if out[k].0 == x.0 && out[k].1 == x.1 {
+                            dup = true
+                        }
+                        k = k + 1u64
+                    }
+                    if !dup {
+                        out.push((x.0.clone(), x.1.clone()))
+                    }
+                }
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Attenuate a grant list by a uses row. The result never has more authority
+/// than either input.
+pub fn cap_narrow(grants: Vec<str>, uses: Vec<str>) -> Vec<str> {
+    let g = cap_ctx_parse(grants)
+    let u = cap_ctx_parse(uses)
+    cap_ctx_strings(cap_intersect(g, u))
+}
+
+pub fn cap_narrow_ctx(ctx: Vec<(str, str)>, narrower: Vec<(str, str)>) -> Vec<(str, str)> {
+    cap_intersect(ctx, narrower)
+}
+
+/// The single enforcement point. `uses` is the current function/tool row; an
+/// empty row has no authority regardless of the run grants.
+pub fn cap_check(grants: Vec<str>, uses: Vec<str>, atom: str, target: str) -> CapDecision {
+    if uses.len() == 0u64 {
+        return CapDecision.Denied("'${atom}' is not declared in the current uses row")
+    }
+    let g = cap_ctx_parse(grants)
+    let u = cap_ctx_parse(uses)
+    let eff = cap_intersect(g, u)
+    let i = 0u64
+    while i < eff.len() {
+        let c = eff[i].clone()
+        if c.0 == atom && cap_filter_admits(atom.clone(), c.1.clone(), target.clone()) {
+            return CapDecision.Allowed
+        }
+        i = i + 1u64
+    }
+    if eff.len() == 0u64 {
+        return CapDecision.Denied("'${atom}' is not granted for this run")
+    }
+    CapDecision.Denied("'${atom}' on '${target}' is outside the granted filters")
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization and escape checks, per OS
+// ---------------------------------------------------------------------------
+
+priv fn win_is_reserved(comp: str) -> bool {
+    let low = ascii_lower(comp.clone())
+    let stem = match text_index_of(low.clone(), 46u8) {
+        .Some(i) => low[0u64..i].clone(),
+        .None => low.clone(),
+    }
+    let trimmed = stem.trim()
+    if trimmed == "con" || trimmed == "prn" || trimmed == "aux" || trimmed == "nul" {
+        return true
+    }
+    if trimmed.len() == 4u64 {
+        let a = trimmed[0u64..3u64].clone()
+        let d = trimmed.byte(3u64)
+        if (a == "com" || a == "lpt") && d >= 49u8 && d <= 57u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn win_component_bad(comp: str) -> bool {
+    if comp.len() == 0u64 {
+        return false
+    }
+    let last = comp.byte(comp.len() - 1u64)
+    if last == 46u8 || last == 32u8 {
+        return true
+    }
+    if comp.contains(":") {
+        return true
+    }
+    win_is_reserved(comp.clone())
+}
+
+/// Normalize a script path against the run root. `..` above the root, absolute
+/// paths, drive letters, UNC paths, Windows device names, ADS colons, and
+/// trailing dots/spaces are errors on every OS (the Windows-only forms are
+/// rejected only on Windows).
+pub fn path_normalize(p: str, os: PathOs) -> Result<str, str> {
+    if p.len() == 0u64 {
+        return .Err("empty path")
+    }
+    let raw = p.clone()
+    match os {
+        .Windows => {
+            let mut_s = raw.replace("\\", "/")
+            if mut_s.starts_with("//") {
+                return .Err("UNC paths are not allowed")
+            }
+            if mut_s.len() >= 2u64 && mut_s.byte(1u64) == 58u8 {
+                return .Err("drive-qualified paths are not allowed")
+            }
+            if mut_s.starts_with("/") {
+                return .Err("absolute path is outside the root")
+            }
+            let comps = mut_s.split("/")
+            let stack: Vec<str> = Vec.new()
+            let i = 0u64
+            while i < comps.len() {
+                let c = comps[i].clone()
+                if c == "" || c == "." {
+                    // skip
+                } else if c == ".." {
+                    if stack.len() == 0u64 {
+                        return .Err("path escapes the root")
+                    }
+                    stack.pop() ?? ""
+                } else {
+                    if win_component_bad(c.clone()) {
+                        return .Err("unsafe Windows path component '${c}'")
+                    }
+                    stack.push(c)
+                }
+                i = i + 1u64
+            }
+            let out = ""
+            let k = 0u64
+            while k < stack.len() {
+                if k > 0u64 {
+                    out = "${out}/"
+                }
+                out = "${out}${stack[k]}"
+                k = k + 1u64
+            }
+            if out == "" {
+                return .Err("empty path")
+            }
+            .Ok(out)
+        },
+        .Linux => path_normalize_posix(raw, false),
+        .Macos => path_normalize_posix(raw, true),
+    }
+}
+
+priv fn path_normalize_posix(raw: str, mac: bool) -> Result<str, str> {
+    let s = raw.clone()
+    if s.starts_with("/") {
+        return .Err("absolute path is outside the root")
+    }
+    if mac && s.contains(":") {
+        return .Err("colon is not allowed in a macOS path")
+    }
+    let comps = s.split("/")
+    let stack: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < comps.len() {
+        let c = comps[i].clone()
+        if c == "" || c == "." {
+            // skip
+        } else if c == ".." {
+            if stack.len() == 0u64 {
+                return .Err("path escapes the root")
+            }
+            stack.pop() ?? ""
+        } else {
+            stack.push(c)
+        }
+        i = i + 1u64
+    }
+    let out = ""
+    let k = 0u64
+    while k < stack.len() {
+        if k > 0u64 {
+            out = "${out}/"
+        }
+        out = "${out}${stack[k]}"
+        k = k + 1u64
+    }
+    if out == "" {
+        return .Err("empty path")
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic host simulator (VM engine) and pure host operations
+// ---------------------------------------------------------------------------
+
+pub struct HostSim {
+    pub os: PathOs
+    pub fs: Vec<(str, str)>
+    pub hosts: Vec<(str, str)>
+    pub programs: Vec<(str, str)>
+    pub env: Vec<(str, str)>
+    pub runaway: str
+    pub now_ns: i64
+    pub rng: u64
+    // Real-host settings. `real = false` keeps the deterministic Sim host.
+    pub real: bool
+    pub fs_root: str
+    pub prog_path: str
+    pub bin_path: str
+    pub task_mode: u64
+}
+
+pub fn host_sim_new(os: PathOs) -> HostSim {
+    HostSim { os: os.clone(), fs: Vec.new(), hosts: Vec.new(), programs: Vec.new(), env: Vec.new(), runaway: "", now_ns: 0i64, rng: 7u64, real: false, fs_root: "", prog_path: "", bin_path: "", task_mode: 0u64 }
+}
+
+/// Host for native runs: real files, real programs, real sockets through HostOps.Real.
+pub fn host_real_new(os: PathOs, fs_root: str, prog_path: str) -> HostSim {
+    let h = host_sim_new(os)
+    h.real = true
+    h.fs_root = fs_root.clone()
+    h.prog_path = prog_path.clone()
+    h
+}
+
+/// Host for a replayed task child: `task_mode` is the 1-based spawn ordinal to run.
+pub fn host_real_task(os: PathOs, fs_root: str, prog_path: str, task_mode: u64) -> HostSim {
+    let h = host_real_new(os, fs_root, prog_path)
+    h.task_mode = task_mode
+    h
+}
+
+pub fn host_with_file(h: HostSim, path: str, text: str) -> HostSim {
+    let out = h.clone()
+    let kept: Vec<(str, str)> = Vec.new()
+    let i = 0u64
+    while i < h.fs.len() {
+        let f = h.fs[i].clone()
+        if f.0 != path {
+            kept.push(f)
+        }
+        i = i + 1u64
+    }
+    out.fs = kept
+    out.fs.push((path.clone(), text.clone()))
+    out
+}
+
+pub fn host_with_host(h: HostSim, hostport: str, reply: str) -> HostSim {
+    let out = h.clone()
+    out.hosts.push((hostport.clone(), reply.clone()))
+    out
+}
+
+pub fn host_with_program(h: HostSim, program: str, stdout: str) -> HostSim {
+    let out = h.clone()
+    out.programs.push((program.clone(), stdout.clone()))
+    out
+}
+
+pub fn host_with_env(h: HostSim, name: str, value: str) -> HostSim {
+    let out = h.clone()
+    out.env.push((name.clone(), value.clone()))
+    out
+}
+
+pub struct CapDo {
+    pub out: Value
+    pub audit: Vec<AuditEntry>
+    pub host: HostSim
+    pub used: str
+    pub allowed: bool
+}
+
+priv fn ok_unit() -> Value {
+    Value.Ok { value: Value.Unit, report: make_report(true, true, 1u64, 0i64, .None) }
+}
+
+priv fn ok_text(t: str) -> Value {
+    Value.Ok { value: Value.Text(t.clone()), report: make_report(true, true, 1u64, 0i64, .None) }
+}
+
+priv fn ok_bool(b: bool) -> Value {
+    Value.Ok { value: Value.Bool(b), report: make_report(true, true, 1u64, 0i64, .None) }
+}
+
+priv fn err_fail(kind: str, message: str) -> Value {
+    Value.Err { error: mk_fail(kind.clone(), message.clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
+}
+
+pub fn cap_do(grants: Vec<str>, uses: Vec<str>, host: HostSim, module: str, method: str, argv: Vec<Value>, caller: str, seq: u64) -> CapDo {
+    let atom = "${module}.${method}"
+    if module == "net" && method == "post" {
+        atom = "net.post".clone()
+    }
+    if module == "process" && method == "run" {
+        atom = "process.spawn".clone()
+    }
+    if module == "env" && method == "read" {
+        atom = "env.read".clone()
+    }
+    if module == "clock" && method == "now" {
+        atom = "clock.now".clone()
+    }
+    if module == "random" && method == "next" {
+        atom = "random".clone()
+    }
+    if module == "net" && method == "get" {
+        atom = "net.get".clone()
+    }
+    if module == "secret" && method == "get" {
+        atom = "secret".clone()
+    }
+    if module == "fs" && method == "read" {
+        atom = "fs.read".clone()
+    }
+    if module == "fs" && method == "list" {
+        atom = "fs.read".clone()
+    }
+    if module == "fs" && method == "exists" {
+        atom = "fs.read".clone()
+    }
+    if module == "fs" && method == "write" {
+        atom = "fs.write".clone()
+    }
+    let audit: Vec<AuditEntry> = Vec.new()
+    let target = cap_target(module.clone(), method.clone(), argv.clone())
+    let known = (module == "fs" && (method == "read" || method == "write" || method == "list" || method == "exists"))
+        || (module == "net" && (method == "get" || method == "post"))
+        || (module == "process" && method == "run")
+        || (module == "env" && method == "read")
+        || (module == "clock" && method == "now")
+        || (module == "random" && method == "next")
+        || (module == "secret" && method == "get")
+    if !known {
+        audit.push(AuditEntry { seq: seq, time_ns: host.now_ns, caller: caller.clone(), atom: atom.clone(), target: target.clone(), outcome: "denied".clone(), task_id: 0u64 })
+        return CapDo { out: err_fail("Denied", "unknown capability function '${module}.${method}'"), audit: audit, host: host.clone(), used: "", allowed: false }
+    }
+    // Filesystem paths are normalized before the authorization check so an
+    // escape can never reach a filter match.
+    let path_target = target.clone()
+    if module == "fs" {
+        match path_normalize(target.clone(), host.os) {
+            .Err(reason) => {
+                audit.push(AuditEntry { seq: seq, time_ns: host.now_ns, caller: caller.clone(), atom: atom.clone(), target: target.clone(), outcome: "denied".clone(), task_id: 0u64 })
+                return CapDo { out: err_fail("Denied", "path '${target}' rejected: ${reason}"), audit: audit, host: host.clone(), used: atom.clone(), allowed: false }
+            },
+            .Ok(np) => {
+                path_target = np
+            },
+        }
+    }
+    let dec0 = cap_check(grants.clone(), uses.clone(), atom.clone(), path_target.clone())
+    let dec = match dec0 {
+        .Denied(r) => {
+            // Listing a directory is covered by a grant over entries inside it.
+            if module == "fs" && method == "list" {
+                cap_check(grants.clone(), uses.clone(), atom.clone(), "${path_target}/_".clone())
+            } else {
+                CapDecision.Denied(r)
+            }
+        },
+        .Allowed => CapDecision.Allowed,
+    }
+    match dec {
+        .Denied(reason) => {
+            audit.push(AuditEntry { seq: seq, time_ns: host.now_ns, caller: caller.clone(), atom: atom.clone(), target: target.clone(), outcome: "denied".clone(), task_id: 0u64 })
+            CapDo { out: err_fail("Denied", reason), audit: audit, host: host.clone(), used: atom.clone(), allowed: false }
+        },
+        .Allowed => {
+            audit.push(AuditEntry { seq: seq, time_ns: host.now_ns, caller: caller.clone(), atom: atom.clone(), target: path_target.clone(), outcome: "allowed".clone(), task_id: 0u64 })
+            let res = cap_sim_perform(host.clone(), module.clone(), method.clone(), atom.clone(), path_target.clone(), argv.clone())
+            CapDo { out: res.0, audit: audit, host: res.1, used: atom.clone(), allowed: true }
+        },
+    }
+}
+
+pub fn cap_target(module: str, method: str, argv: Vec<Value>) -> str {
+    if module == "fs" {
+        if argv.len() > 0u64 {
+            return text_arg(argv[0u64].clone())
+        }
+        return ""
+    }
+    if module == "net" {
+        if argv.len() > 0u64 {
+            return text_arg(argv[0u64].clone())
+        }
+        return ""
+    }
+    if module == "process" {
+        if argv.len() > 0u64 {
+            return text_arg(argv[0u64].clone())
+        }
+        return ""
+    }
+    if module == "env" {
+        if argv.len() > 0u64 {
+            return text_arg(argv[0u64].clone())
+        }
+        return ""
+    }
+    if module == "secret" {
+        if argv.len() > 0u64 {
+            return text_arg(argv[0u64].clone())
+        }
+        return ""
+    }
+    ""
+}
+
+pub fn cap_sim_perform(host: HostSim, module: str, method: str, atom: str, target: str, argv: Vec<Value>) -> (Value, HostSim) {
+    let _ = atom
+    if module == "fs" {
+        if method == "read" {
+            let found: Option<Value> = .None
+            let i = 0u64
+            while i < host.fs.len() {
+                let f = host.fs[i].clone()
+                if f.0 == target {
+                    found = .Some(ok_text(f.1))
+                }
+                i = i + 1u64
+            }
+            match found {
+                .Some(v) => return (v, host.clone()),
+                .None => return (err_fail("NotFound", "no such file: ${target}"), host.clone()),
+            }
+        }
+        if method == "write" {
+            let text = if argv.len() > 1u64 { text_arg(argv[1u64].clone()) } else { "" }
+            let nh = host_with_file(host, target, text)
+            return (ok_unit(), nh)
+        }
+        if method == "exists" {
+            let found = false
+            let i = 0u64
+            while i < host.fs.len() {
+                if host.fs[i].0 == target {
+                    found = true
+                }
+                i = i + 1u64
+            }
+            return (ok_bool(found), host.clone())
+        }
+        // list: names directly under target
+        let names: Vec<str> = Vec.new()
+        let prefix = "${target}/"
+        let i = 0u64
+        while i < host.fs.len() {
+            let p = host.fs[i].0.clone()
+            if p.starts_with(prefix.clone()) {
+                let rest = p[prefix.len()..p.len()].clone()
+                let slash = text_index_of(rest.clone(), 47u8)
+                let name = match slash {
+                    .Some(k) => rest[0u64..k].clone(),
+                    .None => rest.clone(),
+                }
+                if !ev_name_in(names.clone(), name.clone()) {
+                    names.push(name)
+                }
+            }
+            i = i + 1u64
+        }
+        let s = ""
+        let k = 0u64
+        while k < names.len() {
+            if k > 0u64 {
+                s = "${s}\n"
+            }
+            s = "${s}${names[k]}"
+            k = k + 1u64
+        }
+        return (ok_text(s), host.clone())
+    }
+    if module == "net" {
+        let found: Option<Value> = .None
+        let i = 0u64
+        while i < host.hosts.len() {
+            let h = host.hosts[i].clone()
+            if h.0 == target {
+                found = .Some(ok_text(h.1))
+            }
+            i = i + 1u64
+        }
+        match found {
+            .Some(v) => return (v, host.clone()),
+            .None => return (err_fail("Unavailable", "no host route for '${target}'"), host.clone()),
+        }
+    }
+    if module == "process" {
+        if host.runaway != "" && target == host.runaway {
+            return (err_fail("Timeout", "runaway process tree killed at deadline"), host.clone())
+        }
+        let found: Option<Value> = .None
+        let i = 0u64
+        while i < host.programs.len() {
+            let p = host.programs[i].clone()
+            if p.0 == target || path_basename(target.clone()) == p.0 {
+                found = .Some(ok_text(p.1))
+            }
+            i = i + 1u64
+        }
+        match found {
+            .Some(v) => return (v, host.clone()),
+            .None => return (err_fail("NotFound", "program not found: ${target}"), host.clone()),
+        }
+    }
+    if module == "env" {
+        let found: Option<Value> = .None
+        let i = 0u64
+        while i < host.env.len() {
+            let e = host.env[i].clone()
+            if e.0 == target {
+                found = .Some(Value.Some(Value.Text(e.1)))
+            }
+            i = i + 1u64
+        }
+        match found {
+            .Some(v) => return (Value.Ok { value: v, report: make_report(true, true, 1u64, 0i64, .None) }, host.clone()),
+            .None => return (Value.Ok { value: Value.NoneV, report: make_report(true, true, 1u64, 0i64, .None) }, host.clone()),
+        }
+    }
+    if module == "clock" {
+        return (ok_text("${host.now_ns}"), host.clone())
+    }
+    if module == "random" {
+        let next = ((host.rng % 2147483648u64) * 1103515245u64 + 12345u64) % 2147483648u64
+        let nh = host.clone()
+        nh.rng = next
+        return (ok_text("${next}"), nh)
+    }
+    if module == "secret" {
+        // Secret values are never returned in text; a handle is redacted.
+        return (ok_text("***"), host.clone())
+    }
+    (err_fail("Denied", "unknown capability function '${module}.${method}'"), host.clone())
+}

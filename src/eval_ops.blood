@@ -201,7 +201,7 @@ pub fn parse_float_opt(s: str) -> Option<f64> {
 // Places (assignment targets)
 // ---------------------------------------------------------------------------
 
-pub fn read_place_e(env: Env, ev: Ev, e: Expr) -> Value needs { std.tasks.Tasks } fails { Throw } {
+pub fn read_place_e(env: Env, ev: Ev, e: Expr) -> Value needs { std.tasks.Tasks, HostOps } fails { Throw } {
     match e {
         .Ident { name, line, col } => match env_get(env, name.clone()) {
             .Some(v) => v,
@@ -225,7 +225,7 @@ pub fn read_place_e(env: Env, ev: Ev, e: Expr) -> Value needs { std.tasks.Tasks 
     }
 }
 
-pub fn write_place_e(ev: Ev, mut env: Env, e: Expr, val: Value) -> () needs { std.tasks.Tasks } fails { Throw } {
+pub fn write_place_e(ev: Ev, mut env: Env, e: Expr, val: Value) -> () needs { std.tasks.Tasks, HostOps } fails { Throw } {
     match e {
         .Ident { name, line, col } => {
             if !env_set(mut env, name.clone(), val) {
@@ -248,7 +248,7 @@ pub fn write_place_e(ev: Ev, mut env: Env, e: Expr, val: Value) -> () needs { st
     }
 }
 
-pub fn read_place_p(env: Env, ev: Ev, p: Place) -> Value needs { std.tasks.Tasks } fails { Throw } {
+pub fn read_place_p(env: Env, ev: Ev, p: Place) -> Value needs { std.tasks.Tasks, HostOps } fails { Throw } {
     match p {
         .Name { name, line, col } => match env_get(env, name.clone()) {
             .Some(v) => v,
@@ -267,7 +267,7 @@ pub fn read_place_p(env: Env, ev: Ev, p: Place) -> Value needs { std.tasks.Tasks
     }
 }
 
-pub fn write_place_p(ev: Ev, mut env: Env, p: Place, val: Value) -> () needs { std.tasks.Tasks } fails { Throw } {
+pub fn write_place_p(ev: Ev, mut env: Env, p: Place, val: Value) -> () needs { std.tasks.Tasks, HostOps } fails { Throw } {
     match p {
         .Name { name, line, col } => {
             if !env_set(mut env, name.clone(), val) {
@@ -615,7 +615,7 @@ pub fn expr_is_place(e: Expr) -> bool {
     }
 }
 
-pub fn eval_method(ev: Ev, mut env: Env, base_expr: Expr, name: str, argv: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_method(ev: Ev, mut env: Env, base_expr: Expr, name: str, argv: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     if is_mut_method(name.clone()) && expr_is_place(base_expr.clone()) {
         let cur = read_place_e(env.clone(), ev.clone(), base_expr.clone())?
         let (new_container, result) = mut_method(cur, name, argv, line, col)?
@@ -631,7 +631,7 @@ pub fn eval_method(ev: Ev, mut env: Env, base_expr: Expr, name: str, argv: Vec<V
 // Built-in functions
 // ---------------------------------------------------------------------------
 
-pub fn eval_builtin(name: str, argv: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+pub fn eval_builtin(name: str, argv: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     if name == "print" {
         let s = show(argv[0u64].clone())
         let out: Vec<str> = ["${s}\n"]

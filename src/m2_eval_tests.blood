@@ -14,14 +14,14 @@ priv fn m2_join_out(out: Vec<str>) -> str {
     s
 }
 
-priv fn m2_run_raw(src: str) -> RunReport needs { std.tasks.Tasks } {
+priv fn m2_run_raw(src: str) -> RunReport needs {  std.tasks.Tasks , HostOps } {
     match parse(src.clone()) {
-        .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col },
+        .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col, engine: "tree-walk".clone(), fallback: "" },
         .Ok(p) => run_program(p),
     }
 }
 
-priv fn m2_tests_raw(src: str) -> TestReport needs { std.tasks.Tasks } {
+priv fn m2_tests_raw(src: str) -> TestReport needs {  std.tasks.Tasks , HostOps } {
     match parse(src.clone()) {
         .Err(e) => TestReport { ok: false, total: 0u64, passed: 0u64, failed: 0u64, outcomes: Vec.new(), error: "${e.code}: ${e.message}" },
         .Ok(p) => run_tests(p),
@@ -33,7 +33,7 @@ priv fn m2_tests_raw(src: str) -> TestReport needs { std.tasks.Tasks } {
 // ---------------------------------------------------------------------------
 
 test "m2 eval: parallel arm dependency receives value (forward reference)" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = "fn twice(n: int) -> int { n * 2 }\nlet r = parallel {\n    b: a + 1,\n    a: twice(3),\n}\nprint(r.a ?? -1)\nprint(r.b ?? -1)\n"
         let rep = m2_run_raw(src)
         assert rep.error == ""
@@ -42,7 +42,7 @@ test "m2 eval: parallel arm dependency receives value (forward reference)" {
 }
 
 test "m2 eval: parallel dependency failure propagates and dependent does not run" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = "fn boom() -> int raises Unavailable { raise Unavailable(\"no\") }\nfn mark(x: int) -> int { print(\"ran\"); x }\nlet r = parallel {\n    a: boom(),\n    b: mark(a + 1),\n}\nprint(r.a is err(Unavailable))\nprint(r.b is err(Unavailable))\n"
         let rep = m2_run_raw(src)
         assert rep.error == ""
@@ -51,7 +51,7 @@ test "m2 eval: parallel dependency failure propagates and dependent does not run
 }
 
 test "m2 eval: parallel dependency chain runs in order" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = "let r = parallel {\n    c: b + 1,\n    b: a + 1,\n    a: 1,\n}\nprint(r.a ?? -1)\nprint(r.b ?? -1)\nprint(r.c ?? -1)\n"
         let rep = m2_run_raw(src)
         assert rep.error == ""
@@ -60,7 +60,7 @@ test "m2 eval: parallel dependency chain runs in order" {
 }
 
 test "m2 eval: all arm dependency gets raw value" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = "let r = all {\n    b: a * 3,\n    a: 2,\n}\nprint(r.a)\nprint(r.b)\n"
         let rep = m2_run_raw(src)
         assert rep.error == ""
@@ -69,7 +69,7 @@ test "m2 eval: all arm dependency gets raw value" {
 }
 
 test "m2 eval: all dependent of a failed arm is skipped" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = "fn boom() -> int raises Unavailable { raise Unavailable(\"no\") }\nfn mark(x: int) -> int { print(\"ran\"); x }\nlet r = all {\n    a: boom(),\n    b: mark(a + 1),\n}\nprint(r.b)\n"
         let rep = m2_run_raw(src)
         assert !rep.ok
@@ -79,7 +79,7 @@ test "m2 eval: all dependent of a failed arm is skipped" {
 }
 
 test "m2 eval: self reference in parallel is rejected by the cycle guard" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = "let r = parallel {\n    a: 1,\n    b: b + 1,\n}\nprint(r.a)\n"
         let rep = m2_run_raw(src)
         assert !rep.ok
@@ -88,7 +88,7 @@ test "m2 eval: self reference in parallel is rejected by the cycle guard" {
 }
 
 test "m2 eval: reciprocal references are rejected by the cycle guard" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = "let r = parallel {\n    a: b + 1,\n    b: a + 1,\n}\nprint(r.a)\n"
         let rep = m2_run_raw(src)
         assert !rep.ok
@@ -101,7 +101,7 @@ test "m2 eval: reciprocal references are rejected by the cycle guard" {
 // ---------------------------------------------------------------------------
 
 test "m2 eval: custom error enum in Outcome works with is, ??, when, ?" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = "enum MyErr { Bad, Worse }\nfn fail_it(n: int) -> Outcome<int, MyErr> {\n    if n == 0 {\n        return err(Bad)\n    }\n    ok(n)\n}\nfn bump(n: int) -> Outcome<int, MyErr> {\n    let v = fail_it(n)?\n    ok(v + 1)\n}\nfn raising(n: int) -> int raises MyErr {\n    let v = fail_it(n)?\n    v\n}\nlet r = fail_it(0)\nprint(r is err(Bad))\nprint(r ?? -1)\nwhen r {\n    ok(v) => { print(v) },\n    err(e) => { print(e) },\n}\nprint(bump(0) is err(Bad))\nprint(bump(1) ?? -1)\nprint(raising(0) is err(Bad))\n"
         let rep = m2_run_raw(src)
         assert rep.error == ""
@@ -110,7 +110,7 @@ test "m2 eval: custom error enum in Outcome works with is, ??, when, ?" {
 }
 
 test "m2 eval: custom error record in Outcome reaches when arm" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = "record MyErrR { code: int, note: text }\nfn fail_rec() -> Outcome<int, MyErrR> {\n    err(MyErrR { code: 7, note: \"x\" })\n}\nlet r = fail_rec()\nwhen r {\n    ok(v) => { print(v) },\n    err(e) => { print(e.code) },\n}\nprint(r ?? -1)\n"
         let rep = m2_run_raw(src)
         assert rep.error == ""
@@ -123,7 +123,7 @@ test "m2 eval: custom error record in Outcome reaches when arm" {
 // ---------------------------------------------------------------------------
 
 test "m2 eval: tool tests record stub capabilities, other tests do not" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let src = "tool echo(x: int) -> int\n    version 1.0.0\n    uses clock.now\n{\n    x\n}\ntest echo \"stub test\" {\n    verify echo(2) is ok(2) else raise Unverified(\"bad\")\n}\ntest \"plain\" {\n    verify 1 == 1 else raise Unverified(\"bad\")\n}\n"
         let rep = m2_tests_raw(src)
         assert rep.error == ""
@@ -138,7 +138,7 @@ test "m2 eval: tool tests record stub capabilities, other tests do not" {
 }
 
 test "m2 eval: tool test with failing contract still reports failure" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, HostOps.Sim } {
         let real = "tool positive(n: int) -> int\n    version 1.0.0\n    requires n > 0\n{\n    n\n}\ntest positive \"rejects zero\" {\n    let r = positive(0)\n    verify r is err(PreconditionFailed) else raise Unverified(\"bad\")\n}\n"
         let rep = m2_tests_raw(real)
         assert rep.error == ""
