@@ -66,6 +66,57 @@ end to end. A stage 1 proof already runs on Blood's VM engine (`proof/`).
   and lock integrity, failure tests for every diagnostic code.
 - Benchmarks: parse + check throughput on a generated corpus (numbers
   recorded, no claims).
+- **Status: implemented in `src/`** (93 tests on `blood test --engine vm`;
+  native `tempo.main` compiled with `blood check` only, not linked, because
+  this sandbox has no Clang 16+). M2 scope as built, with gaps recorded in
+  `docs/03-grammar.md` §3.6, `docs/04-semantics.md` §4.14,
+  `docs/05-types.md` §5.11, and `docs/07-tools.md` §7.7:
+  - static checker: generic functions/tools/workflows/records/enums/aliases
+    with inference and explicit type arguments, built-in constraints
+    (`Orderable`, `Textual`, `Equatable`, `Hashable`), custom error types in
+    `Outcome`, `uses` and `raises` row checking with filter narrowing,
+    package grant enforcement, tool-test stub rows, parallel/all dependency
+    graph validation, and memory/agent reference checks (`E_REF`);
+  - modules and imports: `module`, `import ... as ...`, pure linker in
+    `src/modules.blood`, multi-file packages;
+  - packages: `tempo.pkg`, `tempo.lock`, `tempo pkg add/fetch/lock`, lock
+    integrity verification with `E_LOCK`, path dependencies; `github:`
+    dependencies parse and lock but fetching them is deferred (clear
+    `E_PKG` error);
+  - tools: JSON Schema generation (`src/tool_schema.blood`, `tempo tool
+    schema`), declared-state registry (`src/registry.blood`) with
+    fingerprints and conflict refusal, `test tool "..."` tests with stub
+    capabilities (shown as `[stubs: ...]` in `tempo test`);
+  - runnable package: `examples/package/` and `tests/fixtures/pkg/`
+    (`checkout`: two files plus a path dependency, a declared tool with
+    `uses fs.read("docs/**")`, grants, lock, two tool tests, schema export,
+    and an `E_CAP` capability check when the grant is removed);
+  - tests: 93 VM tests (`src/m2_checker_tests.blood`,
+    `src/m2_module_tests.blood`, `src/m2_pkg_tests.blood`,
+    `src/m2_tool_tests.blood`, `src/m2_eval_tests.blood`,
+    `src/m2_cli_tests.blood`, `src/m2_bench_tests.blood`), with fixtures in
+    `tests/fixtures/` for checker accept/reject cases, package, and schema
+    snapshots, and failure tests for every new diagnostic code (`E_CAP`,
+    `E_RAISE`, `E_CONSTRAINT`, `E_OUTCOME`, `E_REF`, `E_DAG`, `E_MODULE`,
+    `E_PKG`, `E_LOCK`, `E_TOOL`);
+  - benchmarks (measured 2026-12-30 on Linux x86_64, AMD Ryzen 7 3800X with
+    2 vCPUs in the sandbox, Blood 0.0.26 VM test engine, not a native build):
+    `src/bench_lib.blood` generates a 10-group corpus of 5,370 bytes
+    (records, enums, generic functions, `when` functions, tools). Command:
+    `cd src && BLOOD_NO_VERDICT_CACHE=1 blood test --engine vm -k "m2 bench"
+    --slowest 5`, three runs. Parse: 40 iterations = 214,800 bytes; times
+    2922, 3018, 2992 ms (median 2992 ms) = **70.1 KiB/s** median (69.5-71.8
+    KiB/s). Check: 2 iterations = 10,740 bytes; times 2305, 1958, 2000 ms
+    (median 2000 ms) = **5.2 KiB/s** median (4.5-5.4 KiB/s). The VM test
+    engine stops at a 1,000,000 allocation cap, so the check loop is small;
+    these are VM-engine measurements only, no native throughput is claimed;
+  - still open in M2: `github:` dependency fetch; `fn` and `Tool<In, Out>`
+    types, `Task`/`Channel`/`Stream`/`any`, `spawn`/`cancel`/`await`/`with`,
+    `raise` statement row checking; memory/agent declarations (their
+    references fail with `E_REF`); persistent registry, active versions, and
+    worker isolation (M4); bytecode VM and scheduler (M3); native binary
+    build (no Clang here); `tempo new`, JSON diagnostics, `--report`,
+    `--seed`, `tempo doctor`.
 
 ### M3 — Runtime engine, scheduler, capabilities, memory, reports
 
@@ -167,17 +218,17 @@ end to end. A stage 1 proof already runs on Blood's VM engine (`proof/`).
 | Architecture | `docs/11`, `docs/12` | M1+ `src/` layout |
 | Grammar definition | `docs/03-grammar.md` + `proof/` subset | full parser M1 |
 | Runtime spec | `docs/04-semantics.md`, `docs/11-runtime.md` | bytecode VM M3 |
-| Compiler | proof lexer/parser/evaluator (`proof/`) | M1 grammar, checker, evaluator (`src/`); rows/types M2, bytecode M3 |
+| Compiler | proof lexer/parser/evaluator (`proof/`) | M1 grammar, checker, evaluator (`src/`); M2 rows/generics/modules/packages/tools; bytecode M3 |
 | Parallel engine | proof `parallel`/`all`/`race`/`timeout`/`sequence` | full scheduler M3 |
 | Native tool system | spec `docs/07-tools.md`, sample `docs/samples/tool.tempo` | M2 (declared), M4 (registry/workers) |
 | Agent primitives | spec `docs/08-agents.md`, sample `docs/samples/agent.tempo` | M5 |
 | Memory subsystem | spec `docs/09-memory.md`, sample `docs/samples/memory.tempo` | M3 (memory/file), M5 (table/session/migrations) |
 | Security model | `docs/10-security.md` | enforcement M3, hardening M7 |
 | Stdlib | spec `docs/11-runtime.md` §11.6 | M1 onward |
-| CLI | proof runner (test-based) | M1 `tempo run/check/test` in `src/cli.blood`; native binary per milestone |
-| Examples and docs | `examples/` (M1 runnable), `docs/samples/` (approved samples), `docs/`, `proof/examples/` | expanded each milestone |
-| Test suite | `proof/tempo_tests.blood` (14 tests), `src/*_tests.blood` (29 M1 tests) | unit/integration/failure tests per milestone |
-| Benchmark suite | measurement plan `docs/06-parallel.md` §6.12 | M2 corpus, M3 scheduler, M4 tool/memory |
+| CLI | proof runner (test-based) | M1 `tempo run/check/test`; M2 `tool schema`, `pkg add/fetch/lock`; native binary per milestone |
+| Examples and docs | `examples/` (M1 runnable), `examples/package/` (M2 package), `docs/samples/` (approved samples), `docs/`, `proof/examples/` | expanded each milestone |
+| Test suite | `proof/tempo_tests.blood` (14 tests), `src/*_tests.blood` (29 M1 tests), `src/m2_*_tests.blood` (M2 tests; 93 total on VM) | unit/integration/failure tests per milestone |
+| Benchmark suite | measurement plan `docs/06-parallel.md` §6.12 | M2 parse/check corpus in `src/bench_lib.blood` (numbers in M2 status), M3 scheduler, M4 tool/memory |
 | Cross-platform build instructions | `docs/12-platform.md`, `docs/01` §1.7 | verified per OS each milestone |
 
 ## 13.3 Risks and mitigations
