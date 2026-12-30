@@ -209,11 +209,20 @@ let winner = race {
   scoped grants, run with `tempo run --report`.
 - Tests: 136 on the Blood VM engine (43 M3 tests).
 
-Not yet real in M3: OS filesystem/network/process effects (deterministic
-`HostSim` only), OS worker processes (model only), `memory` declarations in the
-language (engine exists and is tested standalone), preemptive `spawn` cancel,
-and benchmarks (no numbers published). Native build is still untested here
-(no Clang). See `docs/13-roadmap.md` M3 status.
+Now real on native builds (`tempo run`): `fs.*`, `process.run` (args, output,
+deadline kill), `net.get/post` over TCP sockets, `spawn`/`await`/`cancel`
+(child process + result file), and `examples/workflow` reads real `docs/**` and
+runs `/bin/echo`. `src/runtime_workers_real.blood` runs real worker processes
+with piped RPC, state gate, crash detect/replace, and timeout process-tree
+kill (4 native tests in `src/m3_real_tests.blood`).
+
+Still not done in M3: shipped tool calls still dispatch in-process (real
+worker module is not wired to the evaluator), `memory` declarations in the
+language (engine exists and is tested standalone), `spawn` cancel kills the
+direct child only (not its process group), `net.*` tested only against a local
+loopback server, and native builds tested only on Linux x86_64. No other
+runtime comparison benchmarks were run. See `docs/13-roadmap.md` M3 status and
+`docs/06-parallel.md` §6.12.
 
 ## What M1 covers
 

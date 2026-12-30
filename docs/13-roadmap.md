@@ -258,12 +258,22 @@ M3 runtime pieces that run on the Blood VM engine and `blood check`:
   intersection, per-OS path normalization, glob filters, audit log. Static check
   (`E_CAP`) and static row narrowing for `fs.*`, `net.*`, `process.run`,
   `env.read`, `clock.now`, `random.next`, `secret.get`; runtime re-checks the
-  narrowed row. Host effects are simulated deterministically in `HostSim`
-  (`docs/guide.md`, `api.example.test:443`, `echo`/`/bin/echo`). Real OS
-  filesystem/network/process effects are not wired in M3.
-- Tool worker pool in `src/runtime_workers.blood`: request/response model,
-  state-gated calls, crash replacement, deadline kill, cancel. It is a pure
-  deterministic model; real worker OS processes are not spawned in M3.
+  narrowed row. Host effects go through `HostOps` (`src/runtime_host.blood`):
+  `HostOps.Sim` is deterministic (VM tests); `HostOps.Real` performs real OS
+  `fs.*` (inside grant root only; escapes and ungranted paths denied),
+  `process.run` (real args/output/exit, deadline kill of process tree),
+  `net.get/post` over TCP sockets (HTTP 200 only; tested against a local
+  loopback server only), `env.read`, `clock.now`, `random.next`, `secret.get`.
+  `tempo run` always uses the real host and tree-walk engine.
+- Tasks: `spawn`/`await`/`cancel` are real in native runs: child
+  `tempo run --no-vm` process, result file, poll await, `SIGKILL` of the direct
+  child pid on cancel (not the whole process group).
+- Tool worker pool: `src/runtime_workers.blood` is the request/response model;
+  `src/runtime_workers_real.blood` spawns real `/bin/sh` workers with piped
+  line RPC, state gate, crash detect/replace, and timeout kill of the worker
+  process group. Covered by 4 native tests (`src/m3_real_tests.blood`).
+  Evaluator tool calls still dispatch in-process; this module is not wired
+  into the shipped tool path yet.
 - Reports and audit in `src/runtime_report.blood`: schema v1, spans, verified
   checks, JSON escaping, audit entries; `tempo run --report` prints spans.
 - Memory engine in `src/runtime_memory.blood`: memory and file backends
@@ -271,18 +281,28 @@ M3 runtime pieces that run on the Blood VM engine and `blood check`:
   The `memory` language declaration is still rejected with `E_UNSUPPORTED`
   (not wired into parser/checker/evaluator in M3).
 - Stdlib capability functions `fs.read/write/list/exists/delete`, `net.get/post`,
-  `process.run/spawn` exist in the evaluator and route through the capability
-  engine (simulated host).
+  `process.run/spawn` exist in the evaluator and route through `HostOps`
+  (real on native `tempo run`, simulated in VM tests).
 - Example: `examples/workflow/` uses `parallel(limit: 2)`, `race`, `timeout`
-  and `verified` with scoped grants; tested in `src/m3_eval_tests.blood`.
+  and `verified` with scoped grants; on native `tempo run --report` it reads
+  real `docs/03-grammar.md` (18,528 bytes) and `docs/05-types.md` (14,117
+  bytes), runs `/bin/echo`, kills a runaway at its deadline, and verifies the
+  report (`verified: true`, `steps: 137`, real span duration). Simulator
+  coverage remains in `src/m3_eval_tests.blood`.
 - Tests: 136 on the Blood VM engine (`blood check` ok; `blood test --engine
-  vm`: 136 passed, 0 failed). 43 are M3 tests (`m3_runtime_tests.blood`,
-  `m3_bytecode_tests.blood`, `m3_eval_tests.blood`).
-- Benchmarks: no M3 benchmark numbers are published in this change; the
-  scheduler/cancellation measurements and §6.12 comparison table are not
-  measured yet, so no numbers are claimed. Earlier M2 parse/check numbers stand.
-- Not tested: native build (no Clang here), real OS host effects for fs/net/
-  process, real worker OS processes, memory declarations in the language.
+  vm`: 136 passed, 0 failed; 4 native-only tests refused). Native: 4/4 passed
+  with `BLOOD_CC=/tmp/zigbin/clang blood test --engine native -k "m3 real"`
+  and 1/1 passed with `-k "m3 bench"`. `blood build` succeeds natively.
+- Benchmarks: first M3 numbers are in `docs/06-parallel.md` §6.12 (commit
+  `67e15d4`): spawn+run 8,591 ns/task, model cancel 7,188 ns/task, real worker
+  hard kill at 30 ms deadline 30.764630 ms (3 samples, Linux x86_64, AMD Ryzen
+  7 3800X, 2 vCPUs, Blood 0.0.26). No Go/Tokio/Node/Python comparison numbers
+  (not installed).
+- Not done / not tested: `memory` declarations still `E_UNSUPPORTED`; real
+  worker module not wired into evaluator tool dispatch; `spawn` cancel kills
+  direct child only; `net.*` only tested against local loopback; native build
+  and tests only on Linux x86_64 (no Windows/macOS); no memory-per-task,
+  fan-out, race-overhead or VM-vs-native throughput numbers.
 
 ## 13.3 Risks and mitigations
 

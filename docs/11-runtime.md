@@ -265,13 +265,29 @@ All M3 runtime modules are pure Blood in `src/` (`runtime_caps.blood`,
   calls `ev_narrow` on fn/tool entry (runtime attenuation) and re-checks every
   capability call. Static `E_CAP` denies calls not covered by the caller's
   `uses` row.
-- Host effects are simulated by deterministic `HostSim` (`host_sim_workflow()`
-  seeds `docs/guide.md`, `api.example.test:443`, `echo`, `/bin/echo`). Real OS
-  effects are out of scope for the VM test engine and are not wired yet.
-- Worker pool: pure request/response protocol model with state gating, crash
-  replacement, timeout kill and cancel; no OS worker processes in M3.
+- Host effects go through `HostOps` (`src/runtime_host.blood`): `HostOps.Sim`
+  is the deterministic `HostSim` used by VM tests (`host_sim_workflow()` seeds
+  `docs/guide.md`, `api.example.test:443`, `echo`, `/bin/echo`); `HostOps.Real`
+  is used by native `tempo run` and performs real `fs.read/write/exists/delete/
+  list`, `process.run` (piped output, exit code, deadline kills process tree),
+  `net.get/post` over TCP sockets (HTTP 200 only), `env.read`, `clock.now`,
+  `random.next`, `secret.get` (`***`), and `spawn`/`await`/`cancel`.
+- Real tasks: `spawn` starts a child `tempo run --no-vm` process with
+  `TEMPO_TASK_SPAWN=<ordinal>`, result in a file under
+  `/tmp/tempo-m3-tasks-<pid>/`; `await` polls that file; `cancel` sends
+  `SIGKILL` to the child pid only (not its process group). Real `tempo run`
+  forces tree-walk and reports `HostOps.now_ns()` duration.
+- Worker pool: `src/runtime_workers.blood` is the pure request/response model;
+  `src/runtime_workers_real.blood` spawns `/bin/sh <script>` workers with a
+  line protocol (hello/gate/call/result/shutdown), state gating, crash
+  detect/replace, and abort-group kill on deadline. It is tested natively
+  (`m3_real_tests.blood`) but not yet wired into evaluator tool calls, which
+  still dispatch in-process.
 - Memory engine: `memory` and `file` (via `MemFs`) backends, TTL, policies,
-  conditional put, query and serialization; the `memory` declaration is not yet
-  parsed by the language checker.
+  conditional put, query and serialization; the `memory` declaration is still
+  rejected with `E_UNSUPPORTED` (not parsed/checked/evaluated).
 - CLI: `tempo run --report` prints spans and the JSON report;
-  `--vm`/`--no-vm` choose the engine preference.
+  `--vm`/`--no-vm` choose the engine preference. Real `tempo run` always uses
+  the real host path. `net.*` was tested only against a local loopback HTTP
+  server; `examples/workflow` reports `status: offline` because
+  `api.example.test:443` does not resolve here.
