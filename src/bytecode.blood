@@ -422,7 +422,7 @@ priv fn c_expr(ops: Vec<Op>, e: Expr) -> Vec<Op> {
                             other => { acc = c_expr(acc, other); },
                         }
                         acc = compile_args(acc, args)
-                        acc.push(Op.CallBuiltin(".${name}".clone(), args.len() + 1u64))
+                        acc.push(Op.CallBuiltin(".${name}", args.len() + 1u64))
                     }
                 },
                 _ => {
@@ -831,7 +831,7 @@ pub fn vm_exec(bp: BProgram) -> VmOut {
                         final_val = v
                         done = true
                     } else {
-                        frames.pop() ?? VmFrame { ops: Vec::new(), pc: 0u64, env: Vec::new() }
+                        frames.pop() ?? VmFrame { ops: Vec.new(), pc: 0u64, env: Vec.new() }
                         stack.push(v)
                     }
                 },
