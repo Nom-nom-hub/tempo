@@ -1,0 +1,143 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: tempo-0.1.0-linux-x86_64.tar.gz
+          - os: macos-15
+            asset: tempo-0.1.0-macos-arm64.tar.gz
+          - os: windows-latest
+            asset: tempo-0.1.0-windows-x86_64.zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26 and Clang (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER=0.0.26
+          mkdir -p "$RUNNER_TEMP/blood-dl" "$RUNNER_TEMP/blood-toolchain"
+          cd "$RUNNER_TEMP/blood-dl"
+          curl -fsSL -o SHA256SUMS.txt "https://github.com/anomalyco/blood/releases/download/v$VER/SHA256SUMS.txt"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            ASSET="blood-$VER-macos-arm64.tar.gz"
+          else
+            ASSET="blood-$VER-linux-x86_64.tar.gz"
+          fi
+          curl -fsSL -o "$ASSET" "https://github.com/anomalyco/blood/releases/download/v$VER/$ASSET"
+          grep " $ASSET\$" SHA256SUMS.txt > sums.txt
+          if command -v sha256sum >/dev/null 2>&1; then sha256sum -c sums.txt; else shasum -a 256 -c sums.txt; fi
+          tar -xzf "$ASSET" -C "$RUNNER_TEMP/blood-toolchain"
+          if [ -f "$RUNNER_TEMP/blood-toolchain/bin/blood" ]; then
+            chmod +x "$RUNNER_TEMP/blood-toolchain/bin/blood"
+            echo "$RUNNER_TEMP/blood-toolchain/bin" >> "$GITHUB_PATH"
+          else
+            chmod +x "$RUNNER_TEMP/blood-toolchain/blood"
+            echo "$RUNNER_TEMP/blood-toolchain" >> "$GITHUB_PATH"
+          fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang lld
+          fi
+
+      - name: Install Blood 0.0.26 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '0.0.26'
+          $dir = Join-Path $env:RUNNER_TEMP 'blood-dl'
+          $tc = Join-Path $env:RUNNER_TEMP 'blood-toolchain'
+          New-Item -ItemType Directory -Force -Path $dir, $tc | Out-Null
+          $asset = "blood-$ver-windows-x86_64.zip"
+          $url = "https://github.com/anomalyco/blood/releases/download/v$ver/$asset"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$ver/SHA256SUMS.txt" -OutFile (Join-Path $dir 'SHA256SUMS.txt')
+          Invoke-WebRequest -Uri $url -OutFile (Join-Path $dir $asset)
+          $line = Select-String -Path (Join-Path $dir 'SHA256SUMS.txt') -Pattern $asset | Select-Object -First 1
+          $want = ($line.Line -split '\s+')[0].ToLower()
+          $got = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $dir $asset)).Hash.ToLower()
+          if ($want -ne $got) { throw 'Blood archive SHA-256 mismatch' }
+          Expand-Archive -Path (Join-Path $dir $asset) -DestinationPath $tc -Force
+          $bin = Join-Path $tc 'bin'
+          if (-not (Test-Path (Join-Path $bin 'blood.exe'))) { throw 'blood.exe missing from archive bin directory' }
+          Write-Output $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if (Test-Path 'C:\Program Files\LLVM\bin') {
+            Write-Output 'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          Write-Output 'BLOOD_CC=clang' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build tempo
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd src
+          blood build -o "$RUNNER_TEMP/tempo-bin"
+          ls -l "$RUNNER_TEMP"/tempo-bin*
+
+      - name: Package (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage dist
+          cp "$RUNNER_TEMP/tempo-bin" stage/tempo
+          chmod +x stage/tempo
+          ASSET="${{ matrix.asset }}"
+          tar -czf "dist/$ASSET" -C stage tempo
+          (cd dist && sha256sum "$ASSET" > "$ASSET.sha256")
+          ls -l dist
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\tempo-bin.exe" stage\tempo.exe
+          $asset = "${{ matrix.asset }}"
+          Compress-Archive -Path stage\tempo.exe -DestinationPath "dist\$asset" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path "dist\$asset").Hash.ToLower()
+          "$hash  $asset" | Out-File -FilePath "dist\$asset.sha256" -Encoding ascii
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Tempo 0.1.0" --notes-file docs/CHANGELOG.md
+          fi
