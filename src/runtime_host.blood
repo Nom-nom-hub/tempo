@@ -10,11 +10,13 @@ namespace tempo
 
 pub shareable service HostOps {
     fn perform(host: HostSim, module: str, method: str, target: str, argv: Vec<Value>) -> (Value, HostSim);
-    fn task_start(host: HostSim) -> (Value, HostSim);
+    fn task_start(host: HostSim, grants: Vec<str>) -> (Value, HostSim);
     fn task_await(host: HostSim, handle: str) -> (Value, HostSim);
     fn task_cancel(host: HostSim, handle: str) -> (Value, HostSim);
     fn replay_next(host: HostSim) -> (Value, HostSim);
     fn now_ns(host: HostSim) -> (Value, HostSim);
+    fn mem_op(host: HostSim, md: MemoryDecl, method: str, key: str, value: str, ttl_ns: i64, has_ttl: bool, identity: str) -> (Value, HostSim);
+    fn tool_call(host: HostSim, grants: Vec<str>, tool: str, arg: str) -> (Value, HostSim);
 }
 
 // ---------------------------------------------------------------------------
@@ -27,7 +29,8 @@ pub layer HostOps.Sim: HostOps {
         cap_sim_perform(host.clone(), module, method, atom, target, argv)
     }
 
-    fn task_start(host: HostSim) -> (Value, HostSim) {
+    fn task_start(host: HostSim, grants: Vec<str>) -> (Value, HostSim) {
+        let _ = grants
         let e = Value.Err { error: mk_fail("Unsupported".clone(), "real task start needs HostOps.Real".clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
         (e, host.clone())
     }
@@ -49,6 +52,26 @@ pub layer HostOps.Sim: HostOps {
 
     fn now_ns(host: HostSim) -> (Value, HostSim) {
         (Value.Int(host.now_ns), host.clone())
+    }
+
+    fn mem_op(host: HostSim, md: MemoryDecl, method: str, key: str, value: str, ttl_ns: i64, has_ttl: bool, identity: str) -> (Value, HostSim) {
+        let _ = md
+        let _ = method
+        let _ = key
+        let _ = value
+        let _ = ttl_ns
+        let _ = has_ttl
+        let _ = identity
+        let e = Value.Err { error: mk_fail("Unsupported".clone(), "language memory needs HostOps.Real".clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
+        (e, host.clone())
+    }
+
+    fn tool_call(host: HostSim, grants: Vec<str>, tool: str, arg: str) -> (Value, HostSim) {
+        let _ = grants
+        let _ = tool
+        let _ = arg
+        let e = Value.Err { error: mk_fail("Unsupported".clone(), "real tool workers need HostOps.Real".clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
+        (e, host.clone())
     }
 }
 
@@ -563,7 +586,7 @@ fn real_make_dir(p: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Cl
     true
 }
 
-fn real_task_start(host: HostSim) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+fn real_task_start(host: HostSim, grants: Vec<str>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     if host.prog_path.len == 0u64 {
         return real_err("Internal", "real spawn needs a program path; run through `tempo run <path>`")
     }
@@ -587,7 +610,16 @@ fn real_task_start(host: HostSim) -> Value needs { std.sys.Fs, std.sys.Process, 
     std.sys.arg(mut cmd, script.clone())
     let path_env = host_env_get(host.clone(), "PATH".clone()) ?? "/usr/bin:/bin".clone()
     let home_env = host_env_get(host.clone(), "HOME".clone()) ?? "/tmp".clone()
-    let env: Vec<str> = ["TEMPO_TASK_SPAWN=${seq}".clone(), "PATH=${path_env}", "HOME=${home_env}"]
+    let gstr = ""
+    let gi = 0u64
+    while gi < grants.len() {
+        if gi > 0u64 {
+            gstr = "${gstr};;"
+        }
+        gstr = "${gstr}${grants[gi]}"
+        gi = gi + 1u64
+    }
+    let env: Vec<str> = ["TEMPO_TASK_SPAWN=${seq}".clone(), "TEMPO_TASK_GRANTS=${gstr}".clone(), "PATH=${path_env}", "HOME=${home_env}"]
     cmd.env = .Some(env.clone())
     let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
     let child = match r {
@@ -701,17 +733,22 @@ fn real_task_cancel(handle: str) -> Value needs { std.sys.Fs, std.sys.Process, s
     if pid == 0u64 {
         return real_err("Internal", "task handle '${handle}' has no pid")
     }
-    let k: Result<bool, std.os.Errno> = try { real_kill(pid)? }
-    match k {
-        .Ok(_) => real_ok_unit(),
-        .Err(e) => {
-            let msg = errno_msg(e)
-            if msg.contains("No such process") || msg.contains("ESRCH") {
-                real_ok_unit()
-            } else {
-                real_err("Io", "cancel task pid ${pid}: ${msg}")
-            }
+    // Kill the child's whole process group (negative pid). The task child is
+    // started through spawn_io, so it leads its own group; grandchildren are
+    // in the same group and die with it.
+    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    // Kill each direct child's process group too (a process.run child leads
+    // its own group), then the task child's own group.
+    std.sys.arg(mut cmd, "for c in $$(ps -o pid= --ppid ${pid} 2>/dev/null); do kill -9 -$$c 2>/dev/null; kill -9 $$c 2>/dev/null; done; kill -9 -${pid} 2>/dev/null; kill -9 ${pid} 2>/dev/null; exit 0".clone())
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    match r {
+        .Ok(ch) => {
+            let _w: Result<Option<std.sys.Exit>, std.sys.IoError> = try { ch.wait_within(2000000000u64)? }
+            let _out: std.sys.Output = ch.close() ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 }
+            real_ok_unit()
         },
+        .Err(_) => real_err("Io", "cancel task pid ${pid}: could not run kill"),
     }
 }
 
@@ -730,8 +767,9 @@ pub layer HostOps.Real: HostOps needs { std.sys.Fs, std.sys.Process, std.sys.Clo
         (v, host.clone())
     }
 
-    fn task_start(host: HostSim) -> (Value, HostSim) {
-        let v = real_task_start(host.clone())
+    fn task_start(host: HostSim, grants: Vec<str>) -> (Value, HostSim) {
+        let _ = grants
+        let v = real_task_start(host.clone(), grants.clone())
         (v, host.clone())
     }
 
@@ -754,4 +792,156 @@ pub layer HostOps.Real: HostOps needs { std.sys.Fs, std.sys.Process, std.sys.Clo
         let n = std.sys.Clock.now().to_i64()
         (Value.Int(n), host.clone())
     }
+
+    fn mem_op(host: HostSim, md: MemoryDecl, method: str, key: str, value: str, ttl_ns: i64, has_ttl: bool, identity: str) -> (Value, HostSim) {
+        let v = real_mem_op(md.clone(), method.clone(), key.clone(), value.clone(), ttl_ns, has_ttl, identity.clone())
+        (v, host.clone())
+    }
+
+    fn tool_call(host: HostSim, grants: Vec<str>, tool: str, arg: str) -> (Value, HostSim) {
+        let v = real_tool_call(host.clone(), grants.clone(), tool.clone(), arg.clone())
+        (v, host.clone())
+    }
+}
+
+fn tool_outcome_err(msg: str) -> Value {
+    Value.Err { error: mk_fail("ToolError".clone(), msg.clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
+}
+
+fn real_tool_spawn_once(host: HostSim, grants: Vec<str>, tool: str, arg: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    if host.prog_path.len == 0u64 {
+        return "ERR:no program path".clone()
+    }
+    let bin = host.bin_path.clone()
+    let mut_bin = bin.clone()
+    if mut_bin.len == 0u64 {
+        let sp: Result<str, std.sys.IoError> = try { std.sys.Process.self_path()? }
+        match sp {
+            .Ok(p) => { mut_bin = p },
+            .Err(_) => return "ERR:cannot find tempo binary".clone(),
+        }
+    }
+    let cmd: std.sys.Command = std.sys.command(mut_bin.clone())
+    std.sys.arg(mut cmd, "run".clone())
+    std.sys.arg(mut cmd, host.prog_path.clone())
+    std.sys.arg(mut cmd, "--no-vm".clone())
+    let gstr = ""
+    let gi = 0u64
+    while gi < grants.len() {
+        if gi > 0u64 {
+            gstr = "${gstr};;"
+        }
+        gstr = "${gstr}${grants[gi]}"
+        gi = gi + 1u64
+    }
+    let gate = host_env_get(host.clone(), "TEMPO_WORKER_GATE".clone()) ?? "active".clone()
+    let path_env = host_env_get(host.clone(), "PATH".clone()) ?? "/usr/bin:/bin".clone()
+    let home_env = host_env_get(host.clone(), "HOME".clone()) ?? "/tmp".clone()
+    let env: Vec<str> = ["TEMPO_TOOL_WORKER=${tool}".clone(), "TEMPO_TOOL_ARG=${arg}".clone(), "TEMPO_TOOL_GRANTS=${gstr}".clone(), "TEMPO_FS_ROOT=${host.fs_root}".clone(), "TEMPO_WORKER_GATE=${gate}".clone(), "TEMPO_INPROC_TOOLS=0".clone(), "PATH=${path_env}", "HOME=${home_env}"]
+    cmd.env = .Some(env.clone())
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    match r {
+        .Err(e) => "ERR:spawn failed: ${io_msg(e)}".clone(),
+        .Ok(child) => {
+            let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try { child.wait_within(12000000000u64)? }
+            match w {
+                .Ok(.Some(_)) => {
+                    let out: std.sys.Output = child.close() ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 }
+                    let text = out.stdout.clone()
+                    let mut_line = "".clone()
+                    let lines = text.split("\n")
+                    let i = 0u64
+                    while i < lines.len() {
+                        let ln = lines[i].clone()
+                        if ln.starts_with("__TEMPO_TOOL_OK__") {
+                            mut_line = ln
+                        } else if ln.starts_with("__TEMPO_TOOL_ERR__") {
+                            mut_line = ln
+                        }
+                        i = i + 1u64
+                    }
+                    if mut_line == "" {
+                        "CRASH".clone()
+                    } else {
+                        mut_line
+                    }
+                },
+                .Ok(.None) => {
+                    std.sys.IoChild.abort(move child)
+                    "ERR:worker timed out".clone()
+                },
+                .Err(e) => {
+                    std.sys.IoChild.abort(move child)
+                    "ERR:worker wait failed: ${io_msg(e)}".clone()
+                },
+            }
+        },
+    }
+}
+
+fn real_tool_call(host: HostSim, grants: Vec<str>, tool: str, arg: str) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let mut_res = real_tool_spawn_once(host.clone(), grants.clone(), tool.clone(), arg.clone())
+    if mut_res == "CRASH" {
+        // Worker crashed: detect EOF/missing marker, spawn replacement and retry once.
+        mut_res = real_tool_spawn_once(host.clone(), grants.clone(), tool.clone(), arg.clone())
+    }
+    if mut_res == "CRASH" {
+        return tool_outcome_err("worker crashed twice for tool '${tool}'".clone())
+    }
+    if mut_res.starts_with("__TEMPO_TOOL_OK__") {
+        let body = std.text.strip_prefix(mut_res.clone(), "__TEMPO_TOOL_OK__".clone()) ?? "".clone()
+        let text = std.text.replace(body.clone(), "\\n".clone(), "\n".clone())
+        return Value.Ok { value: Value.Text(text), report: make_report(true, true, 1u64, 0i64, .None) }
+    }
+    if mut_res.starts_with("__TEMPO_TOOL_ERR__") {
+        let body = std.text.strip_prefix(mut_res.clone(), "__TEMPO_TOOL_ERR__".clone()) ?? "".clone()
+        let text = std.text.replace(body.clone(), "\\n".clone(), "\n".clone())
+        return tool_outcome_err(text)
+    }
+    if mut_res.starts_with("ERR:") {
+        let body = std.text.strip_prefix(mut_res.clone(), "ERR:".clone()) ?? "".clone()
+        return tool_outcome_err(body)
+    }
+    tool_outcome_err(mut_res.clone())
+}
+
+pub fn cmd_tool_worker_real(program: Program, tool: str, arg: str, grants: Vec<str>, fs_root: str, path: str, gate: str) -> CliOut needs { std.tasks.Tasks, HostOps, std.sys.Env } {
+    if gate != "active" {
+        return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__state-gated: ${gate}\n", err: "" }
+    }
+    let mut_d: Option<FnDecl> = .None
+    let i = 0u64
+    while i < program.fns.len() {
+        let d = program.fns[i].clone()
+        if d.kind == "tool" && d.name == tool {
+            mut_d = .Some(d)
+        }
+        i = i + 1u64
+    }
+    let d = match mut_d.clone() {
+        .Some(x) => x,
+        .None => return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__unknown tool '${tool}'\n", err: "" },
+    }
+    let env = std.sys.Env.vars()
+    let h0 = host_real_env(PathOs.Linux, fs_root.clone(), path.clone(), 0u64, env)
+    let h = h0.clone()
+    h.env.push(("TEMPO_INPROC_TOOLS".clone(), "1".clone()))
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), host: h.clone() }
+    let arg_names: Vec<Option<str>> = if d.params.len() > 0u64 { [.Some(d.params[0u64].name.clone())] } else { Vec.new() }
+    let arg_vals: Vec<Value> = if d.params.len() > 0u64 { [Value.Text(arg.clone())] } else { Vec.new() }
+    let e = eval_tool(ev, d.clone(), arg_names, arg_vals, d.line, d.col)
+    let text = match e.val.clone() {
+        .Ok { value, .. } => match value {
+            .Text(t) => t,
+            other => show(other),
+        },
+        .Err { error, .. } => {
+            let msg = fail_text(error)
+            let esc = std.text.replace(msg.clone(), "\n".clone(), "\\n".clone())
+            return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__${esc}\n", err: "" }
+        },
+        other => show(other),
+    }
+    let esc = std.text.replace(text.clone(), "\n".clone(), "\\n".clone())
+    CliOut { code: 0u8, out: "__TEMPO_TOOL_OK__${esc}\n", err: "" }
 }

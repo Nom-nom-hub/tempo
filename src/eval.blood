@@ -52,6 +52,7 @@ pub struct Ev {
     pub consts: Vec<(str, Value)>
     pub grants: Vec<str>
     pub uses: Vec<str>
+    pub mems: Vec<MemoryDecl>
     pub host: HostSim
 }
 

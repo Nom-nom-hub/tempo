@@ -265,6 +265,14 @@ pub fn check_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, callee: E
             match base.clone() {
                 .Ident { name: bn, line: bl, col: bc } => {
                     if !name_known(ctx.clone(), s.clone(), bn.clone()) {
+                        if bn != "memory" {
+                            match mem_decl_by_name(ctx.mems.clone(), bn.clone()) {
+                                .Some(md) => {
+                                    return check_memory_call(mut s, ctx.clone(), fr.clone(), mut reqs, md, name.clone(), args.clone(), line, col)?
+                                },
+                                .None => {}
+                            }
+                        }
                         if bn == "memory" && (name == "read" || name == "write" || name == "delete" || name == "query") {
                             let store = "unknown".clone()
                             if args.len() > 0u64 {
@@ -275,7 +283,13 @@ pub fn check_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, callee: E
                                     _ => {}
                                 }
                             }
-                            fail cerr("E_REF", "unknown memory '${store}' (memory declarations arrive in M3)", bl, bc)
+                            match mem_decl_by_ns(ctx.mems.clone(), store.clone()) {
+                                .Some(_) => {},
+                                .None => match mem_decl_by_name(ctx.mems.clone(), store.clone()) {
+                                    .Some(_) => {},
+                                    .None => fail cerr("E_REF", "unknown memory '${store}'", bl, bc),
+                                },
+                            }
                         }
                         if name == "start" {
                             fail cerr("E_REF", "unknown agent '${bn}' (agent declarations arrive in M5)", bl, bc)
@@ -757,10 +771,23 @@ pub fn check_cap_atom_of(module: str, method: str) -> str {
     if module == "secret" && method == "get" {
         return "secret".clone()
     }
+    if module == "memory" && (method == "read" || method == "write" || method == "delete" || method == "query") {
+        return "memory.${method}"
+    }
     "".clone()
 }
 
 pub fn check_cap_call_ty(ctx: Ctx, module: str, method: str, atom: str, atys: Vec<ArgTy>, line: u64, col: u64) -> Ty fails { Raised } {
+    if module == "memory" {
+        need_count("memory.${method}", atys.clone(), 1u64, line, col)?
+        if method == "read" {
+            return Ty.Outcome(Ty.Maybe(Ty.Text), Ty.Fail)
+        }
+        if method == "query" {
+            return Ty.Outcome(Ty.List(Ty.Text), Ty.Fail)
+        }
+        return Ty.Outcome(Ty.Unit, Ty.Fail)
+    }
     let want = 0u64
     let is_write = false
     let is_env = false

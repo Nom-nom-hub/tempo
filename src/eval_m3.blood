@@ -96,7 +96,7 @@ pub fn eval_m3_spawn(ev: Ev, env: Env, expr: Expr, line: u64, col: u64) -> Evalu
     // Real spawn: start a real child process that runs this spawn expression
     // and report a task handle the parent can await or cancel.
     if h.real {
-        let ts = HostOps.task_start(h.clone())
+        let ts = HostOps.task_start(h.clone(), ev.grants.clone())
         match ts.0.clone() {
             .Ok { value, .. } => {
                 let handle = text_arg(value)
@@ -238,7 +238,7 @@ pub fn host_sim_workflow() -> HostSim {
 }
 
 pub fn run_program_host(program: Program, grants: Vec<str>, host: HostSim) -> RunReport needs { std.tasks.Tasks, HostOps } {
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), host: host.clone() }
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), host: host.clone() }
     let env = Env { vars: Vec.new() }
     let i = 0u64
     while i < program.consts.len() {
@@ -386,18 +386,42 @@ pub fn cmd_run_pkg_task(pf: PkgFiles, task_mode: u64, fs_root: str, prog_path: s
 
 /// Replayed task child: run the program with `TEMPO_TASK_SPAWN=<ordinal>` and
 /// return its output, which carries the spawn result marker.
-pub fn cmd_run_task_child(path: str, src: str, task_mode: u64) -> CliOut needs { std.tasks.Tasks, HostOps } {
-    match load_checked(path.clone(), src) {
-        .Err(co) => co,
-        .Ok(program) => {
-            let host = host_real_task(PathOs.Linux, "".clone(), path.clone(), task_mode)
-            let rep = run_program_host(program, Vec.new(), host)
-            let out = concat_lines(rep.output.clone())
-            if rep.ok {
-                CliOut { code: 0u8, out: out, err: "" }
-            } else {
-                CliOut { code: 1u8, out: out, err: "tempo task: ${rep.error}\n" }
+pub fn cmd_run_task_child(path: str, src: str, task_mode: u64) -> CliOut needs { std.tasks.Tasks, HostOps, std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let gtxt = ""
+    let vi = 0u64
+    while vi < vars.len() {
+        let kv = vars[vi].clone()
+        if kv.0 == "TEMPO_TASK_GRANTS" {
+            gtxt = kv.1.clone()
+        }
+        vi = vi + 1u64
+    }
+    let grants: Vec<str> = Vec.new()
+    if gtxt != "" {
+        let parts = gtxt.split(";;")
+        let pi = 0u64
+        while pi < parts.len() {
+            if parts[pi] != "" {
+                grants.push(parts[pi].clone())
             }
-        },
+            pi = pi + 1u64
+        }
+    }
+    let p = match parse(src) {
+        .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line(path.clone(), e) },
+        .Ok(x) => x,
+    }
+    let program = match check_with(p, CheckOpts { grants: grants.clone(), enforce_grants: grants.len() > 0u64 }) {
+        .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line(path.clone(), e) },
+        .Ok(cp) => cp,
+    }
+    let host = host_real_task(PathOs.Linux, "".clone(), path.clone(), task_mode)
+    let rep = run_program_host(program, grants.clone(), host)
+    let out = concat_lines(rep.output.clone())
+    if rep.ok {
+        CliOut { code: 0u8, out: out, err: "" }
+    } else {
+        CliOut { code: 1u8, out: out, err: "tempo task: ${rep.error}\n" }
     }
 }

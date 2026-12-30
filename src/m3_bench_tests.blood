@@ -1,0 +1,89 @@
+namespace tempo
+
+// Native benchmarks for M3. Records real wall-clock numbers on the machine
+// that runs them into /tmp/m3_bench_result.txt. Numbers published in
+// docs/13-roadmap.md come from this test.
+//
+//   blood test --engine native -k "m3 bench"
+
+priv fn bench_stub() -> str {
+    let s = "#!/bin/sh\n"
+    s = "${s}while IFS= read -r line; do\n"
+    s = "${s}  case \"$$line\" in\n"
+    s = "${s}    hello\\|*) echo \"hello|ready|$$$$\" ;;\n"
+    s = "${s}    call\\|hang\\|*) sleep 30 ;;\n"
+    s = "${s}  esac\n"
+    s = "${s}done\n"
+    s
+}
+
+test "m3 bench: scheduler overhead, cancellation latency, real worker kill" {
+    provide { std.sys.Host } {
+        let iters = 10000u64
+        // 1. Deterministic scheduler: spawn one task, run it to completion.
+        let t0 = std.sys.Clock.now()
+        let i = 0u64
+        while i < iters {
+            let p0 = sched_new(8u64)
+            let empty: Vec<u64> = Vec.new()
+            let sp = sched_spawn(p0, "t".clone(), 0u64, empty, 1000000i64, .None, false)
+            let done = sched_run(sp.0)
+            let _ = sched_all_done(done)
+            i = i + 1u64
+        }
+        let t1 = std.sys.Clock.now()
+        let sched_ns = (t1 - t0) / iters
+
+        // 2. Deterministic cancellation latency: spawn a long task, cancel it, settle.
+        let c0 = std.sys.Clock.now()
+        let j = 0u64
+        while j < iters {
+            let p0 = sched_new(8u64)
+            let empty: Vec<u64> = Vec.new()
+            let sp = sched_spawn(p0, "t".clone(), 0u64, empty, 1000000000i64, .None, false)
+            let stepped = sched_step(sp.0)
+            let cancelled = sched_cancel_task(stepped, sp.1)
+            let _ = sched_run(cancelled)
+            j = j + 1u64
+        }
+        let c1 = std.sys.Clock.now()
+        let cancel_ns = (c1 - c0) / iters
+
+        // 3. Real worker hard kill: 30 ms deadline, abort whole process group,
+        //    wait until the pid is gone.
+        let script = "/tmp/m3_bench_stub.sh".clone()
+        std.sys.write_text(script.clone(), bench_stub())?
+        let samples = 3u64
+        let ksum = 0u64
+        let k = 0u64
+        while k < samples {
+            let w = worker_spawn(script.clone(), "bench".clone())?
+            let pid = w.pid().to_u64()
+            let k0 = std.sys.Clock.now()
+            let r = worker_call(mut w, "hang".clone(), "".clone(), 30000000u64)
+            let _ = r
+            worker_kill(move w)
+            let gone = false
+            let spins = 0u64
+            while spins < 500u64 {
+                if worker_pid_gone(pid) {
+                    gone = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+                spins = spins + 1u64
+            }
+            let k1 = std.sys.Clock.now()
+            if gone {
+                ksum = ksum + (k1 - k0)
+            }
+            k = k + 1u64
+        }
+        let kill_ns = ksum / samples
+        let line = "sched_spawn_run_ns=${sched_ns} cancel_model_ns=${cancel_ns} worker_kill_ns=${kill_ns}\n"
+        std.sys.write_text("/tmp/m3_bench_result.txt".clone(), line.clone())?
+        assert sched_ns > 0u64
+        assert kill_ns >= 30000000u64
+        let _ = try { std.sys.Fs.remove(script.clone())? }
+    }
+}

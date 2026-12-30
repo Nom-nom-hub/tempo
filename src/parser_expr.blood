@@ -850,6 +850,7 @@ pub fn parse_program(mut p: Parser) -> Program fails { Raised } {
     let aliases: Vec<AliasDecl> = Vec.new()
     let consts: Vec<ConstDecl> = Vec.new()
     let tests: Vec<TestDecl> = Vec.new()
+    let mems: Vec<MemoryDecl> = Vec.new()
     let stmts: Vec<Stmt> = Vec.new()
     p_skip_seps(mut p)
     let done = false
@@ -925,6 +926,24 @@ pub fn parse_program(mut p: Parser) -> Program fails { Raised } {
                 p_bump(mut p)
                 let d = p_test_decl(mut p, line, col)?
                 tests.push(d)
+            } else if is_word(k2.clone(), "memory") {
+                if is_pub {
+                    fail mkerr("E_PARSE", "'pub' cannot come before 'memory'", line, col)
+                }
+                p_bump(mut p)
+                let d = p_mem_decl(mut p, false, line, col)?
+                mems.push(d)
+            } else if is_word(k2.clone(), "session") {
+                if is_pub {
+                    fail mkerr("E_PARSE", "'pub' cannot come before 'session'", line, col)
+                }
+                p_bump(mut p)
+                if !is_word(p_kind(p), "memory") {
+                    fail mkerr("E_PARSE", "expected 'memory' after 'session'", p_line(p), p_col(p))
+                }
+                p_bump(mut p)
+                let d = p_mem_decl(mut p, true, line, col)?
+                mems.push(d)
             } else if is_later_decl_keyword(word_of(k2.clone())) {
                 let w = word_of(k2.clone())
                 fail mkerr("E_UNSUPPORTED", "declaration '${w}' is not part of Tempo M1", p_line(p), p_col(p))
@@ -945,7 +964,7 @@ pub fn parse_program(mut p: Parser) -> Program fails { Raised } {
             }
         }
     }
-    Program { module_name: module_name, imports: imports, fns: fns, records: records, enums: enums, aliases: aliases, consts: consts, tests: tests, stmts: stmts }
+    Program { module_name: module_name, imports: imports, fns: fns, records: records, enums: enums, aliases: aliases, consts: consts, tests: tests, mems: mems, stmts: stmts }
 }
 
 pub fn parse(src: str) -> Result<Program, Raised> {

@@ -678,6 +678,72 @@ priv fn cmd_pkg_add(root: str, name: str, source: str, version: str) -> CliOut n
     }
 }
 
+
+priv fn env_lookup(k: str) -> str needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let i = 0u64
+    let out = "".clone()
+    while i < vars.len() {
+        let kv = vars[i].clone()
+        if kv.0 == k {
+            out = kv.1.clone()
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn tool_worker_env() -> str needs { std.sys.Env } {
+    env_lookup("TEMPO_TOOL_WORKER".clone())
+}
+
+priv fn cmd_tool_worker_path(path: str, tool: str) -> CliOut needs { std.sys.Fs, std.tasks.Tasks, HostOps, std.sys.Env } {
+    let mut_src = "".clone()
+    if path.ends_with(".tempo") {
+        match read_guarded(path.clone()) {
+            .Some(s) => { mut_src = s },
+            .None => return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__cannot read program\n", err: "" },
+        }
+    } else {
+        match read_pkg_dir(path.clone(), true) {
+            .Err(co) => return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__${co.err}", err: "" },
+            .Ok(pf) => {
+                let ep = join_path(path.clone(), pf.manifest.entry.clone())
+                match read_guarded(ep) {
+                    .Some(s) => { mut_src = s },
+                    .None => return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__cannot read package entry\n", err: "" },
+                }
+            },
+        }
+    }
+    let src = mut_src.clone()
+    let gtxt = env_lookup("TEMPO_TOOL_GRANTS".clone())
+    let grants: Vec<str> = Vec.new()
+    if gtxt != "" {
+        let parts = gtxt.split(";;")
+        let i = 0u64
+        while i < parts.len() {
+            if parts[i] != "" {
+                grants.push(parts[i].clone())
+            }
+            i = i + 1u64
+        }
+    }
+    let p = match parse(src) {
+        .Err(e) => return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__parse: ${e.code}\n", err: "" },
+        .Ok(x) => x,
+    }
+    let cp = match check_with(p, CheckOpts { grants: grants.clone(), enforce_grants: grants.len() > 0u64 }) {
+        .Err(e) => return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__check: ${e.code} ${e.message}\n", err: "" },
+        .Ok(x) => x,
+    }
+    let arg = env_lookup("TEMPO_TOOL_ARG".clone())
+    let fs_root = env_lookup("TEMPO_FS_ROOT".clone())
+    let gate = env_lookup("TEMPO_WORKER_GATE".clone())
+    let g = if gate == "" { "active".clone() } else { gate.clone() }
+    cmd_tool_worker_real(cp, tool.clone(), arg.clone(), grants.clone(), fs_root.clone(), path.clone(), g.clone())
+}
+
 pub fn run_cli() -> u8 needs {  std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks , HostOps } {
     let args = std.os.args()
     match parse_args(args) {
@@ -695,16 +761,22 @@ pub fn run_cli() -> u8 needs {  std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
                 0u8
             }
             .Run { path } => {
-                let tm = task_mode_env()
-                if tm > 0u64 {
+                let tw = tool_worker_env()
+                if tw != "" {
+                    emit(cmd_tool_worker_path(path, tw))
+                } else if task_mode_env() > 0u64 {
+                    let tm = task_mode_env()
                     emit(cmd_run_task_path(path, tm))
                 } else {
                     emit(cmd_run_path_opts(path, false, true))
                 }
             },
             .RunOpts { path, report, prefer_vm } => {
-                let tm = task_mode_env()
-                if tm > 0u64 {
+                let tw = tool_worker_env()
+                if tw != "" {
+                    emit(cmd_tool_worker_path(path, tw))
+                } else if task_mode_env() > 0u64 {
+                    let tm = task_mode_env()
                     emit(cmd_run_task_path(path, tm))
                 } else {
                     emit(cmd_run_path_opts(path, report, prefer_vm))

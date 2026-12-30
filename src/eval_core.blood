@@ -295,10 +295,27 @@ pub fn eval_call(ev: Ev, mut env: Env, callee: Expr, args: Vec<Arg>, line: u64, 
                 },
                 .None => {
                     let av = eval_args(ev.clone(), mut env, args)?
-                    let me = eval_method(ev, mut env, base, name, av.vals, line, col)?
-                    let acc = Evaluated { val: me.val, out: av.out.clone(), steps: av.steps + me.steps, flow: .None }
-                    merge_out(mut acc, me.out)
-                    acc
+                    let mem_md: Option<MemoryDecl> = match base.clone() {
+                        .Ident { name: bn, .. } => match env_get(env.clone(), bn.clone()) {
+                            .None => if bn == "memory" { .None } else { mem_decl_by_name(ev.mems.clone(), bn.clone()) },
+                            .Some(_) => .None,
+                        },
+                        _ => .None,
+                    }
+                    match mem_md {
+                        .Some(md) => {
+                            let me = eval_mem_call(ev, md, name, av.names.clone(), av.vals.clone(), line, col)
+                            let acc = Evaluated { val: me.val, out: av.out.clone(), steps: av.steps + me.steps, flow: .None }
+                            merge_out(mut acc, me.out)
+                            acc
+                        },
+                        .None => {
+                            let me = eval_method(ev, mut env, base, name, av.vals, line, col)?
+                            let acc = Evaluated { val: me.val, out: av.out.clone(), steps: av.steps + me.steps, flow: .None }
+                            merge_out(mut acc, me.out)
+                            acc
+                        },
+                    }
                 },
             }
         },

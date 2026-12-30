@@ -267,13 +267,15 @@ M3 runtime pieces that run on the Blood VM engine and `blood check`:
   `tempo run` always uses the real host and tree-walk engine.
 - Tasks: `spawn`/`await`/`cancel` are real in native runs: child
   `tempo run --no-vm` process, result file, poll await, `SIGKILL` of the direct
-  child pid on cancel (not the whole process group).
+  child pid and its process group plus direct children on cancel; a native
+  test covers a task whose child starts its own child.
 - Tool worker pool: `src/runtime_workers.blood` is the request/response model;
   `src/runtime_workers_real.blood` spawns real `/bin/sh` workers with piped
   line RPC, state gate, crash detect/replace, and timeout kill of the worker
   process group. Covered by 4 native tests (`src/m3_real_tests.blood`).
-  Evaluator tool calls still dispatch in-process; this module is not wired
-  into the shipped tool path yet.
+  On native runs evaluator tool calls go to a real worker process
+  (`HostOps.Real.tool_call`); the state gate is checked and a crashed worker is
+  replaced once. In-process stays only behind `TEMPO_INPROC_TOOLS=1`.
 - Reports and audit in `src/runtime_report.blood`: schema v1, spans, verified
   checks, JSON escaping, audit entries; `tempo run --report` prints spans.
 - Memory engine in `src/runtime_memory.blood`: memory and file backends
@@ -290,19 +292,19 @@ M3 runtime pieces that run on the Blood VM engine and `blood check`:
   report (`verified: true`, `steps: 137`, real span duration). Simulator
   coverage remains in `src/m3_eval_tests.blood`.
 - Tests: 136 on the Blood VM engine (`blood check` ok; `blood test --engine
-  vm`: 136 passed, 0 failed; 4 native-only tests refused). Native: 4/4 passed
-  with `BLOOD_CC=/tmp/zigbin/clang blood test --engine native -k "m3 real"`
-  and 1/1 passed with `-k "m3 bench"`. `blood build` succeeds natively.
+  vm`: 136 passed, 0 failed; 9 native-only tests refused). Native full run:
+  88 executed, 88 passed, 0 failed, 57 VM-fiber tests refused; `-k "m3 real"`
+  8/8 passed; `-k "m3 bench"` passed. `src/m3_bench_tests.blood` is in the repo.
+  Benchmark numbers are Linux x86_64 only.
 - Benchmarks: first M3 numbers are in `docs/06-parallel.md` §6.12 (commit
   `67e15d4`): spawn+run 8,591 ns/task, model cancel 7,188 ns/task, real worker
   hard kill at 30 ms deadline 30.764630 ms (3 samples, Linux x86_64, AMD Ryzen
   7 3800X, 2 vCPUs, Blood 0.0.26). No Go/Tokio/Node/Python comparison numbers
   (not installed).
-- Not done / not tested: `memory` declarations still `E_UNSUPPORTED`; real
-  worker module not wired into evaluator tool dispatch; `spawn` cancel kills
-  direct child only; `net.*` only tested against local loopback; native build
-  and tests only on Linux x86_64 (no Windows/macOS); no memory-per-task,
-  fan-out, race-overhead or VM-vs-native throughput numbers.
+- Not done / not tested: table-kind field queries; memory file backend config;
+  `net.*` only tested against local loopback; benchmark numbers Linux x86_64
+  only (no Windows/macOS native run); no memory-per-task, fan-out, race-overhead
+  or VM-vs-native throughput numbers; no Go/Tokio/Node/Python comparison runs.
 
 ## 13.3 Risks and mitigations
 

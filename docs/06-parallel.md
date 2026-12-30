@@ -226,8 +226,8 @@ builds.
 - Machine: Linux x86_64 sandbox, AMD Ryzen 7 3800X (2 vCPUs), Blood 0.0.26,
   native build with the `zig cc` clang wrapper.
 - Command: `cd src && BLOOD_CC=/tmp/zigbin/clang blood test --engine native -k
-  "m3 bench"` (`src/m3_bench_tests.blood`, 3 samples; test file kept out of
-  this repo change, numbers copied from its run).
+  "m3 bench"` (`src/m3_bench_tests.blood` (in the repo), 3 samples; the test writes
+  `/tmp/m3_bench_result.txt`). These numbers are Linux x86_64 only.
 
 | Measurement | Result | Sample |
 |---|---|---|

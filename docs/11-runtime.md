@@ -281,11 +281,15 @@ All M3 runtime modules are pure Blood in `src/` (`runtime_caps.blood`,
   `src/runtime_workers_real.blood` spawns `/bin/sh <script>` workers with a
   line protocol (hello/gate/call/result/shutdown), state gating, crash
   detect/replace, and abort-group kill on deadline. It is tested natively
-  (`m3_real_tests.blood`) but not yet wired into evaluator tool calls, which
-  still dispatch in-process.
-- Memory engine: `memory` and `file` (via `MemFs`) backends, TTL, policies,
-  conditional put, query and serialization; the `memory` declaration is still
-  rejected with `E_UNSUPPORTED` (not parsed/checked/evaluated).
+  (`m3_real_tests.blood`) and wired into evaluator tool calls on native runs:
+  a tool call spawns a real worker process for the tool, passes the state gate
+  (`TEMPO_WORKER_GATE`), and replaces a crashed worker once. In-process
+  dispatch stays only behind `TEMPO_INPROC_TOOLS=1` or on the VM engine.
+- Memory declarations: `memory` and `session memory` are parsed, checked and
+  evaluated (`put`, `get`, `delete`/`remove`, `keys`/`query`) with capability
+  checks (`memory.read/write/delete/query`) and engine policy/TTL checks. On
+  native runs the store is a file per namespace under `/tmp/tempo-m3-memory/`;
+  kind `table` is accepted but uses the KV methods (field queries are open).
 - CLI: `tempo run --report` prints spans and the JSON report;
   `--vm`/`--no-vm` choose the engine preference. Real `tempo run` always uses
   the real host path. `net.*` was tested only against a local loopback HTTP

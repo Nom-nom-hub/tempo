@@ -16,6 +16,7 @@ pub fn chk_mk_ctx(
     grants: Vec<str>,
     enforce_grants: bool,
     generic_reqs: Vec<ChkGenReq>,
+    mems: Vec<MemoryDecl>,
 ) -> Ctx {
     Ctx {
         fns: fns.clone(),
@@ -23,6 +24,7 @@ pub fn chk_mk_ctx(
         enums: enums.clone(),
         aliases: aliases.clone(),
         consts: consts.clone(),
+        mems: mems.clone(),
         grants: grants.clone(),
         enforce_grants: enforce_grants,
         tparams: Vec.new(),
@@ -42,6 +44,7 @@ pub fn chk_ctx_base(ctx: Ctx) -> Ctx {
         enums: ctx.enums.clone(),
         aliases: ctx.aliases.clone(),
         consts: ctx.consts.clone(),
+        mems: ctx.mems.clone(),
         grants: ctx.grants.clone(),
         enforce_grants: ctx.enforce_grants,
         tparams: Vec.new(),
@@ -61,6 +64,7 @@ pub fn chk_ctx_tparams(ctx: Ctx, tparams: Vec<str>) -> Ctx {
         enums: ctx.enums.clone(),
         aliases: ctx.aliases.clone(),
         consts: ctx.consts.clone(),
+        mems: ctx.mems.clone(),
         grants: ctx.grants.clone(),
         enforce_grants: ctx.enforce_grants,
         tparams: tparams.clone(),
@@ -80,6 +84,7 @@ pub fn chk_ctx_handled(ctx: Ctx) -> Ctx {
         enums: ctx.enums.clone(),
         aliases: ctx.aliases.clone(),
         consts: ctx.consts.clone(),
+        mems: ctx.mems.clone(),
         grants: ctx.grants.clone(),
         enforce_grants: ctx.enforce_grants,
         tparams: ctx.tparams.clone(),
@@ -100,6 +105,7 @@ pub fn chk_ctx_for_fn(ctx: Ctx, d: FnDecl) -> Ctx fails { Raised } {
         enums: ctx.enums.clone(),
         aliases: ctx.aliases.clone(),
         consts: ctx.consts.clone(),
+        mems: ctx.mems.clone(),
         grants: ctx.grants.clone(),
         enforce_grants: ctx.enforce_grants,
         tparams: d.type_params.clone(),
@@ -119,6 +125,7 @@ pub fn chk_ctx_for_test(ctx: Ctx, label: str, uses: Vec<str>) -> Ctx {
         enums: ctx.enums.clone(),
         aliases: ctx.aliases.clone(),
         consts: ctx.consts.clone(),
+        mems: ctx.mems.clone(),
         grants: ctx.grants.clone(),
         enforce_grants: ctx.enforce_grants,
         tparams: Vec.new(),
@@ -147,6 +154,7 @@ pub fn chk_ctx_top(ctx: Ctx) -> Ctx {
         enums: ctx.enums.clone(),
         aliases: ctx.aliases.clone(),
         consts: ctx.consts.clone(),
+        mems: ctx.mems.clone(),
         grants: ctx.grants.clone(),
         enforce_grants: ctx.enforce_grants,
         tparams: Vec.new(),
@@ -263,7 +271,7 @@ pub fn chk_row_covers(row: Vec<str>, need: str) -> bool {
     false
 }
 
-pub fn chk_uses_valid(who: str, uses: Vec<str>, line: u64, col: u64) -> () fails { Raised } {
+pub fn chk_uses_valid(who: str, uses: Vec<str>, line: u64, col: u64, mems: Vec<MemoryDecl>) -> () fails { Raised } {
     let i = 0u64
     while i < uses.len() {
         let cap = uses[i].clone()
@@ -271,7 +279,13 @@ pub fn chk_uses_valid(who: str, uses: Vec<str>, line: u64, col: u64) -> () fails
         if atom.starts_with("memory.") {
             let fs = chk_cap_filters(cap.clone())
             let store = if fs.len() > 0u64 { fs[0u64].clone() } else { atom.clone() }
-            fail cerr("E_REF", "unknown memory '${store}' (memory declarations arrive in M3)", line, col)
+            match mem_decl_by_ns(mems.clone(), store.clone()) {
+                .Some(_) => {},
+                .None => match mem_decl_by_name(mems.clone(), store.clone()) {
+                    .Some(_) => {},
+                    .None => fail cerr("E_REF", "unknown memory '${store}'", line, col),
+                },
+            }
         }
         if atom.starts_with("agent.") {
             let fs = chk_cap_filters(cap.clone())

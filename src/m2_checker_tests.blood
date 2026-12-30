@@ -234,25 +234,24 @@ test "m2 checker: raises rows" {
 // Memory and agent reference checks
 // ---------------------------------------------------------------------------
 
-test "m2 checker: memory and agent references fail with E_REF" {
-    let mem_use = "fn f() -> int uses memory.read(\"team.owners\") { 0 }\n"
-    assert m2c_code(mem_use.clone()) == "E_REF"
-    assert m2c_msg(mem_use).contains("team.owners")
-    assert m2c_msg("fn f() -> int uses memory.read(\"team.owners\") { 0 }\n").contains("M3")
-
+test "m2 checker: memory declarations and agent references" {
+    let mem_src = "memory store\n    kind kv of text keyed by text\n    namespace \"team.owners\"\n    allow read { main }\nfn f() -> int uses memory.read(\"team.owners\") { 0 }\n"
+    assert m2c_check(mem_src) == "ok"
+    let g: Vec<str> = ["memory.read(\"team.owners\")".clone()]
+    assert m2c_check_with(mem_src.clone(), g, true) == "ok"
+    let unknown = "fn f() -> int uses memory.read(\"missing.ns\") { 0 }\n"
+    assert m2c_code(unknown.clone()) == "E_REF"
+    assert m2c_msg(unknown).contains("missing.ns")
     let mem_type = "fn f(x: Memory<int, text>) -> int { 0 }\n"
-    assert m2c_code(mem_type) == "E_REF"
+    assert m2c_check(mem_type) == "ok"
     let ag_type = "fn f(x: Agent<resolver>) -> int { 0 }\n"
     assert m2c_code(ag_type.clone()) == "E_REF"
     assert m2c_msg(ag_type).contains("resolver")
     let ag_start = "fn f() -> int {\n    resolver.start(name: \"a\")\n    0\n}\n"
     assert m2c_code(ag_start.clone()) == "E_REF"
     assert m2c_msg(ag_start).contains("resolver")
-    let mem_grant = "fn f() -> int { 0 }\n"
-    let g: Vec<str> = ["memory.read(\"team.owners\")"]
-    assert m2c_check_with(mem_grant, g, true).starts_with("E_REF ")
-    let ag_use = "fn f() -> int uses agent.resolver { 0 }\n"
-    assert m2c_code(ag_use) == "E_REF"
+    let gramt = "fn f() -> int uses agent.resolver { 0 }\n"
+    assert m2c_code(gramt) == "E_REF"
 }
 
 // ---------------------------------------------------------------------------

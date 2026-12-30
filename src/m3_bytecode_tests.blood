@@ -5,7 +5,7 @@ namespace tempo
 // and both engines agree on results.
 
 priv fn bc_empty_prog() -> Program {
-    Program { module_name: "".clone(), imports: Vec.new(), fns: Vec.new(), records: Vec.new(), enums: Vec.new(), aliases: Vec.new(), consts: Vec.new(), tests: Vec.new(), stmts: Vec.new() }
+    Program { module_name: "".clone(), imports: Vec.new(), fns: Vec.new(), records: Vec.new(), enums: Vec.new(), aliases: Vec.new(), consts: Vec.new(), tests: Vec.new(), mems: Vec.new(), stmts: Vec.new() }
 }
 
 priv fn bc_checked(src: str) -> Program {

@@ -630,7 +630,7 @@ pub fn check_value_name(ctx: Ctx, name: str, what: str, line: u64, col: u64) -> 
 }
 
 pub fn check_fn(ctx: Ctx, d: FnDecl) -> Vec<(str, str, str)> fails { Raised } {
-    chk_uses_valid(d.kind.clone(), d.uses.clone(), d.line, d.col)?
+    chk_uses_valid(d.kind.clone(), d.uses.clone(), d.line, d.col, ctx.mems.clone())?
     chk_grants_check(ctx.clone(), d.clone())?
     let i = 0u64
     while i < d.type_params.len() {
@@ -745,7 +745,7 @@ pub fn check_program_with(program: Program, opts: CheckOpts) -> Program fails { 
     let enums = program.enums.clone()
     let aliases = program.aliases.clone()
     let const_decls = program.consts.clone()
-    chk_uses_valid("package grants".clone(), opts.grants.clone(), 1u64, 1u64)?
+    chk_uses_valid("package grants".clone(), opts.grants.clone(), 1u64, 1u64, program.mems.clone())?
     // 1. type declaration names and inner uniqueness
     let i = 0u64
     while i < records.len() {
@@ -882,7 +882,7 @@ pub fn check_program_with(program: Program, opts: CheckOpts) -> Program fails { 
         }
         i = i + 1u64
     }
-    let ctx0 = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), Vec.new(), opts.grants.clone(), opts.enforce_grants, Vec.new())
+    let ctx0 = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), Vec.new(), opts.grants.clone(), opts.enforce_grants, Vec.new(), program.mems.clone())
     // 2. function names (duplicates)
     let i = 0u64
     while i < fns.len() {
@@ -918,7 +918,7 @@ pub fn check_program_with(program: Program, opts: CheckOpts) -> Program fails { 
         const_types.push((c.name.clone(), t))
         i = i + 1u64
     }
-    let ctx = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), const_types.clone(), opts.grants.clone(), opts.enforce_grants, Vec.new())
+    let ctx = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), const_types.clone(), opts.grants.clone(), opts.enforce_grants, Vec.new(), program.mems.clone())
     let no_ret = Frame { ret: Ty.Unit, has_ret: false, loops: 0u64 }
     // 4. record field defaults (generic record fields may mention type parameters)
     let i = 0u64
@@ -952,7 +952,7 @@ pub fn check_program_with(program: Program, opts: CheckOpts) -> Program fails { 
     while i < const_decls.len() {
         let c = const_decls[i].clone()
         let ct = const_types[i].1.clone()
-        let ctx_c = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), so_far.clone(), opts.grants.clone(), opts.enforce_grants, Vec.new())
+        let ctx_c = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), so_far.clone(), opts.grants.clone(), opts.enforce_grants, Vec.new(), program.mems.clone())
         let cs = Scope { vars: Vec.new() }
         let creqs = ReqLog { reqs: Vec.new() }
         let vt = check_expr(mut cs, ctx_c, no_ret.clone(), mut creqs, c.value.clone())?
@@ -964,19 +964,42 @@ pub fn check_program_with(program: Program, opts: CheckOpts) -> Program fails { 
         so_far.push(const_types[i].clone())
         i = i + 1u64
     }
+    // 5.4 memory declarations: unique names, resolvable value types, TTL bounds.
+    let mi = 0u64
+    while mi < program.mems.len() {
+        let md = program.mems[mi].clone()
+        let _vt = resolve_type(ctx.clone(), md.value_type.clone(), 0u64)?
+        if md.kind != "kv" && md.kind != "table" {
+            fail cerr("E_TYPE", "memory '${md.name}' kind must be kv or table", md.line, md.col)
+        }
+        if md.ttl_max_ns > 0i64 && md.ttl_default_ns > md.ttl_max_ns {
+            fail cerr("E_TYPE", "memory '${md.name}' ttl default exceeds ttl max", md.line, md.col)
+        }
+        let mj = 0u64
+        while mj < mi {
+            if program.mems[mj].name == md.name {
+                fail cerr("E_NAME", "memory '${md.name}' is declared more than once", md.line, md.col)
+            }
+            if program.mems[mj].ns == md.ns {
+                fail cerr("E_NAME", "memory namespace '${md.ns}' is declared more than once", md.line, md.col)
+            }
+            mj = mj + 1u64
+        }
+        mi = mi + 1u64
+    }
     // 5.5 generic pre-pass: collect built-in constraint requirements.
     let gen_reqs: Vec<ChkGenReq> = Vec.new()
     let gi = 0u64
     while gi < fns.len() {
         let d = fns[gi].clone()
         if d.type_params.len() > 0u64 {
-            let ctx_g = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), const_types.clone(), opts.grants.clone(), opts.enforce_grants, gen_reqs.clone())
+            let ctx_g = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), const_types.clone(), opts.grants.clone(), opts.enforce_grants, gen_reqs.clone(), program.mems.clone())
             let rq = check_fn(ctx_g, d.clone())?
             gen_reqs.push(ChkGenReq { name: d.name.clone(), tparams: d.type_params.clone(), reqs: rq })
         }
         gi = gi + 1u64
     }
-    let ctx2 = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), const_types.clone(), opts.grants.clone(), opts.enforce_grants, gen_reqs.clone())
+    let ctx2 = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), const_types.clone(), opts.grants.clone(), opts.enforce_grants, gen_reqs.clone(), program.mems.clone())
     // 6. function, tool, and workflow bodies
     let i = 0u64
     while i < fns.len() {

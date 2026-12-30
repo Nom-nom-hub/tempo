@@ -216,12 +216,15 @@ runs `/bin/echo`. `src/runtime_workers_real.blood` runs real worker processes
 with piped RPC, state gate, crash detect/replace, and timeout process-tree
 kill (4 native tests in `src/m3_real_tests.blood`).
 
-Still not done in M3: shipped tool calls still dispatch in-process (real
-worker module is not wired to the evaluator), `memory` declarations in the
-language (engine exists and is tested standalone), `spawn` cancel kills the
-direct child only (not its process group), `net.*` tested only against a local
-loopback server, and native builds tested only on Linux x86_64. No other
-runtime comparison benchmarks were run. See `docs/13-roadmap.md` M3 status and
+In M3 now also real: `memory` and `session memory` declarations parse, check and
+run (`put`, `get`, `delete`/`remove`, `keys`/`query`), with TTL and policy checks
+through the memory engine and capability engine; on native runs tool calls go to
+a real worker process (in-process only when `TEMPO_INPROC_TOOLS=1`), with the
+state gate and crash replacement; `spawn` cancel kills the task child's process
+group and its children. `src/m3_bench_tests.blood` is in the repo. Still open:
+table-kind field queries, persistent file config, comparisons with other
+runtimes, and non-Linux native runs. Benchmark numbers are Linux x86_64 only.
+See `docs/13-roadmap.md` M3 status and
 `docs/06-parallel.md` §6.12.
 
 ## What M1 covers

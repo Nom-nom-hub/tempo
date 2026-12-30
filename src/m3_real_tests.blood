@@ -185,3 +185,172 @@ test "m3 real effects: fs through the capability engine, process deadline kill, 
         let _ = try { std.sys.Fs.remove("/tmp/m3e2e/a.txt".clone())? }
     }
 }
+
+test "m3 real memory: language put/get/ttl expiry/delete/query and policy denial" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let _ = try { std.sys.Fs.remove("/tmp/tempo-m3-memory/m3_lang_store.mem".clone())? }
+        let _ = try { std.sys.Fs.remove("/tmp/tempo-m3-memory/m3_lang_locked.mem".clone())? }
+        let _ = try { std.sys.Fs.remove("/tmp/tempo-m3-memory/m3_lang_scratch.mem".clone())? }
+        let src = ""
+        src = "${src}memory store\n"
+        src = "${src}    kind kv of text keyed by text\n"
+        src = "${src}    namespace \"m3_lang.store\"\n"
+        src = "${src}    ttl default 30s max 60s\n"
+        src = "${src}    allow read { main }\n"
+        src = "${src}    allow write { main }\n"
+        src = "${src}    allow delete { main }\n"
+        src = "${src}    allow query { main }\n\n"
+        src = "${src}memory locked\n"
+        src = "${src}    kind kv of text keyed by text\n"
+        src = "${src}    namespace \"m3_lang.locked\"\n"
+        src = "${src}    allow write { resolver }\n\n"
+        src = "${src}session memory scratch\n"
+        src = "${src}    namespace \"m3_lang.scratch\"\n"
+        src = "${src}    scope run\n"
+        src = "${src}    ttl idle 1h\n"
+        src = "${src}    persist false\n\n"
+        src = "${src}fn put_one() -> Outcome<unit, Failure>\n"
+        src = "${src}    uses memory.write(\"m3_lang.store\")\n"
+        src = "${src}{\n"
+        src = "${src}    store.put(\"k1\", \"v1\", 120ms)\n"
+        src = "${src}}\n\n"
+        src = "${src}fn read_one() -> Outcome<maybe<text>, Failure>\n"
+        src = "${src}    uses memory.read(\"m3_lang.store\")\n"
+        src = "${src}{\n"
+        src = "${src}    store.get(\"k1\")\n"
+        src = "${src}}\n\n"
+        src = "${src}let _p = put_one()\n"
+        src = "${src}let g1 = (read_one() ?? none) ?? \"missing\"\n"
+        src = "${src}print(\"hit: $${g1}\")\n"
+        src = "${src}sleep(180ms)\n"
+        src = "${src}let g2 = (read_one() ?? none) ?? \"missing\"\n"
+        src = "${src}print(\"after-ttl: $${g2}\")\n"
+        src = "${src}let _p2 = store.put(\"k2\", \"v2\")\n"
+        src = "${src}let ks = store.keys(\"k\") ?? [\"none\"]\n"
+        src = "${src}print(\"keys: $${ks.len()}\")\n"
+        src = "${src}let d = store.delete(\"k2\") ?? false\n"
+        src = "${src}print(\"deleted: $${d}\")\n"
+        src = "${src}let _s = scratch.put(\"s1\", \"sv\")\n"
+        src = "${src}let sv = (scratch.get(\"s1\") ?? none) ?? \"missing\"\n"
+        src = "${src}print(\"session: $${sv}\")\n"
+        src = "${src}let bw = locked.put(\"x\", \"y\")\n"
+        src = "${src}let bd = bw is err(Denied)\n"
+        src = "${src}print(\"policy-denied: $${bd}\")\n"
+        let grants: Vec<str> = ["memory.write(\"m3_lang.store\")".clone(), "memory.read(\"m3_lang.store\")".clone(), "memory.delete(\"m3_lang.store\")".clone(), "memory.query(\"m3_lang.store\")".clone(), "memory.write(\"m3_lang.locked\")".clone(), "memory.write(\"m3_lang.scratch\")".clone(), "memory.read(\"m3_lang.scratch\")".clone(), "clock.now".clone()]
+        let program = real_check(src.clone(), grants.clone())?
+        let host = host_real_env(PathOs.Linux, "/tmp".clone(), "".clone(), 0u64, Vec.new())
+        let rep = run_program_host(program, grants, host)
+        let out = concat_lines(rep.output.clone())
+        assert rep.ok
+        assert out.contains("hit: v1\n")
+        assert out.contains("after-ttl: missing\n")
+        assert out.contains("keys: 1\n")
+        assert out.contains("deleted: true\n")
+        assert out.contains("session: sv\n")
+        assert out.contains("policy-denied: true\n")
+        let _ = try { std.sys.Fs.remove("/tmp/tempo-m3-memory/m3_lang_store.mem".clone())? }
+        let _ = try { std.sys.Fs.remove("/tmp/tempo-m3-memory/m3_lang_locked.mem".clone())? }
+        let _ = try { std.sys.Fs.remove("/tmp/tempo-m3-memory/m3_lang_scratch.mem".clone())? }
+    }
+}
+
+test "m3 real tool workers: shipped tool call reaches a real worker and state gate denies" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let _ = try { std.sys.Fs.make_dir_all("/tmp/m3w".clone())? }
+        std.sys.write_text("/tmp/m3w/note.txt".clone(), "worker note".clone())?
+        let src = ""
+        src = "${src}tool ping(tag: text) -> text\n"
+        src = "${src}    uses fs.read(\"m3w/**\")\n"
+        src = "${src}{\n"
+        src = "${src}    fs.read(\"m3w/note.txt\") ?? \"none\"\n"
+        src = "${src}}\n"
+        src = "${src}let a = ping(\"one\") ?? \"denied\"\n"
+        src = "${src}print(\"tool: $${a}\")\n"
+        let prog_path = "/tmp/m3_tool_prog.tempo".clone()
+        std.sys.write_text(prog_path.clone(), src.clone())?
+        let grants: Vec<str> = ["fs.read(\"m3w/**\")".clone()]
+        let program = real_check(src.clone(), grants.clone())?
+        let host = host_real_env(PathOs.Linux, "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
+        host.bin_path = "/tmp/tempo-bin".clone()
+        let rep = run_program_host(program.clone(), grants.clone(), host.clone())
+        let out = concat_lines(rep.output.clone())
+        assert rep.ok
+        assert out.contains("tool: worker note\n")
+        // State gate: a draining worker refuses the call on the shipped path.
+        let host2 = host_real_env(PathOs.Linux, "/tmp".clone(), prog_path.clone(), 0u64, [("TEMPO_WORKER_GATE".clone(), "draining".clone())])
+        host2.bin_path = "/tmp/tempo-bin".clone()
+        let rep2 = run_program_host(program.clone(), grants.clone(), host2)
+        let out2 = concat_lines(rep2.output.clone())
+        assert rep2.ok
+        assert out2.contains("tool: denied\n")
+    }
+}
+
+test "m3 real tool workers: worker crash is detected and replaced on the shipped path" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let _ = try { std.sys.Fs.make_dir_all("/tmp/m3w".clone())? }
+        let _ = try { std.sys.Fs.remove("/tmp/m3w/marker.txt".clone())? }
+        let src = ""
+        src = "${src}tool flaky(tag: text) -> text\n"
+        src = "${src}    uses fs.read(\"m3w/**\"), fs.write(\"m3w/**\"), process.spawn(\"/bin/sh\")\n"
+        src = "${src}{\n"
+        src = "${src}    let marker = fs.read(\"m3w/marker.txt\") ?? \"none\"\n"
+        src = "${src}    if marker == \"none\" {\n"
+        src = "${src}        let _w = fs.write(\"m3w/marker.txt\", \"crashed\")\n"
+        src = "${src}        let _r = process.run(\"/bin/sh\", [\"-c\", \"kill -9 $$PPID\"], 2s)\n"
+        src = "${src}        \"unreachable\"\n"
+        src = "${src}    } else {\n"
+        src = "${src}        \"recovered:$${tag}\"\n"
+        src = "${src}    }\n"
+        src = "${src}}\n"
+        src = "${src}let r = flaky(\"x\") ?? \"err\"\n"
+        src = "${src}print(\"flaky: $${r}\")\n"
+        let prog_path = "/tmp/m3_tool_crash.tempo".clone()
+        std.sys.write_text(prog_path.clone(), src.clone())?
+        let grants: Vec<str> = ["fs.read(\"m3w/**\")".clone(), "fs.write(\"m3w/**\")".clone(), "process.spawn(\"/bin/sh\")".clone()]
+        let program = real_check(src.clone(), grants.clone())?
+        let host = host_real_env(PathOs.Linux, "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
+        host.bin_path = "/tmp/tempo-bin".clone()
+        let rep = run_program_host(program, grants, host)
+        let out = concat_lines(rep.output.clone())
+        assert rep.ok
+        assert out.contains("flaky: recovered:x\n")
+    }
+}
+
+test "m3 real tasks: cancel kills the spawned task's whole process group" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let _ = try { std.sys.Fs.make_dir_all("/tmp/m3w".clone())? }
+        let _ = try { std.sys.Fs.remove("/tmp/m3w/grandchild.pid".clone())? }
+        let _ = try { std.sys.Fs.remove("/tmp/m3w/shpid.pid".clone())? }
+        let src = ""
+        src = "${src}fn sleeper() -> int\n"
+        src = "${src}    uses process.spawn(\"/bin/sh\")\n"
+        src = "${src}{\n"
+        src = "${src}    let _c = process.run(\"/bin/sh\", [\"-c\", \"echo $$$$ > /tmp/m3w/shpid.pid; sleep 30 & echo $$! > /tmp/m3w/grandchild.pid; wait\"], 30s)\n"
+        src = "${src}    0\n"
+        src = "${src}}\n"
+        src = "${src}let t = spawn sleeper()\n"
+        src = "${src}sleep(500ms)\n"
+        src = "${src}cancel t\n"
+        src = "${src}print(\"cancelled\")\n"
+        let prog_path = "/tmp/m3_task_group.tempo".clone()
+        std.sys.write_text(prog_path.clone(), src.clone())?
+        let grants: Vec<str> = ["process.spawn(\"/bin/sh\")".clone(), "process.spawn(\"/bin/sleep\")".clone(), "clock.now".clone()]
+        let program = real_check(src.clone(), grants.clone())?
+        let host = host_real_env(PathOs.Linux, "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
+        host.bin_path = "/tmp/tempo-bin".clone()
+        let rep = run_program_host(program, grants, host)
+        let out = concat_lines(rep.output.clone())
+        assert rep.ok
+        assert out.contains("cancelled\n")
+        let shtext: str = std.sys.Fs.read_text("/tmp/m3w/shpid.pid".clone())?
+        let shpid = std.text.parse_u64(shtext.trim()) ?? 0u64
+        let gctext: str = std.sys.Fs.read_text("/tmp/m3w/grandchild.pid".clone())?
+        let gcpid = std.text.parse_u64(gctext.trim()) ?? 0u64
+        assert shpid > 0u64
+        assert gcpid > 0u64
+        assert wait_gone(shpid)
+        assert wait_gone(gcpid)
+    }
+}

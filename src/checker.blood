@@ -56,6 +56,7 @@ pub struct Ctx {
     pub enums: Vec<EnumDecl>
     pub aliases: Vec<AliasDecl>
     pub consts: Vec<(str, Ty)>
+    pub mems: Vec<MemoryDecl>
     pub grants: Vec<str>
     pub enforce_grants: bool
     pub tparams: Vec<str>
@@ -527,7 +528,7 @@ pub fn resolve_named(ctx: Ctx, name: str, args: Vec<TypeExpr>, line: u64, col: u
         return Ty.Report
     }
     if name == "Memory" {
-        fail cerr("E_REF", "unknown memory (memory declarations arrive in M3)", line, col)
+        return Ty.Any
     }
     if name == "Agent" {
         let an = "agent".clone()

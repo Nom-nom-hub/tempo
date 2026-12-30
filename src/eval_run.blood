@@ -224,6 +224,22 @@ pub fn call_fn(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Val
 }
 
 pub fn eval_tool(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } {
+    let inproc = match host_env_get(ev.host.clone(), "TEMPO_INPROC_TOOLS".clone()) {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    if ev.host.real && !inproc {
+        let arg = if arg_vals.len() > 0u64 {
+            match arg_vals[0u64].clone() {
+                .Text(t) => t,
+                other => show(other),
+            }
+        } else {
+            "".clone()
+        }
+        let r = HostOps.tool_call(ev.host.clone(), ev.grants.clone(), d.name.clone(), arg)
+        return Evaluated { val: r.0, out: Vec.new(), steps: 2u64, flow: .None }
+    }
     let t0 = std.tasks.fiber_now()
     let r: Result<Evaluated, Throw> = try tool_inner(ev.clone(), d.clone(), arg_names.clone(), arg_vals.clone(), line, col, t0)
     match r {
@@ -1161,7 +1177,7 @@ pub struct RunReport {
 }
 
 pub fn run_program(program: Program) -> RunReport needs { std.tasks.Tasks, HostOps } {
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), host: host_sim_new(PathOs.Linux) }
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), mems: program.mems.clone(), host: host_sim_new(PathOs.Linux) }
     let env = Env { vars: Vec.new() }
     let i = 0u64
     while i < program.consts.len() {
@@ -1242,7 +1258,7 @@ pub struct TestReport {
 }
 
 pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks, HostOps } {
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), host: host_sim_new(PathOs.Linux) }
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), mems: program.mems.clone(), host: host_sim_new(PathOs.Linux) }
     let env = Env { vars: Vec.new() }
     let i = 0u64
     while i < program.consts.len() {
