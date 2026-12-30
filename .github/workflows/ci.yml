@@ -77,7 +77,7 @@ jobs:
           set +e
           uname -sm || true
           blood --version
-          clang --version | head -3
+          clang --version | head -1
           echo "BLOOD_CC=${BLOOD_CC:-}"
 
       - name: blood check
@@ -87,9 +87,9 @@ jobs:
           cd src
           blood check > "$RUNNER_TEMP/check.log" 2>&1
           rc=$?
-          echo "rc=$rc"
-          tail -40 "$RUNNER_TEMP/check.log"
+          tail -5 "$RUNNER_TEMP/check.log"
           if [ "$rc" = "0" ]; then echo "rc=0" > "$RUNNER_TEMP/check.rc"; else echo "rc=1" > "$RUNNER_TEMP/check.rc"; fi
+          echo "check_rc=$rc"
 
       - name: VM test suite
         shell: bash
@@ -99,9 +99,9 @@ jobs:
           blood test --engine vm > "$RUNNER_TEMP/vm.log" 2>&1
           raw=$?
           summary=$(grep -E '^listed=' "$RUNNER_TEMP/vm.log" | tail -1)
-          echo "raw_exit=$raw"
+          echo "vm_raw_exit=$raw"
           echo "$summary"
-          tail -25 "$RUNNER_TEMP/vm.log"
+          grep -E 'fail cases' "$RUNNER_TEMP/vm.log" | head -20
           ok=0
           case "$summary" in
             *"failed=0 skipped=0"*) ok=1;;
@@ -118,8 +118,7 @@ jobs:
           cd src
           blood build -o "$RUNNER_TEMP/tempo-bin" > "$RUNNER_TEMP/build.log" 2>&1
           raw=$?
-          echo "raw_exit=$raw"
-          tail -30 "$RUNNER_TEMP/build.log"
+          tail -5 "$RUNNER_TEMP/build.log"
           rc=1
           if [ "$raw" = "0" ]; then
             if [ -f "$RUNNER_TEMP/tempo-bin" ]; then
@@ -128,9 +127,10 @@ jobs:
             elif [ -f "$RUNNER_TEMP/tempo-bin.exe" ]; then
               cp "$RUNNER_TEMP/tempo-bin.exe" /tmp/tempo-bin
               rc=0
+              /tmp/tempo-bin version || rc=1
             fi
           fi
-          ls -l "$RUNNER_TEMP"/tempo-bin* 2>/dev/null || true
+          echo "build_rc=$rc"
           echo "rc=$rc" > "$RUNNER_TEMP/build.rc"
 
       - name: Native test suite
@@ -141,10 +141,9 @@ jobs:
           blood test --engine native > "$RUNNER_TEMP/native.log" 2>&1
           raw=$?
           summary=$(grep -E '^listed=' "$RUNNER_TEMP/native.log" | tail -1)
-          echo "raw_exit=$raw"
+          echo "native_raw_exit=$raw"
           echo "$summary"
-          grep -E 'fail cases' "$RUNNER_TEMP/native.log" | head -20
-          tail -30 "$RUNNER_TEMP/native.log"
+          grep -E 'fail cases' "$RUNNER_TEMP/native.log" | head -60
           ok=0
           case "$summary" in
             *"failed=0 skipped=0"*) ok=1;;
