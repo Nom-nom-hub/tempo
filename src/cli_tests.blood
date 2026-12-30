@@ -183,9 +183,9 @@ record Issue {
 }
 
 ## Format one issue as a single line. The number must be positive.
-tool format_issue(number: int, title: text, state: text = "open") -> str
+tool format_issue(number: int, title: text, state: text = "open") -> text
     version 1.0.0
-    purpose "Format an issue one line of text."
+    purpose "Format an issue as one line of text."
     raises ToolError
     requires number > 0
     ensures result != ""
