@@ -1,0 +1,454 @@
+namespace tempo
+
+// Tempo M3 deterministic scheduler: a pure state machine for structured task
+// scopes. Task states are Queued -> Running -> Done; waiting for a dependency
+// is represented by deps that are not Done yet. Cancellation moves Running
+// tasks to Cancelling: cooperative tasks settle at the next step, hard
+// (worker) tasks settle after the grace period (250 ms default).
+
+pub enum TaskStatus {
+    Queued
+    Running
+    Waiting
+    Cancelling
+    Done
+}
+
+pub fn task_status_name(st: TaskStatus) -> str {
+    match st {
+        .Queued => "queued",
+        .Running => "running",
+        .Waiting => "waiting",
+        .Cancelling => "cancelling",
+        .Done => "done",
+    }
+}
+
+pub fn status_is(a: TaskStatus, b: TaskStatus) -> bool {
+    match a {
+        .Queued => match b {
+            .Queued => true,
+            _ => false,
+        },
+        .Running => match b {
+            .Running => true,
+            _ => false,
+        },
+        .Waiting => match b {
+            .Waiting => true,
+            _ => false,
+        },
+        .Cancelling => match b {
+            .Cancelling => true,
+            _ => false,
+        },
+        .Done => match b {
+            .Done => true,
+            _ => false,
+        },
+    }
+}
+
+pub struct STask {
+    pub id: u64
+    pub name: str
+    pub scope: u64
+    pub deps: Vec<u64>
+    pub status: TaskStatus
+    pub work_ns: i64
+    pub started_at: i64
+    pub deadline: Option<i64>
+    pub hard: bool
+    pub cancel_at: i64
+    pub outcome: str
+    pub value: i64
+}
+
+pub struct Sched {
+    pub now: i64
+    pub next_id: u64
+    pub limit: u64
+    pub grace_ns: i64
+    pub tasks: Vec<STask>
+    pub trace: Vec<str>
+    pub steps: u64
+}
+
+pub fn sched_new(limit: u64) -> Sched {
+    let lim = if limit < 1u64 { 1u64 } else { limit }
+    Sched { now: 0i64, next_id: 1u64, limit: lim, grace_ns: 250_000_000i64, tasks: Vec.new(), trace: Vec.new(), steps: 0u64 }
+}
+
+pub fn sched_find(p: Sched, id: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < p.tasks.len() {
+        if p.tasks[i].id == id && found.is_none() {
+            found = .Some(i)
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+/// Add a task to scope `scope`. `deps` are sibling task ids; `work_ns` is the
+/// task's running time; `deadline` is an absolute time on the scheduler clock.
+pub fn sched_spawn(p: Sched, name: str, scope: u64, deps: Vec<u64>, work_ns: i64, deadline: Option<i64>, hard: bool) -> (Sched, u64) {
+    let q = p.clone()
+    let id = q.next_id
+    q.next_id = id + 1u64
+    q.tasks.push(STask { id: id, name: name.clone(), scope: scope, deps: deps.clone(), status: TaskStatus.Queued, work_ns: work_ns, started_at: 0i64, deadline: deadline.clone(), hard: hard, cancel_at: 0i64, outcome: "".clone(), value: 0i64 })
+    q.trace.push("spawn #${id} ${name} scope=${scope}")
+    (q, id)
+}
+
+/// Build a parallel/all plan: each arm id keeps its dependency indices as
+/// task ids. `deadlines` is indexed like `names`.
+pub fn sched_spawn_deps(p: Sched, names: Vec<str>, deps: Vec<Vec<u64>>, scope: u64, works: Vec<i64>, deadlines: Vec<Option<i64>>) -> (Sched, Vec<u64>) {
+    let cur = p.clone()
+    let ids: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < names.len() {
+        let d: Vec<u64> = Vec.new()
+        let j = 0u64
+        while j < deps[i].len() {
+            let di = deps[i][j]
+            if di < ids.len() {
+                d.push(ids[di])
+            }
+            j = j + 1u64
+        }
+        let dl: Option<i64> = if i < deadlines.len() { deadlines[i].clone() } else { .None }
+        let w = if i < works.len() { works[i] } else { 0i64 }
+        let r = sched_spawn(cur.clone(), names[i].clone(), scope, d, w, dl, false)
+        cur = r.0
+        ids.push(r.1)
+        i = i + 1u64
+    }
+    (cur, ids)
+}
+
+pub fn sched_count_status(p: Sched, st: TaskStatus) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < p.tasks.len() {
+        if status_is(p.tasks[i].status.clone(), st.clone()) {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+pub fn sched_all_done(p: Sched) -> bool {
+    sched_count_status(p.clone(), TaskStatus.Done) == p.tasks.len()
+}
+
+/// Request cancellation for every unfinished task in scope `scope`.
+pub fn sched_cancel_scope(p: Sched, scope: u64) -> Sched {
+    let q = p.clone()
+    let i = 0u64
+    while i < q.tasks.len() {
+        let t = q.tasks[i].clone()
+        let in_scope = t.scope == scope || scope == 0u64 || t.scope / 1000u64 == scope
+        if in_scope {
+            match t.status.clone() {
+                .Queued => {
+                    q.tasks[i].status = TaskStatus.Done
+                    q.tasks[i].outcome = "cancelled".clone()
+                    q.trace.push("cancel #${t.id} ${t.name} (queued)")
+                },
+                .Running => {
+                    q.tasks[i].status = TaskStatus.Cancelling
+                    q.tasks[i].cancel_at = q.now
+                    q.trace.push("cancel #${t.id} ${t.name}")
+                },
+                .Waiting => {
+                    q.tasks[i].status = TaskStatus.Cancelling
+                    q.tasks[i].cancel_at = q.now
+                    q.trace.push("cancel #${t.id} ${t.name}")
+                },
+                .Cancelling => {},
+                .Done => {},
+            }
+        }
+        i = i + 1u64
+    }
+    q
+}
+
+pub fn sched_cancel_task(p: Sched, id: u64) -> Sched {
+    let q = p.clone()
+    match sched_find(q.clone(), id) {
+        .None => {},
+        .Some(i) => {
+            let t = q.tasks[i].clone()
+            match t.status.clone() {
+                .Queued => {
+                    q.tasks[i].status = TaskStatus.Done
+                    q.tasks[i].outcome = "cancelled".clone()
+                    q.trace.push("cancel #${t.id} ${t.name} (queued)")
+                },
+                .Running => {
+                    q.tasks[i].status = TaskStatus.Cancelling
+                    q.tasks[i].cancel_at = q.now
+                    q.trace.push("cancel #${t.id} ${t.name}")
+                },
+                .Waiting => {
+                    q.tasks[i].status = TaskStatus.Cancelling
+                    q.tasks[i].cancel_at = q.now
+                    q.trace.push("cancel #${t.id} ${t.name}")
+                },
+                .Cancelling => {},
+                .Done => {},
+            }
+        },
+    }
+    q
+}
+
+pub fn id_in(xs: Vec<u64>, id: u64) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == id {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Cancel every running or waiting task except the ones in `keep` (race
+/// winner, `all` first-finished arms).
+pub fn sched_cancel_except(p: Sched, keep: Vec<u64>) -> Sched {
+    let q = p.clone()
+    let i = 0u64
+    while i < q.tasks.len() {
+        let t = q.tasks[i].clone()
+        if !id_in(keep.clone(), t.id) {
+            match t.status.clone() {
+                .Running => {
+                    q.tasks[i].status = TaskStatus.Cancelling
+                    q.tasks[i].cancel_at = q.now
+                    q.trace.push("cancel #${t.id} ${t.name}")
+                },
+                .Waiting => {
+                    q.tasks[i].status = TaskStatus.Cancelling
+                    q.tasks[i].cancel_at = q.now
+                    q.trace.push("cancel #${t.id} ${t.name}")
+                },
+                _ => {},
+            }
+        }
+        i = i + 1u64
+    }
+    q
+}
+
+priv fn dep_failed_outcome(p: Sched, t: STask) -> str {
+    let out = ""
+    let i = 0u64
+    while i < t.deps.len() {
+        match sched_find(p.clone(), t.deps[i]) {
+            .Some(di) => {
+                let d = p.tasks[di].clone()
+                if status_is(d.status.clone(), TaskStatus.Done) && d.outcome != "ok" && d.outcome != "" && out == "" {
+                    out = d.outcome.clone()
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn deps_satisfied(p: Sched, t: STask) -> bool {
+    let i = 0u64
+    while i < t.deps.len() {
+        match sched_find(p.clone(), t.deps[i]) {
+            .Some(di) => {
+                if !status_is(p.tasks[di].status.clone(), TaskStatus.Done) {
+                    return false
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn running_count(p: Sched) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < p.tasks.len() {
+        if status_is(p.tasks[i].status.clone(), TaskStatus.Running) {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+/// One scheduler step at the current time: settle cancellations, deadlines,
+/// completions, then start eligible queued tasks in declaration order up to
+/// the scope limit.
+pub fn sched_step(p: Sched) -> Sched {
+    let q = p.clone()
+    q.steps = q.steps + 1u64
+    let i = 0u64
+    while i < q.tasks.len() {
+        let t = q.tasks[i].clone()
+        if status_is(t.status.clone(), TaskStatus.Cancelling) {
+            let settle = if t.hard { t.cancel_at + q.grace_ns } else { t.cancel_at }
+            if q.now >= settle {
+                q.tasks[i].status = TaskStatus.Done
+                q.tasks[i].outcome = "cancelled".clone()
+                q.trace.push("settled #${t.id} ${t.name} cancelled")
+            }
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < q.tasks.len() {
+        let t = q.tasks[i].clone()
+        if status_is(t.status.clone(), TaskStatus.Running) {
+            let past_dl = match t.deadline.clone() {
+                .Some(d) => q.now >= d,
+                .None => false,
+            }
+            if past_dl {
+                q.tasks[i].status = TaskStatus.Done
+                q.tasks[i].outcome = "timeout".clone()
+                q.trace.push("timeout #${t.id} ${t.name}")
+            } else if q.now >= t.started_at + t.work_ns {
+                q.tasks[i].status = TaskStatus.Done
+                q.tasks[i].outcome = "ok".clone()
+                q.tasks[i].value = t.id.to_i64()
+                q.trace.push("done #${t.id} ${t.name}")
+            }
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < q.tasks.len() {
+        let t = q.tasks[i].clone()
+        if status_is(t.status.clone(), TaskStatus.Queued) {
+            if deps_satisfied(q.clone(), t.clone()) {
+                let failed = dep_failed_outcome(q.clone(), t.clone())
+                if failed != "" {
+                    q.tasks[i].status = TaskStatus.Done
+                    q.tasks[i].outcome = failed.clone()
+                    q.trace.push("skip #${t.id} ${t.name} (dependency ${failed})")
+                } else if running_count(q.clone()) < q.limit {
+                    q.tasks[i].status = TaskStatus.Running
+                    q.tasks[i].started_at = q.now
+                    q.trace.push("start #${t.id} ${t.name}")
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    q
+}
+
+priv fn next_event(p: Sched) -> Option<i64> {
+    let best: Option<i64> = .None
+    let i = 0u64
+    while i < p.tasks.len() {
+        let t = p.tasks[i].clone()
+        let st = t.status.clone()
+        if status_is(st.clone(), TaskStatus.Running) {
+            let end = t.started_at + t.work_ns
+            let cand = match t.deadline.clone() {
+                .Some(d) => if d < end { d } else { end },
+                .None => end,
+            }
+            match best.clone() {
+                .None => {
+                    best = .Some(cand)
+                },
+                .Some(b) => {
+                    if cand < b {
+                        best = .Some(cand)
+                    }
+                },
+            }
+        }
+        if status_is(st.clone(), TaskStatus.Cancelling) && t.hard {
+            let settle = t.cancel_at + p.grace_ns
+            match best.clone() {
+                .None => {
+                    best = .Some(settle)
+                },
+                .Some(b) => {
+                    if settle < b {
+                        best = .Some(settle)
+                    }
+                },
+            }
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+/// Process the current time, then move the clock to the next event when no
+/// cooperative step remains (cooperative cancels and queued starts happen at
+/// the current instant).
+pub fn sched_advance(p: Sched) -> Sched {
+    let q = sched_step(p)
+    if sched_all_done(q.clone()) {
+        return q
+    }
+    // A cooperative cancellation settles at the current instant; everything
+    // else waits for the next timed event.
+    let coop = false
+    let ci = 0u64
+    while ci < q.tasks.len() {
+        let ct = q.tasks[ci].clone()
+        if status_is(ct.status.clone(), TaskStatus.Cancelling) && !ct.hard {
+            coop = true
+        }
+        ci = ci + 1u64
+    }
+    if coop {
+        return q
+    }
+    match next_event(q.clone()) {
+        .Some(t) => {
+            if t > q.now {
+                q.now = t
+            }
+            q
+        },
+        .None => q,
+    }
+}
+
+pub fn sched_run(p: Sched) -> Sched {
+    let cur = p.clone()
+    let guard = 0u64
+    let max_steps = 10_000_000u64
+    while !sched_all_done(cur.clone()) && guard < max_steps {
+        let before = cur.clone()
+        cur = sched_advance(cur.clone())
+        guard = guard + 1u64
+        if cur.now == before.now && cur.steps == before.steps {
+            guard = max_steps
+        }
+    }
+    cur
+}
+
+pub fn sched_outcome(p: Sched, id: u64) -> str {
+    match sched_find(p, id) {
+        .Some(i) => p.tasks[i].outcome.clone(),
+        .None => "missing".clone(),
+    }
+}
+
+pub fn sched_virtual_ns(p: Sched) -> i64 {
+    p.now
+}
