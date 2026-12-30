@@ -132,7 +132,7 @@ pub fn ty_str(t: Ty) -> str {
             "${s} }"
         },
         .Enum(name) => name.clone(),
-        .Param(name) => name,
+        .Param(name) => name.clone(),
         .App(name, args) => {
             if args.len() == 0u64 {
                 name.clone()
