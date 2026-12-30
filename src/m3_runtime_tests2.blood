@@ -1,0 +1,428 @@
+namespace tempo
+
+// M3 runtime tests, part 2: worker pool protocol and lifecycle, memory
+// TTL/policies and file backend, report schema and audit log lines.
+
+priv fn u_rec_get(v: Value, name: str) -> Option<Value> {
+    match v {
+        .Rec { fields, .. } => {
+            let found: Option<Value> = .None
+            let i = 0u64
+            while i < fields.len() {
+                let f = fields[i].clone()
+                if f.0 == name && found.is_none() {
+                    found = .Some(f.1)
+                }
+                i = i + 1u64
+            }
+            found
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker pool
+// ---------------------------------------------------------------------------
+
+test "m3 workers: protocol round-trips" {
+    let m = WorkerMsg.Call { id: 7u64, tool: "read_issue".clone(), input: "a|b\nc\\d".clone() }
+    let enc = worker_encode(m)
+    match worker_decode(enc.clone()) {
+        .Ok(WorkerMsg.Call { id, tool, input }) => {
+            assert id == 7u64
+            assert tool == "read_issue"
+            assert input == "a|b\nc\\d"
+        },
+        .Ok(_) => assert false,
+        .Err(_) => assert false,
+    }
+    match worker_decode(worker_encode(WorkerMsg.Result { id: 3u64, ok: true, payload: "done".clone() })) {
+        .Ok(WorkerMsg.Result { id, ok, payload }) => {
+            assert id == 3u64
+            assert ok
+            assert payload == "done"
+        },
+        _ => assert false,
+    }
+    match worker_decode("bogus|1".clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("unknown worker message"),
+    }
+    assert worker_encode(WorkerMsg.Shutdown) == "shutdown"
+    assert worker_encode(WorkerMsg.Hello { version: "1".clone() }) == "hello|1"
+}
+
+test "m3 workers: ok call, queueing, and state gate" {
+    let p = pool_new(1u64)
+    let r = pool_call(p.clone(), "echo".clone(), "active".clone(), "ok".clone(), 20i64, .None)
+    assert r.1.ok
+    assert r.1.payload == "result of echo"
+    assert r.0.now == 20i64
+    assert r.0.kills == 0u64
+
+    // wrong declared state is refused before any worker is used
+    let rd = pool_dispatch(p.clone(), "echo".clone(), "declared".clone(), "ok".clone(), 20i64, .None)
+    assert !rd.1.ok
+    assert rd.1.kind == "Denied"
+    assert rd.1.stage == "registry"
+    assert rd.1.payload.contains("declared")
+    assert rd.0.kills == 0u64
+    assert rd.0.audit[0u64].atom == "tool_refused"
+    let rc = pool_dispatch(p.clone(), "echo".clone(), "candidate".clone(), "ok".clone(), 20i64, .None)
+    assert rc.1.kind == "Denied"
+
+    // size 1 pool: second call waits in the queue, then runs on the same worker
+    let q = pool_new(1u64)
+    let s1 = pool_submit(q.clone(), "t1".clone(), "active".clone(), "ok".clone(), 10i64, .None)
+    let s2 = pool_submit(s1.0.clone(), "t2".clone(), "active".clone(), "ok".clone(), 10i64, .None)
+    assert s2.0.queue.len() == 1u64
+    let w = pool_wait_reply(s2.0.clone(), s2.1)
+    assert w.1.ok
+    assert w.1.payload == "result of t2"
+    assert w.0.now == 20i64
+}
+
+test "m3 workers: crash is retryable and the worker is replaced" {
+    let p = pool_new(2u64)
+    let pids_before = pool_worker_pids(p.clone())
+    let r = pool_call(p.clone(), "boom".clone(), "active".clone(), "crash".clone(), 15i64, .None)
+    assert !r.1.ok
+    assert r.1.kind == "Internal"
+    assert r.1.payload == "tool worker terminated"
+    assert r.1.retryable
+    assert r.0.kills == 1u64
+    assert r.0.replaces == 1u64
+    let pids_after = pool_worker_pids(r.0.clone())
+    assert pids_after[0u64] != pids_before[0u64]
+    // fresh worker handles the next call
+    let r2 = pool_call(r.0.clone(), "echo".clone(), "active".clone(), "ok".clone(), 5i64, .None)
+    assert r2.1.ok
+    assert r2.0.now == 20i64
+    let text = pool_audit_text(r2.0.clone())
+    assert text.contains("worker_crashed")
+    assert text.contains("worker_replaced")
+}
+
+test "m3 workers: runaway call is killed at its deadline and the worker replaced" {
+    let p = pool_new(1u64)
+    let r = pool_call(p.clone(), "runaway".clone(), "active".clone(), "hang".clone(), 1_000_000_000i64, .Some(100i64))
+    assert !r.1.ok
+    assert r.1.kind == "Timeout"
+    assert r.1.payload == "tool killed at deadline"
+    assert r.0.now == 100i64
+    assert r.0.kills == 1u64
+    assert r.0.replaces == 1u64
+    let text = pool_audit_text(r.0.clone())
+    assert text.contains("deadline_kill")
+    assert text.contains("worker_replaced")
+    // deadline kill happened before the runaway cost would have elapsed
+    assert r.0.now < 1_000_000_000i64
+}
+
+test "m3 workers: cancel kills a running call and drops a queued call" {
+    let p = pool_new(1u64)
+    let s1 = pool_submit(p.clone(), "long".clone(), "active".clone(), "hang".clone(), 1_000_000i64, .None)
+    let s2 = pool_submit(s1.0.clone(), "queued".clone(), "active".clone(), "ok".clone(), 5i64, .None)
+    let started = pool_step(s2.0.clone(), 0i64)
+    assert started.running.len() == 1u64
+    assert started.queue.len() == 1u64
+    let c1 = pool_cancel(started.clone(), s1.1)
+    match pool_find_reply(c1.clone(), s1.1) {
+        .Some(rep) => {
+            assert !rep.ok
+            assert rep.kind == "Cancelled"
+            assert rep.stage == "running"
+        },
+        .None => assert false,
+    }
+    assert c1.kills == 1u64
+    // queued call cancelled before it starts; a later call runs on the fresh worker
+    let c2 = pool_cancel(c1.clone(), s2.1)
+    match pool_find_reply(c2.clone(), s2.1) {
+        .Some(rep) => {
+            assert rep.kind == "Cancelled"
+            assert rep.stage == "queue"
+        },
+        .None => assert false,
+    }
+    assert c2.kills == 1u64
+    let ok = pool_call(c2.clone(), "echo".clone(), "active".clone(), "ok".clone(), 5i64, .None)
+    assert ok.1.ok
+}
+
+// ---------------------------------------------------------------------------
+// Memory subsystem
+// ---------------------------------------------------------------------------
+
+test "m3 memory: kv put, get, versioning, ttl default and expiry" {
+    let md = mem_decl_kv("notes".clone(), "demo.notes".clone(), "text".clone(), 30i64, 60i64)
+    let st = mem_state_new("demo.notes".clone())
+    let r = mem_put(md.clone(), st.clone(), "k".clone(), "v1".clone(), 100i64, 0i64, false, "main".clone())
+    match r.0 {
+        .Ok(ns) => {
+            let g = mem_get(md.clone(), ns.clone(), "k".clone(), 129i64, "main".clone())
+            match g.0 {
+                .Ok(entry) => match entry {
+                    .Some(e) => {
+                        assert e.value == "v1"
+                        assert e.version == 1u64
+                        assert e.expires_at == 130i64
+                    },
+                    .None => assert false,
+                },
+                .Err(_) => assert false,
+            }
+            // at ttl default boundary the entry reads as none
+            let g2 = mem_get(md.clone(), ns.clone(), "k".clone(), 130i64, "main".clone())
+            match g2.0 {
+                .Ok(entry) => assert entry.is_none(),
+                .Err(_) => assert false,
+            }
+            // overwrite bumps the version
+            let r2 = mem_put(md.clone(), ns.clone(), "k".clone(), "v2".clone(), 131i64, 0i64, false, "main".clone())
+            match r2.0 {
+                .Ok(ns2) => {
+                    let g3 = mem_get(md.clone(), ns2.clone(), "k".clone(), 132i64, "main".clone())
+                    match g3.0 {
+                        .Ok(entry) => match entry {
+                            .Some(e) => {
+                                assert e.value == "v2"
+                                assert e.version == 2u64
+                            },
+                            .None => assert false,
+                        },
+                        .Err(_) => assert false,
+                    }
+                },
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "m3 memory: ttl max, policy, conditional put, delete, query" {
+    let md = mem_decl_kv("owners".clone(), "team.owners".clone(), "text".clone(), 0i64, 100i64)
+    let md2 = MemDecl { name: md.name.clone(), kind: md.kind.clone(), ns: md.ns.clone(), value_type: md.value_type.clone(), ttl_default_ns: md.ttl_default_ns, ttl_max_ns: md.ttl_max_ns, allow_read: ["resolver".clone(), "triage".clone()].clone(), allow_write: ["triage".clone()].clone(), allow_delete: ["admin".clone()].clone(), allow_query: ["resolver".clone()].clone(), version: 1u64 }
+    let st = mem_state_new("team.owners".clone())
+
+    // policy: reader cannot write, writer cannot read, admin deletes
+    let w = mem_put(md2.clone(), st.clone(), "a".clone(), "1".clone(), 0i64, 0i64, false, "resolver".clone())
+    match w.0 {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == "Denied",
+    }
+    assert w.2.outcome == "denied"
+    let r = mem_get(md2.clone(), st.clone(), "a".clone(), 0i64, "nobody".clone())
+    match r.0 {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == "Denied",
+    }
+    let ok = mem_put(md2.clone(), st.clone(), "a".clone(), "1".clone(), 0i64, 0i64, false, "triage".clone())
+    let s1 = match ok.0 {
+        .Ok(ns) => ns,
+        .Err(_) => st.clone(),
+    }
+    // ttl above max is a Usage error
+    let big = mem_put(md2.clone(), s1.clone(), "b".clone(), "2".clone(), 0i64, 200i64, true, "triage".clone())
+    match big.0 {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == "Usage",
+    }
+    // put_if_absent on an existing key returns false
+    let pa = mem_put_if_absent(md2.clone(), s1.clone(), "a".clone(), "x".clone(), 0i64, "triage".clone())
+    match pa.0 {
+        .Ok(b) => assert !b,
+        .Err(_) => assert false,
+    }
+    let pa2 = mem_put_if_absent(md2.clone(), s1.clone(), "c".clone(), "3".clone(), 0i64, "triage".clone())
+    let s2 = match pa2.0 {
+        .Ok(b) => {
+            assert b
+            pa2.1
+        },
+        .Err(_) => s1.clone(),
+    }
+    // put_if_version checks the entry version
+    let pv_bad = mem_put_if_version(md2.clone(), s2.clone(), "a".clone(), "x".clone(), 99u64, 0i64, "triage".clone())
+    match pv_bad.0 {
+        .Ok(b) => assert !b,
+        .Err(_) => assert false,
+    }
+    let pv_ok = mem_put_if_version(md2.clone(), s2.clone(), "a".clone(), "2".clone(), 1u64, 0i64, "triage".clone())
+    let s3 = match pv_ok.0 {
+        .Ok(b) => {
+            assert b
+            pv_ok.1
+        },
+        .Err(_) => s2.clone(),
+    }
+    // delete policy: only admin
+    let d_bad = mem_remove(md2.clone(), s3.clone(), "a".clone(), 0i64, "triage".clone())
+    match d_bad.0 {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == "Denied",
+    }
+    let d_ok = mem_remove(md2.clone(), s3.clone(), "a".clone(), 0i64, "admin".clone())
+    let s4 = match d_ok.0 {
+        .Ok(b) => {
+            assert b
+            d_ok.1
+        },
+        .Err(_) => s3.clone(),
+    }
+    assert mem_count(s4.clone(), 0i64) == 1u64
+    // query policy: only resolver
+    let q_bad = mem_keys(md2.clone(), s4.clone(), "".clone(), 0i64, "triage".clone())
+    match q_bad.0 {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == "Denied",
+    }
+    let q_ok = mem_keys(md2.clone(), s4.clone(), "".clone(), 0i64, "resolver".clone())
+    match q_ok.0 {
+        .Ok(ks) => assert ks.len() == 1u64,
+        .Err(_) => assert false,
+    }
+    // empty allow lists mean no policy restriction
+    let free = mem_put(md.clone(), st.clone(), "k".clone(), "v".clone(), 0i64, 0i64, false, "anyone".clone())
+    match free.0 {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+}
+
+test "m3 memory: file backend serialization round-trips" {
+    let md = mem_decl_kv("cache".clone(), "demo.cache".clone(), "text".clone(), 50i64, 100i64)
+    let st = mem_state_new("demo.cache".clone())
+    let p1 = mem_put(md.clone(), st.clone(), "alpha".clone(), "line1\nline2\twith tab\\slash".clone(), 1000i64, 0i64, false, "main".clone())
+    let s1 = match p1.0 {
+        .Ok(ns) => ns,
+        .Err(_) => st.clone(),
+    }
+    let p2 = mem_put(md.clone(), s1.clone(), "beta".clone(), "two".clone(), 1000i64, 10i64, true, "main".clone())
+    let s2 = match p2.0 {
+        .Ok(ns) => ns,
+        .Err(_) => s1.clone(),
+    }
+    let text = mem_serialize(s2.clone())
+    assert text.starts_with("memfile v1\tdemo.cache\t")
+    match mem_deserialize(text.clone()) {
+        .Ok(back) => {
+            assert back.ns == "demo.cache"
+            assert back.entries.len() == 2u64
+            match mem_get(md.clone(), back.clone(), "alpha".clone(), 1010i64, "main".clone()).0 {
+                .Ok(e) => match e {
+                    .Some(x) => assert x.value == "line1\nline2\twith tab\\slash",
+                    .None => assert false,
+                },
+                .Err(_) => assert false,
+            }
+            // beta expires at 1010 (10ns ttl)
+            match mem_get(md.clone(), back.clone(), "beta".clone(), 1010i64, "main".clone()).0 {
+                .Ok(e) => assert e.is_none(),
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    match mem_deserialize("garbage\n".clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("header"),
+    }
+}
+
+test "m3 memory: file backend saves and loads through a MemFs file" {
+    let md = mem_decl_kv("cache".clone(), "demo.file".clone(), "text".clone(), 0i64, 0i64)
+    let st = mem_state_new("demo.file".clone())
+    let p1 = mem_put(md.clone(), st.clone(), "k".clone(), "value with spaces".clone(), 0i64, 0i64, false, "main".clone())
+    let s1 = match p1.0 {
+        .Ok(ns) => ns,
+        .Err(_) => st.clone(),
+    }
+    let fs = std.test.MemFs.new()
+    match mem_file_save_fs(mut fs, "demo.file.mem".clone(), s1.clone()) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    match mem_file_load_fs(fs.clone(), "demo.file.mem".clone()) {
+        .Ok(back) => match mem_get(md.clone(), back.clone(), "k".clone(), 0i64, "main".clone()).0 {
+            .Ok(e) => match e {
+                .Some(x) => assert x.value == "value with spaces",
+                .None => assert false,
+            },
+            .Err(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    match mem_file_load_fs(fs.clone(), "missing.mem".clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("cannot read"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reports and audit lines
+// ---------------------------------------------------------------------------
+
+test "m3 report: schema, spans, checks, and text rendering" {
+    let t0 = trace_new()
+    let a = trace_add(t0.clone(), 0u64, "verified".clone(), "run".clone(), 0i64, 10i64, "ok".clone())
+    let t1 = a.0
+    let root = a.1
+    let b = trace_add(t1.clone(), root, "tool".clone(), "fetch_doc".clone(), 1i64, 4i64, "ok".clone())
+    let t2 = trace_add_check(b.0.clone(), "docs_fetched".clone(), true, b.1)
+    let t3 = trace_add_cap(t2.clone(), "fs.read".clone())
+    let t4 = trace_add_cap(t3.clone(), "fs.read".clone())
+    assert t4.caps.len() == 1u64
+    let j = report_json(true, true, 12u64, 10i64, t4.clone(), .None)
+    assert j.starts_with("{\"schema\":1,\"ok\":true,\"verified\":true,\"steps\":12,")
+    assert j.contains("\"failed_step\":null")
+    assert j.contains("\"checks\":[{\"name\":\"docs_fetched\",\"passed\":true,\"span\":2}]")
+    assert j.contains("\"capabilities_used\":[\"fs.read\"]")
+    assert j.contains("\"kind\":\"tool\",\"name\":\"fetch_doc\"")
+    assert j.contains("\"parent\":1")
+    let jf = report_json(false, false, 3u64, 5i64, t4.clone(), .Some("ensures".clone()))
+    assert jf.contains("\"failed_step\":\"ensures\"")
+    assert jf.contains("\"ok\":false")
+    let txt = report_spans_text(t4.clone())
+    assert txt.starts_with("spans:\n")
+    assert txt.contains("#2 parent=1 tool fetch_doc ok 4ns")
+    assert txt.contains("check docs_fetched ok")
+    assert txt.contains("cap fs.read")
+    assert report_schema().contains("\"schema\":1")
+    // report records in the value model carry 9 fields
+    let rv = report_value(true, true, 4u64, 7i64, t4.clone(), .None, false)
+    assert report_field_count(rv.clone()) == 9u64
+    match u_rec_get(rv.clone(), "verified".clone()) {
+        .Some(v) => match v {
+            .Bool(b) => assert b,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    match u_rec_get(rv.clone(), "side_effect_committed".clone()) {
+        .Some(v) => match v {
+            .Bool(b) => assert !b,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    match u_rec_get(rv.clone(), "trace".clone()) {
+        .Some(v) => match v {
+            .List(xs) => assert xs.len() == 2u64,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "m3 report: audit log lines and escaping" {
+    let e1 = AuditEntry { seq: 1u64, time_ns: 10i64, caller: "main".clone(), atom: "fs.read".clone(), target: "docs/a.md".clone(), outcome: "allowed".clone(), task_id: 0u64 }
+    let e2 = AuditEntry { seq: 2u64, time_ns: 12i64, caller: "main".clone(), atom: "net.get".clone(), target: "evil.test:443".clone(), outcome: "denied".clone(), task_id: 0u64 }
+    let lines = audit_log_lines([e1.clone(), e2.clone()].clone())
+    assert lines.contains("\"atom\":\"fs.read\",\"target\":\"docs/a.md\",\"outcome\":\"allowed\"")
+    assert lines.contains("\"outcome\":\"denied\"")
+    assert audit_count_outcome([e1, e2].clone(), "denied".clone()) == 1u64
+    assert json_escape("a\"b\\c\nd".clone()) == "a\\\"b\\\\c\\nd"
+}
