@@ -1,0 +1,8 @@
+# Local research checkouts (not part of the project)
+.research/
+
+# Blood compiler cache and build outputs
+.blood/
+target/
+dist/
+*.tmp
