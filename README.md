@@ -270,7 +270,7 @@ See `docs/13-roadmap.md` M3 status and
   5/5 passed; `-k "m4 unit"` 6/6 passed both engines.
 
 Benchmarks (`tempo tool bench`, Linux x86_64, AMD Ryzen 7 3800X, 2 vCPUs,
-Blood 0.0.26, commit `BENCH_COMMIT_PLACEHOLDER`) on the `add1` tool, ns/call:
+Blood 0.0.26, commit `b050f7a7061e4dc5ab03a9135ead6a2f5b366a6e`) on the `add1` tool, ns/call:
 registry lookup 511, schema validation 1971, in-process tool call 4474,
 persistent worker call 8,122,681 (~8.1 ms), fresh worker call 14,937,164
 (~14.9 ms), persistent/fresh ratio 1.83x faster. Numbers vary with host load.

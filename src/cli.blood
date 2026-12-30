@@ -621,7 +621,10 @@ pub fn read_pkg_dir(root: str, want_lock: bool) -> Result<PkgFiles, CliOut> need
             mut_depdir = dep_dir_of(root.clone(), d.source.clone())
         }
         let depdir = mut_depdir.clone()
-        let files = match collect_walk(depdir.clone(), false, Vec.new()) {
+        let dep_excludes: Vec<str> = Vec.new()
+        dep_excludes.push(".git".clone())
+        dep_excludes.push(".tempo".clone())
+        let files = match collect_walk(depdir.clone(), false, dep_excludes) {
             .None => return .Err(CliOut { code: 2u8, out: "", err: "tempo: dependency '${d.name}': cannot read '${depdir}'\n" }),
             .Some(fs) => fs,
         }

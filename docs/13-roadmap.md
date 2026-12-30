@@ -362,8 +362,9 @@ and the native build:
 - **Example packages**: `examples/toolpkg` (tool `shout`, own test, uses
   `clock.now`, enabled+granted) and `examples/tooluser` (imports
   `toolpkg.src.shout`, enabled_tools `shout`, grants `clock.now`, calls it
-  from a function and prints `M4!`). Tag `toolpkg-v1.0.0` on this branch allows
-  `github:Nom-nom-hub/tempo@toolpkg-v1.0.0` install.
+  from a function and prints `M4!`). The tag `toolpkg-v1.0.0` is a package-only commit
+  holding the `examples/toolpkg` tree, so `github:Nom-nom-hub/tempo@toolpkg-v1.0.0`
+  installs it; `.git` and `.tempo` are excluded from dependency lock walks.
 - **Tests**: `src/m4_tests.blood` (6 tests) and `src/m4_real_tests.blood`
   (5 tests). Every new diagnostic code has a failure path: E_INPUT (invalid
   input), E_CAP (missing grant, before worker), E_PRE (precondition with
@@ -372,7 +373,7 @@ and the native build:
   kill), E_TOOL (registry fingerprint conflict and unknown version). Full VM:
   142 executed, 142 passed, 14 native-only refused; full native: 99 executed,
   99 passed, 57 VM-fiber refused; `-k "m4 real"` 5/5; `-k "m4 unit"` 6/6.
-- **Benchmarks** (`tempo tool bench`, commit `BENCH_COMMIT_PLACEHOLDER`,
+- **Benchmarks** (`tempo tool bench`, commit `b050f7a7061e4dc5ab03a9135ead6a2f5b366a6e`,
   Linux x86_64, AMD Ryzen 7 3800X, 2 vCPUs, Blood 0.0.26, tool `add1`,
   ns/call): registry lookup 511; schema validation 1971; in-process tool call
   4474; persistent worker call 8,122,681 (~8.1 ms); fresh worker call

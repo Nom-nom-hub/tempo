@@ -321,7 +321,7 @@ All M3 runtime modules are pure Blood in `src/` (`runtime_caps.blood`,
   full native test count is 99 executed (57 VM-fiber tests refused); VM 142
   executed (14 native-only refused). Tool benchmark numbers are in
   `docs/13-roadmap.md` M4 status (Linux x86_64, AMD Ryzen 7 3800X, 2 vCPUs,
-  Blood 0.0.26, commit `BENCH_COMMIT_PLACEHOLDER`).
+  Blood 0.0.26, commit `b050f7a7061e4dc5ab03a9135ead6a2f5b366a6e`).
 - **Not tested**: Windows/macOS native builds, interactive MCP clients,
   non-GitHub dependency fetch, worker behavior under long-running concurrent
   load.
