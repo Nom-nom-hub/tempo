@@ -1,0 +1,10 @@
+import toolpkg.src.shout as tp
+
+fn call_it() -> Outcome<text, Failure>
+    uses clock.now
+{
+    tp.shout("M4")
+}
+
+let r = call_it()
+print(r ?? "failed")

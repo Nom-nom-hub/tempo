@@ -16,6 +16,15 @@ pub enum Command {
     Check { path: str }
     Test { path: str }
     ToolSchema { path: str, tool: str }
+    ToolList { query: str }
+    ToolShow { name: str, version: str }
+    ToolTest { path: str }
+    ToolBench
+    ToolRegister { path: str }
+    ToolActivate { name: str, version: str }
+    ToolCall { name: str, input: str }
+    ServeMcp
+    M4Worker { path: str, dir: str, tool: str }
     PkgAdd { name: str, source: str, version: str }
     PkgFetch
     PkgLock
@@ -32,7 +41,15 @@ pub fn usage_text() -> str {
     s = "${s}                       [--vm | --no-vm] choose the engine\n"
     s = "${s}  tempo check <file>   parse and type-check a file\n"
     s = "${s}  tempo test <path>    run test blocks in a file or package directory\n"
-    s = "${s}  tempo tool schema <path> <tool>  print a tool JSON Schema\n"
+    s = "${s}  tempo tool schema <path> <tool>  print a tool JSON Schema (or <name> from registry)\n"
+    s = "${s}  tempo tool list [query]  list tools in the on-disk registry\n"
+    s = "${s}  tempo tool show <name> [version]  print a tool card (JSON)\n"
+    s = "${s}  tempo tool test <path>  run tool tests in a file or package\n"
+    s = "${s}  tempo tool bench  measure lookup, schema validation and tool call latency\n"
+    s = "${s}  tempo tool register <path>  register/install tools from a file or package\n"
+    s = "${s}  tempo tool activate <name> <version>  switch the active version\n"
+    s = "${s}  tempo tool call <name> <json>  call the active tool through the pipeline\n"
+    s = "${s}  tempo serve --mcp  serve enabled tools as MCP tools over stdio\n"
     s = "${s}  tempo pkg add <name> <source> [version]  add a dependency to tempo.pkg\n"
     s = "${s}  tempo pkg fetch      check package dependencies and the lock\n"
     s = "${s}  tempo pkg lock       write tempo.lock for the package\n"
@@ -100,10 +117,81 @@ pub fn parse_args(args: Vec<str>) -> Result<Command, str> {
         return .Ok(Command.Test { path: path })
     }
     if cmd == "tool" {
-        if args.len() != 4u64 || args[1u64] != "schema" {
-            return .Err("usage: tempo tool schema <path> <tool>")
+        if args.len() < 2u64 {
+            return .Err("usage: tempo tool list|show|test|bench|schema|register|activate|call")
         }
-        return .Ok(Command.ToolSchema { path: args[2u64].clone(), tool: args[3u64].clone() })
+        let sub = args[1u64].clone()
+        if sub == "schema" {
+            if args.len() == 3u64 {
+                let who = args[2u64].clone()
+                if who == "." || who.contains("/".clone()) || who.ends_with(".tempo") {
+                    return .Err("usage: tempo tool schema <path> <tool> | tempo tool schema <name>")
+                }
+                return .Ok(Command.ToolSchema { path: "".clone(), tool: who })
+            }
+            if args.len() != 4u64 {
+                return .Err("usage: tempo tool schema <path> <tool> | tempo tool schema <name>")
+            }
+            return .Ok(Command.ToolSchema { path: args[2u64].clone(), tool: args[3u64].clone() })
+        }
+        if sub == "list" {
+            if args.len() > 3u64 {
+                return .Err("usage: tempo tool list [query]")
+            }
+            let q = if args.len() == 3u64 { args[2u64].clone() } else { "".clone() }
+            return .Ok(Command.ToolList { query: q })
+        }
+        if sub == "show" {
+            if args.len() != 3u64 && args.len() != 4u64 {
+                return .Err("usage: tempo tool show <name> [version]")
+            }
+            let v = if args.len() == 4u64 { args[3u64].clone() } else { "".clone() }
+            return .Ok(Command.ToolShow { name: args[2u64].clone(), version: v })
+        }
+        if sub == "test" {
+            if args.len() > 3u64 {
+                return .Err("usage: tempo tool test <path>")
+            }
+            let pth = if args.len() == 3u64 { args[2u64].clone() } else { ".".clone() }
+            return .Ok(Command.ToolTest { path: pth })
+        }
+        if sub == "bench" {
+            if args.len() != 2u64 {
+                return .Err("'tool bench' takes no arguments")
+            }
+            return .Ok(Command.ToolBench)
+        }
+        if sub == "register" {
+            if args.len() != 3u64 {
+                return .Err("usage: tempo tool register <path>")
+            }
+            return .Ok(Command.ToolRegister { path: args[2u64].clone() })
+        }
+        if sub == "activate" {
+            if args.len() != 4u64 {
+                return .Err("usage: tempo tool activate <name> <version>")
+            }
+            return .Ok(Command.ToolActivate { name: args[2u64].clone(), version: args[3u64].clone() })
+        }
+        if sub == "call" {
+            if args.len() != 4u64 {
+                return .Err("usage: tempo tool call <name> <json>")
+            }
+            return .Ok(Command.ToolCall { name: args[2u64].clone(), input: args[3u64].clone() })
+        }
+        return .Err("unknown tool command '${sub}'; use list, show, test, bench, schema, register, activate, call")
+    }
+    if cmd == "serve" {
+        if args.len() == 2u64 && args[1u64] == "--mcp" {
+            return .Ok(Command.ServeMcp)
+        }
+        return .Err("usage: tempo serve --mcp")
+    }
+    if cmd == "m4-worker" {
+        if args.len() != 4u64 {
+            return .Err("internal m4-worker command")
+        }
+        return .Ok(Command.M4Worker { path: args[1u64].clone(), dir: args[2u64].clone(), tool: args[3u64].clone() })
     }
     if cmd == "pkg" {
         if args.len() < 2u64 {
@@ -290,7 +378,7 @@ pub fn sort_strings(xs: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn collect_tempo_files(dir: str, mut out: Vec<str>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn collect_tempo_files(dir: str, mut out: Vec<str>) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let entries = std.sys.Fs.list(dir)?
     let i = 0u64
     while i < entries.len() {
@@ -305,7 +393,7 @@ priv fn collect_tempo_files(dir: str, mut out: Vec<str>) -> () needs { std.sys.F
     }
 }
 
-priv fn collect_guarded(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+priv fn collect_guarded(dir: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
     let out: Vec<str> = Vec.new()
     let r: Result<(), std.sys.IoError> = try {
         collect_tempo_files(dir, mut out)?
@@ -316,7 +404,7 @@ priv fn collect_guarded(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
     }
 }
 
-priv fn read_guarded(path: str) -> Option<str> needs { std.sys.Fs } {
+priv fn read_guarded(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let r: Option<str> = try std.sys.Fs.read_text(path)
     r
 }
@@ -331,21 +419,21 @@ priv fn emit(co: CliOut) -> u8 needs { std.sys.Stdio } {
     co.code
 }
 
-priv fn cmd_run_file(path: str) -> CliOut needs {  std.sys.Fs, std.tasks.Tasks , HostOps } {
+priv fn cmd_run_file(path: str) -> CliOut needs {  std.sys.Fs, std.sys.Process, std.tasks.Tasks , HostOps } {
     match read_guarded(path.clone()) {
         .None => CliOut { code: 2u8, out: "", err: "tempo: cannot read '${path}'\n" },
         .Some(src) => cmd_run(path, src),
     }
 }
 
-priv fn cmd_check_file(path: str) -> CliOut needs { std.sys.Fs } {
+priv fn cmd_check_file(path: str) -> CliOut needs { std.sys.Fs, std.sys.Process } {
     match read_guarded(path.clone()) {
         .None => CliOut { code: 2u8, out: "", err: "tempo: cannot read '${path}'\n" },
         .Some(src) => cmd_check(path, src),
     }
 }
 
-priv fn read_all_pairs(files: Vec<str>) -> (Vec<(str, str)>, str) needs { std.sys.Fs } {
+priv fn read_all_pairs(files: Vec<str>) -> (Vec<(str, str)>, str) needs { std.sys.Fs, std.sys.Process } {
     let pairs: Vec<(str, str)> = Vec.new()
     let read_err = ""
     let i = 0u64
@@ -362,7 +450,7 @@ priv fn read_all_pairs(files: Vec<str>) -> (Vec<(str, str)>, str) needs { std.sy
     (pairs, read_err)
 }
 
-priv fn cmd_test_path(path: str) -> CliOut needs {  std.sys.Fs, std.tasks.Tasks , HostOps } {
+priv fn cmd_test_path(path: str) -> CliOut needs {  std.sys.Fs, std.sys.Process, std.tasks.Tasks , HostOps } {
     match collect_guarded(path.clone()) {
         .Some(files) => {
             let sorted = sort_strings(files)
@@ -406,7 +494,7 @@ priv fn path_excluded(rel: str, excludes: Vec<str>) -> bool {
     ex
 }
 
-priv fn walk_files(dir: str, rel: str, tempo_only: bool, excludes: Vec<str>, mut out: Vec<(str, str)>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn walk_files(dir: str, rel: str, tempo_only: bool, excludes: Vec<str>, mut out: Vec<(str, str)>) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let entries = std.sys.Fs.list(dir)?
     let i = 0u64
     while i < entries.len() {
@@ -427,7 +515,7 @@ priv fn walk_files(dir: str, rel: str, tempo_only: bool, excludes: Vec<str>, mut
     }
 }
 
-priv fn collect_walk(dir: str, tempo_only: bool, excludes: Vec<str>) -> Option<Vec<(str, str)>> needs { std.sys.Fs } {
+priv fn collect_walk(dir: str, tempo_only: bool, excludes: Vec<str>) -> Option<Vec<(str, str)>> needs { std.sys.Fs, std.sys.Process } {
     let out: Vec<(str, str)> = Vec.new()
     let r: Result<(), std.sys.IoError> = try {
         walk_files(dir, "", tempo_only, excludes, mut out)?
@@ -470,7 +558,7 @@ priv fn pkg_err_out(e: Raised) -> CliOut {
     CliOut { code: 2u8, out: "", err: diag_line(where, e) }
 }
 
-priv fn read_pkg_dir(root: str, want_lock: bool) -> Result<PkgFiles, CliOut> needs { std.sys.Fs } {
+pub fn read_pkg_dir(root: str, want_lock: bool) -> Result<PkgFiles, CliOut> needs { std.sys.Fs, std.sys.Process } {
     let pkg_path = join_path(root.clone(), "tempo.pkg")
     let msrc = match read_guarded(pkg_path.clone()) {
         .Some(s) => s,
@@ -485,16 +573,58 @@ priv fn read_pkg_dir(root: str, want_lock: bool) -> Result<PkgFiles, CliOut> nee
     let i = 0u64
     while i < manifest.deps.len() {
         let d = manifest.deps[i].clone()
+        let mut_depdir = "".clone()
         if d.source.starts_with("github:") {
-            let msg = "tempo: dependency '${d.name}': github source '${d.source}' cannot be fetched in M2; use a path: source\n"
-            return .Err(CliOut { code: 2u8, out: "", err: msg })
+            let spec = strip_path_prefix(d.source.clone(), "github:")
+            let at = std.text.find(spec.clone(), "@".clone()) ?? spec.len()
+            let repo_path = spec[0u64..at].clone()
+            let tag = if at < spec.len() { spec[at + 1u64..spec.len()].clone() } else { "main".clone() }
+            let cache_rel = ".tempo/pkg-cache/${d.name}/${tag}".clone()
+            let dest = join_path(root.clone(), cache_rel.clone())
+            excludes.push(".tempo".clone())
+            let have = match read_guarded(join_path(dest.clone(), "tempo.pkg".clone())) {
+                .Some(_) => true,
+                .None => false,
+            }
+            if !have {
+                let parent = join_path(root.clone(), ".tempo/pkg-cache/${d.name}".clone())
+                let mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(parent.clone())? }
+                let _ = mk
+                let url = "https://github.com/${repo_path}.git"
+                let script = "rm -rf \"${dest}\" && git clone -q --depth 1 --branch \"${tag}\" \"${url}\" \"${dest}\""
+                let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+                std.sys.arg(mut cmd, "-c".clone())
+                std.sys.arg(mut cmd, script.clone())
+                let gr: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+                match gr {
+                    .Err(e) => {
+                        let msg: str = ""
+                        e.show(mut msg)
+                        return .Err(CliOut { code: 2u8, out: "", err: "tempo: dependency '${d.name}': cannot fetch '${d.source}': ${msg}\n" })
+                    },
+                    .Ok(out) => match out.status {
+                        std.sys.Exit.Code { code } => {
+                            if code != 0u8 {
+                                return .Err(CliOut { code: 2u8, out: "", err: "tempo: dependency '${d.name}': git clone failed for '${d.source}' (exit ${code})\n" })
+                            }
+                        },
+                        _ => {},
+                    },
+                }
+            }
+            mut_depdir = dest.clone()
+        } else {
+            let rel = trim_rel_dir(strip_path_prefix(d.source.clone(), "path:"))
+            if !rel.starts_with("/") {
+                excludes.push(rel.clone())
+            }
+            mut_depdir = dep_dir_of(root.clone(), d.source.clone())
         }
-        let rel = trim_rel_dir(strip_path_prefix(d.source.clone(), "path:"))
-        if !rel.starts_with("/") {
-            excludes.push(rel.clone())
-        }
-        let depdir = dep_dir_of(root.clone(), d.source.clone())
-        let files = match collect_walk(depdir.clone(), false, Vec.new()) {
+        let depdir = mut_depdir.clone()
+        let dep_excludes: Vec<str> = Vec.new()
+        dep_excludes.push(".git".clone())
+        dep_excludes.push(".tempo".clone())
+        let files = match collect_walk(depdir.clone(), false, dep_excludes) {
             .None => return .Err(CliOut { code: 2u8, out: "", err: "tempo: dependency '${d.name}': cannot read '${depdir}'\n" }),
             .Some(fs) => fs,
         }
@@ -524,7 +654,7 @@ priv fn read_pkg_dir(root: str, want_lock: bool) -> Result<PkgFiles, CliOut> nee
     .Ok(PkgFiles { manifest: manifest, main_files: main_files, dep_files: dep_files, lock_src: lock_src })
 }
 
-priv fn is_pkg_dir(path: str) -> bool needs { std.sys.Fs } {
+priv fn is_pkg_dir(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     if path.ends_with(".tempo") {
         return false
     }
@@ -534,7 +664,7 @@ priv fn is_pkg_dir(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn cmd_check_path(path: str) -> CliOut needs { std.sys.Fs } {
+priv fn cmd_check_path(path: str) -> CliOut needs { std.sys.Fs, std.sys.Process } {
     if path.ends_with(".tempo") {
         return cmd_check_file(path)
     }
@@ -544,7 +674,7 @@ priv fn cmd_check_path(path: str) -> CliOut needs { std.sys.Fs } {
     }
 }
 
-priv fn cmd_run_path(path: str) -> CliOut needs {  std.sys.Fs, std.tasks.Tasks , HostOps } {
+priv fn cmd_run_path(path: str) -> CliOut needs {  std.sys.Fs, std.sys.Process, std.tasks.Tasks , HostOps } {
     if path.ends_with(".tempo") {
         return cmd_run_file(path)
     }
@@ -554,7 +684,7 @@ priv fn cmd_run_path(path: str) -> CliOut needs {  std.sys.Fs, std.tasks.Tasks ,
     }
 }
 
-priv fn cmd_run_path_opts(path: str, report: bool, prefer_vm: bool) -> CliOut needs {  std.sys.Fs, std.tasks.Tasks , HostOps, std.sys.Env } {
+priv fn cmd_run_path_opts(path: str, report: bool, prefer_vm: bool) -> CliOut needs {  std.sys.Fs, std.sys.Process, std.tasks.Tasks , HostOps, std.sys.Env } {
     if path.ends_with(".tempo") {
         match read_guarded(path.clone()) {
             .None => CliOut { code: 2u8, out: "", err: "tempo: cannot read '${path}'\n" },
@@ -575,7 +705,7 @@ priv fn task_mode_env() -> u64 needs { std.sys.Env } {
     }
 }
 
-priv fn cmd_run_task_path(path: str, task_mode: u64) -> CliOut needs { std.sys.Fs, std.tasks.Tasks, HostOps, std.sys.Env } {
+priv fn cmd_run_task_path(path: str, task_mode: u64) -> CliOut needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, HostOps, std.sys.Env } {
     if path.ends_with(".tempo") {
         match read_guarded(path.clone()) {
             .None => CliOut { code: 2u8, out: "", err: "tempo: cannot read '${path}'\n" },
@@ -589,14 +719,14 @@ priv fn cmd_run_task_path(path: str, task_mode: u64) -> CliOut needs { std.sys.F
     }
 }
 
-priv fn cmd_test_dir_pkg(path: str) -> CliOut needs {  std.sys.Fs, std.tasks.Tasks , HostOps } {
+priv fn cmd_test_dir_pkg(path: str) -> CliOut needs {  std.sys.Fs, std.sys.Process, std.tasks.Tasks , HostOps } {
     match read_pkg_dir(path.clone(), true) {
         .Err(co) => co,
         .Ok(pf) => pcmd_test_pkg(pf),
     }
 }
 
-priv fn cmd_tool_schema(path: str, tool: str) -> CliOut needs { std.sys.Fs } {
+priv fn cmd_tool_schema(path: str, tool: str) -> CliOut needs { std.sys.Fs, std.sys.Process } {
     if path.ends_with(".tempo") {
         match read_guarded(path.clone()) {
             .None => CliOut { code: 2u8, out: "", err: "tempo: cannot read '${path}'\n" },
@@ -610,7 +740,7 @@ priv fn cmd_tool_schema(path: str, tool: str) -> CliOut needs { std.sys.Fs } {
     }
 }
 
-priv fn write_text_guarded(path: str, text: str) -> Option<()> needs { std.sys.Fs } {
+priv fn write_text_guarded(path: str, text: str) -> Option<()> needs { std.sys.Fs, std.sys.Process } {
     let r: Result<(), std.sys.IoError> = try {
         std.sys.write_text(path, text)?
     }
@@ -620,7 +750,7 @@ priv fn write_text_guarded(path: str, text: str) -> Option<()> needs { std.sys.F
     }
 }
 
-priv fn cmd_pkg_lock(root: str) -> CliOut needs { std.sys.Fs } {
+priv fn cmd_pkg_lock(root: str) -> CliOut needs { std.sys.Fs, std.sys.Process } {
     match read_pkg_dir(root.clone(), false) {
         .Err(co) => co,
         .Ok(pf) => match pcmd_make_lock_text(pf) {
@@ -636,7 +766,7 @@ priv fn cmd_pkg_lock(root: str) -> CliOut needs { std.sys.Fs } {
     }
 }
 
-priv fn cmd_pkg_fetch(root: str) -> CliOut needs { std.sys.Fs } {
+priv fn cmd_pkg_fetch(root: str) -> CliOut needs { std.sys.Fs, std.sys.Process } {
     match read_pkg_dir(root.clone(), true) {
         .Err(co) => co,
         .Ok(pf) => match pcmd_pkg_fetch_result(pf) {
@@ -646,7 +776,7 @@ priv fn cmd_pkg_fetch(root: str) -> CliOut needs { std.sys.Fs } {
     }
 }
 
-priv fn cmd_pkg_add(root: str, name: str, source: str, version: str) -> CliOut needs { std.sys.Fs } {
+priv fn cmd_pkg_add(root: str, name: str, source: str, version: str) -> CliOut needs { std.sys.Fs, std.sys.Process } {
     let pkg_path = join_path(root.clone(), "tempo.pkg")
     let msrc = match read_guarded(pkg_path.clone()) {
         .Some(s) => s,
@@ -659,9 +789,6 @@ priv fn cmd_pkg_add(root: str, name: str, source: str, version: str) -> CliOut n
                 .None => CliOut { code: 2u8, out: "", err: "tempo: cannot write '${pkg_path}'\n" },
                 .Some(_) => {
                     let out = "added dependency '${name}'\n"
-                    if source.starts_with("github:") {
-                        return CliOut { code: 0u8, out: "${out}no lock entry: github fetch is not available in M2\n", err: "" }
-                    }
                     match read_pkg_dir(root.clone(), false) {
                         .Err(co) => CliOut { code: co.code, out: out, err: "${co.err}tempo.pkg was updated; lock was not written\n" },
                         .Ok(pf) => match pcmd_make_lock_text(pf) {
@@ -697,7 +824,7 @@ priv fn tool_worker_env() -> str needs { std.sys.Env } {
     env_lookup("TEMPO_TOOL_WORKER".clone())
 }
 
-priv fn cmd_tool_worker_path(path: str, tool: str) -> CliOut needs { std.sys.Fs, std.tasks.Tasks, HostOps, std.sys.Env } {
+priv fn cmd_tool_worker_path(path: str, tool: str) -> CliOut needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, HostOps, std.sys.Env } {
     let mut_src = "".clone()
     if path.ends_with(".tempo") {
         match read_guarded(path.clone()) {
@@ -717,6 +844,33 @@ priv fn cmd_tool_worker_path(path: str, tool: str) -> CliOut needs { std.sys.Fs,
         }
     }
     let src = mut_src.clone()
+    if !path.ends_with(".tempo") {
+        match read_pkg_dir(path.clone(), true) {
+            .Err(co) => return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__${co.err}", err: "" },
+            .Ok(pf) => match pcmd_load_program(pf) {
+                .Err(e) => return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__check: ${e.code} ${e.message}\n", err: "" },
+                .Ok(cp) => {
+                    let arg0 = env_lookup("TEMPO_TOOL_ARG".clone())
+                    let fs_root0 = env_lookup("TEMPO_FS_ROOT".clone())
+                    let gate0 = env_lookup("TEMPO_WORKER_GATE".clone())
+                    let g0 = if gate0 == "" { "active".clone() } else { gate0.clone() }
+                    let gtxt0 = env_lookup("TEMPO_TOOL_GRANTS".clone())
+                    let grants0: Vec<str> = Vec.new()
+                    if gtxt0 != "" {
+                        let parts0 = gtxt0.split(";;")
+                        let i0 = 0u64
+                        while i0 < parts0.len() {
+                            if parts0[i0] != "" {
+                                grants0.push(parts0[i0].clone())
+                            }
+                            i0 = i0 + 1u64
+                        }
+                    }
+                    return cmd_tool_worker_real(cp, tool.clone(), arg0.clone(), grants0, fs_root0.clone(), path.clone(), g0.clone())
+                },
+            },
+        }
+    }
     let gtxt = env_lookup("TEMPO_TOOL_GRANTS".clone())
     let grants: Vec<str> = Vec.new()
     if gtxt != "" {
@@ -744,7 +898,7 @@ priv fn cmd_tool_worker_path(path: str, tool: str) -> CliOut needs { std.sys.Fs,
     cmd_tool_worker_real(cp, tool.clone(), arg.clone(), grants.clone(), fs_root.clone(), path.clone(), g.clone())
 }
 
-pub fn run_cli() -> u8 needs {  std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks , HostOps } {
+pub fn run_cli() -> u8 needs {  std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks , HostOps } {
     let args = std.os.args()
     match parse_args(args) {
         .Err(msg) => {
@@ -790,7 +944,22 @@ pub fn run_cli() -> u8 needs {  std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
                     emit(cmd_test_path(path))
                 }
             },
-            .ToolSchema { path, tool } => emit(cmd_tool_schema(path, tool)),
+            .ToolSchema { path, tool } => {
+                if path == "" {
+                    emit(cmd_m4_tool_schema_registry(tool))
+                } else {
+                    emit(cmd_tool_schema(path, tool))
+                }
+            },
+            .ToolList { query } => emit(cmd_m4_tool_list(query)),
+            .ToolShow { name, version } => emit(cmd_m4_tool_show(name, version)),
+            .ToolTest { path } => emit(cmd_m4_tool_test(path)),
+            .ToolBench => emit(cmd_m4_tool_bench()),
+            .ToolRegister { path } => emit(cmd_m4_tool_register(path)),
+            .ToolActivate { name, version } => emit(cmd_m4_tool_activate(name, version)),
+            .ToolCall { name, input } => emit(cmd_m4_tool_call(name, input)),
+            .ServeMcp => emit(cmd_m4_serve_mcp()),
+            .M4Worker { path, dir, tool } => emit(cmd_m4_worker(path, dir, tool)),
             .PkgAdd { name, source, version } => emit(cmd_pkg_add(".".clone(), name, source, version)),
             .PkgFetch => emit(cmd_pkg_fetch(".".clone())),
             .PkgLock => emit(cmd_pkg_lock(".".clone())),

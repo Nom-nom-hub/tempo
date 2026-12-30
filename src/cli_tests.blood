@@ -38,6 +38,7 @@ priv fn verdict(args: Vec<str>) -> str {
             .PkgLock => "pkg lock",
             .Help => "help",
             .Version => "version",
+            _ => "other",
         },
     }
 }

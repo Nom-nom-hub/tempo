@@ -143,60 +143,174 @@ pub fn mem_decl_by_ns(mems: Vec<MemoryDecl>, ns: str) -> Option<MemoryDecl> {
 }
 
 pub fn check_memory_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, md: MemoryDecl, method: str, args: Vec<Arg>, line: u64, col: u64) -> Ty fails { Raised } {
-    let atom = ""
-    let need_n = 0u64
-    if method == "get" {
-        atom = "memory.read".clone()
-        need_n = 1u64
-    } else if method == "put" {
-        atom = "memory.write".clone()
-        need_n = 2u64
-    } else if method == "remove" || method == "delete" {
-        atom = "memory.delete".clone()
-        need_n = 1u64
-    } else if method == "keys" || method == "query" {
-        atom = "memory.query".clone()
-        need_n = 0u64
+    let table = md.kind == "table"
+    let m = if method == "delete" { "remove".clone() } else { method.clone() }
+    let atom = if m == "get" || m == "put_if_absent" {
+        "memory.read".clone()
+    } else if m == "put" || m == "put_if_version" {
+        "memory.write".clone()
+    } else if m == "remove" {
+        "memory.delete".clone()
+    } else if m == "keys" || m == "query" || m == "find" || m == "list" || m == "count" {
+        "memory.read".clone()
     } else {
         fail cerr("E_NAME", "memory '${md.name}' has no method '${method}'", line, col)
     }
-    let atys = check_args(mut s, ctx.clone(), fr.clone(), mut reqs, args)?
-    if method == "put" {
-        if atys.len() != 2u64 && atys.len() != 3u64 {
-            fail cerr("E_ARITY", "memory '${md.name}.put' takes 2 or 3 arguments, got ${atys.len()}", line, col)
+    if atom == "memory.write" || atom == "memory.delete" || atom == "memory.query" {
+        // write/delete/query capabilities are required for table mutations too
+        if m == "put_if_absent" && table {
+            atom = "memory.write".clone()
         }
-    } else if method == "keys" || method == "query" {
-        if atys.len() != 0u64 && atys.len() != 1u64 {
-            fail cerr("E_ARITY", "memory '${md.name}.${method}' takes 0 or 1 arguments, got ${atys.len()}", line, col)
-        }
-    } else if atys.len() != need_n {
-        fail cerr("E_ARITY", "memory '${md.name}.${method}' takes ${need_n} arguments, got ${atys.len()}", line, col)
     }
     let cap = "${atom}(\"${md.ns}\")"
     if !chk_row_covers(ctx.cur_uses.clone(), cap.clone()) {
         let who = if ctx.cur_fn == "" { "top-level code".clone() } else { "'${ctx.cur_fn}'".clone() }
         fail cerr("E_CAP", "${who} cannot call '${md.name}.${method}': missing capability '${cap}' in its uses row", line, col)
     }
+    let atys = check_args(mut s, ctx.clone(), fr.clone(), mut reqs, args)?
     let vt = resolve_type(ctx.clone(), md.value_type.clone(), 0u64)?
+    if table {
+        if m == "get" || m == "remove" {
+            if atys.len() != 1u64 {
+                fail cerr("E_ARITY", "memory '${md.name}.${method}' takes 1 argument", line, col)
+            }
+            if !compat(atys[0u64].ty.clone(), Ty.Text) {
+                fail cerr("E_TYPE", "memory '${md.name}.${method}' key must be text", line, col)
+            }
+            if m == "get" {
+                return Ty.Maybe(vt)
+            }
+            return Ty.Outcome(Ty.Bool, Ty.Fail)
+        }
+        if m == "put" {
+            if atys.len() != 1u64 && atys.len() != 2u64 {
+                fail cerr("E_ARITY", "table memory '${md.name}.put' takes 1 or 2 arguments", line, col)
+            }
+            if !compat(atys[0u64].ty.clone(), vt.clone()) {
+                fail cerr("E_TYPE", "table memory '${md.name}.put' value must be ${ty_str(vt)}", line, col)
+            }
+            if atys.len() == 2u64 && !compat(atys[1u64].ty.clone(), Ty.Dur) {
+                fail cerr("E_TYPE", "table memory '${md.name}.put' ttl must be a duration", line, col)
+            }
+            return Ty.Outcome(Ty.Unit, Ty.Fail)
+        }
+        if m == "put_if_absent" {
+            if atys.len() != 1u64 {
+                fail cerr("E_ARITY", "table memory '${md.name}.put_if_absent' takes 1 argument", line, col)
+            }
+            if !compat(atys[0u64].ty.clone(), vt.clone()) {
+                fail cerr("E_TYPE", "table memory '${md.name}.put_if_absent' value must be ${ty_str(vt)}", line, col)
+            }
+            return Ty.Outcome(Ty.Bool, Ty.Fail)
+        }
+        if m == "keys" || m == "query" {
+            if atys.len() > 1u64 {
+                fail cerr("E_ARITY", "memory '${md.name}.${method}' takes 0 or 1 arguments", line, col)
+            }
+            return Ty.List(Ty.Text)
+        }
+        if m == "find" {
+            let named_field = atys.len() > 0u64 && atys[0u64].name.is_some()
+            if named_field {
+                if atys.len() > 2u64 {
+                    fail cerr("E_ARITY", "table memory '${md.name}.find' takes a field and optional limit", line, col)
+                }
+                if !compat(atys[0u64].ty.clone(), Ty.Text) {
+                    fail cerr("E_TYPE", "table memory '${md.name}.find' value must match the field", line, col)
+                }
+                if atys.len() == 2u64 {
+                    match atys[1u64].name.clone() {
+                        .Some(n) => { if n != "limit" { fail cerr("E_ARITY", "table memory '${md.name}.find' unknown argument '${n}'", line, col) } },
+                        .None => { fail cerr("E_ARITY", "table memory '${md.name}.find' expects named limit", line, col) },
+                    }
+                    if !compat(atys[1u64].ty.clone(), Ty.Int) {
+                        fail cerr("E_TYPE", "table memory '${md.name}.find' limit must be int", line, col)
+                    }
+                }
+                return Ty.List(vt)
+            }
+            if atys.len() != 2u64 && atys.len() != 3u64 {
+                fail cerr("E_ARITY", "table memory '${md.name}.find' takes (field, value, limit) or field: value, limit: n", line, col)
+            }
+            if !compat(atys[0u64].ty.clone(), Ty.Text) {
+                fail cerr("E_TYPE", "table memory '${md.name}.find' field must be text", line, col)
+            }
+            if atys.len() == 3u64 && !compat(atys[2u64].ty.clone(), Ty.Int) {
+                fail cerr("E_TYPE", "table memory '${md.name}.find' limit must be int", line, col)
+            }
+            return Ty.List(vt)
+        }
+        if m == "list" {
+            if atys.len() > 2u64 {
+                fail cerr("E_ARITY", "table memory '${md.name}.list' takes limit and optional after", line, col)
+            }
+            let ai = 0u64
+            while ai < atys.len() {
+                let an = atys[ai].name.clone()
+                match an.clone() {
+                    .Some(n) => {
+                        if n == "limit" {
+                            if !compat(atys[ai].ty.clone(), Ty.Int) {
+                                fail cerr("E_TYPE", "table memory '${md.name}.list' limit must be int", line, col)
+                            }
+                        } else if n == "after" {
+                            if !compat(atys[ai].ty.clone(), Ty.Text) && !compat(atys[ai].ty.clone(), Ty.Maybe(Ty.Text)) {
+                                fail cerr("E_TYPE", "table memory '${md.name}.list' after must be text or maybe<text>", line, col)
+                            }
+                        } else {
+                            fail cerr("E_ARITY", "table memory '${md.name}.list' unknown argument '${n}'", line, col)
+                        }
+                    },
+                    .None => {
+                        if ai == 0u64 && !compat(atys[ai].ty.clone(), Ty.Int) {
+                            fail cerr("E_TYPE", "table memory '${md.name}.list' limit must be int", line, col)
+                        }
+                    },
+                }
+                ai = ai + 1u64
+            }
+            return Ty.List(vt)
+        }
+        if m == "count" {
+            if atys.len() != 0u64 {
+                fail cerr("E_ARITY", "table memory '${md.name}.count' takes no arguments", line, col)
+            }
+            return Ty.Int
+        }
+        fail cerr("E_NAME", "table memory '${md.name}' has no method '${method}'", line, col)
+    }
     if method == "get" {
+        if atys.len() != 1u64 {
+            fail cerr("E_ARITY", "memory '${md.name}.get' takes 1 argument", line, col)
+        }
         if !compat(atys[0u64].ty.clone(), Ty.Text) {
             fail cerr("E_TYPE", "memory '${md.name}.get' key must be text", line, col)
         }
         return Ty.Outcome(Ty.Maybe(vt), Ty.Fail)
     }
     if method == "remove" || method == "delete" {
+        if atys.len() != 1u64 {
+            fail cerr("E_ARITY", "memory '${md.name}.${method}' takes 1 argument", line, col)
+        }
         if !compat(atys[0u64].ty.clone(), Ty.Text) {
             fail cerr("E_TYPE", "memory '${md.name}.${method}' key must be text", line, col)
         }
         return Ty.Outcome(Ty.Bool, Ty.Fail)
     }
     if method == "keys" || method == "query" {
-        if atys.len() == 1u64 {
-            if !compat(atys[0u64].ty.clone(), Ty.Text) {
-                fail cerr("E_TYPE", "memory '${md.name}.${method}' prefix must be text", line, col)
-            }
+        if atys.len() > 1u64 {
+            fail cerr("E_ARITY", "memory '${md.name}.${method}' takes 0 or 1 arguments", line, col)
+        }
+        if atys.len() == 1u64 && !compat(atys[0u64].ty.clone(), Ty.Text) {
+            fail cerr("E_TYPE", "memory '${md.name}.${method}' prefix must be text", line, col)
         }
         return Ty.Outcome(Ty.List(Ty.Text), Ty.Fail)
+    }
+    if method != "put" {
+        fail cerr("E_NAME", "memory '${md.name}' has no method '${method}'", line, col)
+    }
+    if atys.len() != 2u64 && atys.len() != 3u64 {
+        fail cerr("E_ARITY", "memory '${md.name}.put' takes 2 or 3 arguments, got ${atys.len()}", line, col)
     }
     if !compat(atys[0u64].ty.clone(), Ty.Text) {
         fail cerr("E_TYPE", "memory '${md.name}.put' key must be text", line, col)
@@ -204,10 +318,8 @@ pub fn check_memory_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, md
     if !compat(atys[1u64].ty.clone(), vt.clone()) {
         fail cerr("E_TYPE", "memory '${md.name}.put' value must be ${ty_str(vt)}", line, col)
     }
-    if atys.len() == 3u64 {
-        if !compat(atys[2u64].ty.clone(), Ty.Dur) {
-            fail cerr("E_TYPE", "memory '${md.name}.put' ttl must be a duration", line, col)
-        }
+    if atys.len() == 3u64 && !compat(atys[2u64].ty.clone(), Ty.Dur) {
+        fail cerr("E_TYPE", "memory '${md.name}.put' ttl must be a duration", line, col)
     }
     Ty.Outcome(Ty.Unit, Ty.Fail)
 }
@@ -220,6 +332,202 @@ fn mem_outcome_err(e: MemError) -> Value {
     Value.Err { error: mk_fail(e.kind.clone(), e.message.clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
 }
 
+fn mem_ev_program(ev: Ev) -> Program {
+    Program { module_name: "memory".clone(), imports: Vec.new(), fns: ev.fns.clone(), records: ev.records.clone(), enums: ev.enums.clone(), aliases: Vec.new(), consts: Vec.new(), tests: Vec.new(), mems: ev.mems.clone(), stmts: Vec.new() }
+}
+
+fn mem_rec_field(v: Value, field: str) -> Option<Value> {
+    match v {
+        .Rec { fields, .. } => {
+            let i = 0u64
+            while i < fields.len() {
+                if fields[i].0 == field {
+                    return .Some(fields[i].1.clone())
+                }
+                i = i + 1u64
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn mem_dec_text(v: Value) -> str {
+    match v {
+        .Text(t) => t.clone(),
+        other => show(other),
+    }
+}
+
+fn mem_decode_row(prog: Program, md: MemoryDecl, txt: str) -> Result<Value, str> {
+    match m4_json_parse(txt) {
+        .Err(e) => .Err(e),
+        .Ok(j) => m4_jval_to_value(prog, md.value_type.clone(), j, "value".clone()),
+    }
+}
+
+fn eval_mem_table(ev: Ev, md: MemoryDecl, m: str, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>) -> Value needs { HostOps } {
+    let prog = mem_ev_program(ev.clone())
+    let key_field = md.key_field.clone()
+    let first_key = if arg_vals.len() > 0u64 {
+        let v0 = arg_vals[0u64].clone()
+        match mem_rec_field(v0.clone(), key_field.clone()) {
+            .Some(f) => mem_dec_text(f),
+            .None => mem_dec_text(v0),
+        }
+    } else {
+        "".clone()
+    }
+    if m == "get" {
+        let key = if arg_vals.len() > 0u64 { mem_dec_text(arg_vals[0u64].clone()) } else { "".clone() }
+        let r = HostOps.mem_op(ev.host.clone(), md.clone(), "get".clone(), key, "".clone(), 0i64, false, "main".clone())
+        match r.0.clone() {
+            .Ok { value, .. } => match value {
+                .Text(t) => match mem_decode_row(prog, md.clone(), t.clone()) {
+                    .Ok(v) => Value.Some(v),
+                    .Err(_) => Value.NoneV,
+                },
+                .NoneV => Value.NoneV,
+                other => Value.Some(other),
+            },
+            _ => Value.NoneV,
+        }
+    } else if m == "put" {
+        let row = arg_vals[0u64].clone()
+        let mut_ttl = 0i64
+        let has_ttl = false
+        if arg_vals.len() > 1u64 {
+            match arg_vals[1u64].clone() {
+                .Dur(d) => {
+                    mut_ttl = d
+                    has_ttl = true
+                },
+                _ => {},
+            }
+        }
+        let js = m4_value_json(row)
+        let r = HostOps.mem_op(ev.host.clone(), md.clone(), "put".clone(), first_key.clone(), js, mut_ttl, has_ttl, "main".clone())
+        r.0
+    } else if m == "remove" {
+        let key = if arg_vals.len() > 0u64 { mem_dec_text(arg_vals[0u64].clone()) } else { "".clone() }
+        let r = HostOps.mem_op(ev.host.clone(), md.clone(), "remove".clone(), key, "".clone(), 0i64, false, "main".clone())
+        r.0
+    } else if m == "keys" || m == "query" {
+        let pfx = if arg_vals.len() > 0u64 { mem_dec_text(arg_vals[0u64].clone()) } else { "".clone() }
+        let r = HostOps.mem_op(ev.host.clone(), md.clone(), "keys".clone(), pfx, "".clone(), 0i64, false, "main".clone())
+        match r.0.clone() {
+            .Ok { value, .. } => value,
+            _ => Value.List(Vec.new()),
+        }
+    } else if m == "count" {
+        let r = HostOps.mem_op(ev.host.clone(), md.clone(), "keys".clone(), "".clone(), "".clone(), 0i64, false, "main".clone())
+        match r.0.clone() {
+            .Ok { value, .. } => match value {
+                .List(ks) => Value.Int(ks.len().to_i64()),
+                _ => Value.Int(0i64),
+            },
+            _ => Value.Int(0i64),
+        }
+    } else if m == "find" || m == "list" {
+        let r = HostOps.mem_op(ev.host.clone(), md.clone(), "keys".clone(), "".clone(), "".clone(), 0i64, false, "main".clone())
+        let keys: Vec<Value> = match r.0.clone() {
+            .Ok { value: Value.List(ks), .. } => ks.clone(),
+            _ => Vec.new(),
+        }
+        let first_named = arg_names.len() > 0u64 && arg_names[0u64].is_some()
+        let want_field = if m == "find" {
+            if first_named {
+                match arg_names[0u64].clone() { .Some(n) => n, .None => "".clone() }
+            } else if arg_vals.len() > 1u64 {
+                mem_dec_text(arg_vals[0u64].clone())
+            } else { "".clone() }
+        } else { "".clone() }
+        let want_val = if m == "find" {
+            if first_named {
+                if arg_vals.len() > 0u64 { show(arg_vals[0u64].clone()) } else { "".clone() }
+            } else if arg_vals.len() > 1u64 { show(arg_vals[1u64].clone()) } else { "".clone() }
+        } else { "".clone() }
+        let mut_limit = if m == "find" { 20i64 } else { 100i64 }
+        let mut_after = "".clone()
+        let mut_has_after = false
+        let ai = 0u64
+        while ai < arg_vals.len() {
+            let an: Option<str> = if ai < arg_names.len() { arg_names[ai].clone() } else { Option.None }
+            match an {
+                .Some(n) => {
+                    if n == "limit" {
+                        match arg_vals[ai].clone() { .Int(x) => { mut_limit = x }, _ => {} }
+                    }
+                    if n == "after" {
+                        match arg_vals[ai].clone() {
+                            .Some(v) => { mut_after = mem_dec_text(v); mut_has_after = true },
+                            .Text(t) => { mut_after = t; mut_has_after = true },
+                            _ => {},
+                        }
+                    }
+                },
+                .None => {
+                    if m == "find" && !first_named && ai == 2u64 {
+                        match arg_vals[ai].clone() { .Int(x) => { mut_limit = x }, _ => {} }
+                    }
+                    if m == "list" && ai == 0u64 {
+                        match arg_vals[ai].clone() { .Int(x) => { mut_limit = x }, _ => {} }
+                    }
+                },
+            }
+            ai = ai + 1u64
+        }
+        let hits: Vec<Value> = Vec.new()
+        let i = 0u64
+        while i < keys.len() && hits.len().to_i64() < mut_limit {
+            let key = mem_dec_text(keys[i].clone())
+            let gr = HostOps.mem_op(ev.host.clone(), md.clone(), "get".clone(), key, "".clone(), 0i64, false, "main".clone())
+            match gr.0.clone() {
+                .Ok { value: Value.Text(t), .. } => match mem_decode_row(prog.clone(), md.clone(), t.clone()) {
+                    .Ok(row) => {
+                        if m == "list" {
+                            if !mut_has_after || key > mut_after {
+                                hits.push(row)
+                            }
+                        } else {
+                            let fv = mem_rec_field(row.clone(), want_field.clone())
+                            match fv {
+                                .Some(f) => {
+                                    if show(f) == want_val {
+                                        hits.push(row)
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                },
+                _ => {},
+            }
+            i = i + 1u64
+        }
+        Value.List(hits)
+    } else if m == "put_if_absent" {
+        let gr = HostOps.mem_op(ev.host.clone(), md.clone(), "get".clone(), first_key.clone(), "".clone(), 0i64, false, "main".clone())
+        let exists = match gr.0.clone() {
+            .Ok { value: Value.Text(_), .. } => true,
+            _ => false,
+        }
+        if exists {
+            return mem_outcome_ok(Value.Bool(false))
+        }
+        let row = arg_vals[0u64].clone()
+        let pr = HostOps.mem_op(ev.host.clone(), md.clone(), "put".clone(), first_key.clone(), m4_value_json(row), 0i64, false, "main".clone())
+        match pr.0.clone() {
+            .Ok { .. } => mem_outcome_ok(Value.Bool(true)),
+            other => other,
+        }
+    } else {
+        mem_outcome_err(MemError { kind: "Usage".clone(), message: "table memory '${md.name}' has no method '${m}'".clone() })
+    }
+}
+
 pub fn eval_mem_call(ev: Ev, md: MemoryDecl, method: str, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { HostOps } {
     let m = if method == "delete" { "remove".clone() } else { method.clone() }
     let atom = if m == "get" {
@@ -228,8 +536,10 @@ pub fn eval_mem_call(ev: Ev, md: MemoryDecl, method: str, arg_names: Vec<Option<
         "memory.write".clone()
     } else if m == "remove" {
         "memory.delete".clone()
-    } else if m == "keys" || m == "query" {
-        "memory.query".clone()
+    } else if m == "keys" || m == "query" || m == "find" || m == "list" || m == "count" {
+        "memory.read".clone()
+    } else if m == "put_if_absent" {
+        "memory.read".clone()
     } else {
         return Evaluated { val: mem_outcome_err(MemError { kind: "Usage".clone(), message: "memory '${md.name}' has no method '${method}'".clone() }), out: Vec.new(), steps: 1u64, flow: .None }
     }
@@ -239,6 +549,10 @@ pub fn eval_mem_call(ev: Ev, md: MemoryDecl, method: str, arg_names: Vec<Option<
             return Evaluated { val: mem_outcome_err(MemError { kind: "Denied".clone(), message: reason.clone() }), out: Vec.new(), steps: 2u64, flow: .None }
         },
         .Allowed => {},
+    }
+    if md.kind == "table" {
+        let v = eval_mem_table(ev.clone(), md.clone(), m.clone(), arg_names.clone(), arg_vals.clone())
+        return Evaluated { val: v, out: Vec.new(), steps: 2u64, flow: .None }
     }
     let key = if arg_vals.len() > 0u64 { match arg_vals[0u64].clone() { .Text(s) => s, other => show(other) } } else { "".clone() }
     let val = if arg_vals.len() > 1u64 { match arg_vals[1u64].clone() { .Text(s) => s, other => show(other) } } else { "".clone() }
@@ -280,9 +594,24 @@ pub fn mem_decl_to_engine(md: MemoryDecl) -> MemDecl {
     MemDecl { name: md.name.clone(), kind: "kv".clone(), ns: md.ns.clone(), value_type: "text".clone(), ttl_default_ns: md.ttl_default_ns, ttl_max_ns: md.ttl_max_ns, allow_read: md.allow_read.clone(), allow_write: md.allow_write.clone(), allow_delete: md.allow_delete.clone(), allow_query: md.allow_query.clone(), version: 1u64 }
 }
 
-pub fn real_mem_op(lin_md: MemoryDecl, method: str, key: str, value: str, ttl_ns: i64, has_ttl: bool, identity: str) -> Value needs { std.sys.Fs, std.sys.Clock } {
-    let md = mem_decl_to_engine(lin_md.clone())
-    let dir = "/tmp/tempo-m3-memory".clone()
+pub fn real_mem_op(host: HostSim, lin_md: MemoryDecl, method: str, key: str, value: str, ttl_ns: i64, has_ttl: bool, identity: str) -> Value needs { std.sys.Fs, std.sys.Clock } {
+    let md0 = mem_decl_to_engine(lin_md.clone())
+    let mut_dir = "/tmp/tempo-m3-memory".clone()
+    let mut_pfx = "".clone()
+    match host_env_get(host.clone(), "TEMPO_MEMORY_DIR".clone()) {
+        .Some(d) => { if d != "" { mut_dir = d } },
+        .None => {},
+    }
+    match host_env_get(host.clone(), "TEMPO_MEMORY_NS_PREFIX".clone()) {
+        .Some(p) => { if p != "" { mut_pfx = p } },
+        .None => {},
+    }
+    let md = if mut_pfx == "" { md0.clone() } else {
+        let mut_m = md0.clone()
+        mut_m.ns = "${mut_pfx}.${md0.ns}"
+        mut_m
+    }
+    let dir = mut_dir.clone()
     let mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir.clone())? }
     let _ = mk
     let safe = md.ns.replace(".".clone(), "_".clone()).replace("/".clone(), "_".clone())

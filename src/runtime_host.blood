@@ -794,7 +794,7 @@ pub layer HostOps.Real: HostOps needs { std.sys.Fs, std.sys.Process, std.sys.Clo
     }
 
     fn mem_op(host: HostSim, md: MemoryDecl, method: str, key: str, value: str, ttl_ns: i64, has_ttl: bool, identity: str) -> (Value, HostSim) {
-        let v = real_mem_op(md.clone(), method.clone(), key.clone(), value.clone(), ttl_ns, has_ttl, identity.clone())
+        let v = real_mem_op(host.clone(), md.clone(), method.clone(), key.clone(), value.clone(), ttl_ns, has_ttl, identity.clone())
         (v, host.clone())
     }
 

@@ -1,0 +1,20 @@
+tool shout(word: text) -> text
+    version 1.0.0
+    purpose "Append an exclamation mark to a word."
+    uses clock.now
+    raises never
+    ensures result != ""
+{
+    "${word}!"
+}
+
+test shout "shouts a word" {
+    when shout("hi") {
+        ok(text) => {
+            verify text == "hi!"
+        },
+        err(reason) => {
+            raise "unexpected failure"
+        },
+    }
+}

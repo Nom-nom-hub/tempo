@@ -60,7 +60,46 @@ pub fn pcmd_load_program(pf: PkgFiles) -> Result<Program, Raised> {
         .Err(e) => .Err(e),
         .Ok(program) => {
             let opts = CheckOpts { grants: m.grants.clone(), enforce_grants: true }
-            check_with(program, opts)
+            match check_with(program.clone(), opts) {
+                .Err(e) => .Err(e),
+                .Ok(cp) => {
+                    // Explicit enable: every enabled tool must exist and every
+                    // capability its uses row declares must have a package grant.
+                    let ei = 0u64
+                    while ei < m.enabled_tools.len() {
+                        let want = m.enabled_tools[ei].clone()
+                        match pcmd_resolve_tool_name(cp.clone(), want.clone()) {
+                            .None => return .Err(Raised { code: "E_TOOL".clone(), message: "enabled tool '${want}' is not declared in this package or its dependencies".clone(), line: 1u64, col: 1u64 }),
+                            .Some(real) => {
+                                let di = 0u64
+                                let found: Option<FnDecl> = .None
+                                while di < cp.fns.len() {
+                                    let dd = cp.fns[di].clone()
+                                    if dd.name == real {
+                                        found = .Some(dd)
+                                    }
+                                    di = di + 1u64
+                                }
+                                match found {
+                                    .Some(dd) => {
+                                        let ui = 0u64
+                                        while ui < dd.uses.len() {
+                                            let u = dd.uses[ui].clone()
+                                            if !chk_row_covers(m.grants.clone(), u.clone()) {
+                                                return .Err(Raised { code: "E_CAP".clone(), message: "enabled tool '${want}' needs '${u}' but tempo.pkg does not grant it".clone(), line: 1u64, col: 1u64 })
+                                            }
+                                            ui = ui + 1u64
+                                        }
+                                    },
+                                    .None => return .Err(Raised { code: "E_TOOL".clone(), message: "enabled tool '${want}' is not declared".clone(), line: 1u64, col: 1u64 }),
+                                }
+                            },
+                        }
+                        ei = ei + 1u64
+                    }
+                    .Ok(cp)
+                },
+            }
         },
     }
 }
@@ -239,36 +278,27 @@ pub fn pcmd_has_github_dep(m: PkgManifest) -> Option<str> {
 }
 
 pub fn pcmd_make_lock_text(pf: PkgFiles) -> Result<str, Raised> {
-    match pcmd_has_github_dep(pf.manifest.clone()) {
-        .Some(name) => .Err(Raised { code: "E_PKG".clone(), message: "dependency '${name}' uses a github source; github fetch is not available in M2, use a path: source".clone(), line: 1u64, col: 1u64 }),
-        .None => {
-            let missing: Option<str> = .None
-            let i = 0u64
-            while i < pf.manifest.deps.len() {
-                let name = pf.manifest.deps[i].name.clone()
-                match pkg_files_for(pf.dep_files.clone(), name.clone()) {
-                    .None => {
-                        if missing.is_none() {
-                            missing = .Some(name)
-                        }
-                    },
-                    .Some(_) => {}
+    let missing: Option<str> = .None
+    let i = 0u64
+    while i < pf.manifest.deps.len() {
+        let name = pf.manifest.deps[i].name.clone()
+        match pkg_files_for(pf.dep_files.clone(), name.clone()) {
+            .None => {
+                if missing.is_none() {
+                    missing = .Some(name)
                 }
-                i = i + 1u64
-            }
-            match missing {
-                .Some(name) => .Err(Raised { code: "E_PKG".clone(), message: "dependency '${name}' has no package files; check its path".clone(), line: 1u64, col: 1u64 }),
-                .None => .Ok(pkg_make_lock(pf.manifest.clone(), pf.dep_files.clone())),
-            }
-        },
+            },
+            .Some(_) => {}
+        }
+        i = i + 1u64
+    }
+    match missing {
+        .Some(name) => .Err(Raised { code: "E_PKG".clone(), message: "dependency '${name}' has no package files; check that it exists or was fetched".clone(), line: 1u64, col: 1u64 }),
+        .None => .Ok(pkg_make_lock(pf.manifest.clone(), pf.dep_files.clone())),
     }
 }
 
 pub fn pcmd_pkg_fetch_result(pf: PkgFiles) -> Result<str, Raised> {
-    match pcmd_has_github_dep(pf.manifest.clone()) {
-        .Some(name) => return .Err(Raised { code: "E_PKG".clone(), message: "dependency '${name}' uses a github source; github fetch is not available in M2, use a path: source".clone(), line: 1u64, col: 1u64 }),
-        .None => {}
-    }
     let out = ""
     let i = 0u64
     while i < pf.manifest.deps.len() {

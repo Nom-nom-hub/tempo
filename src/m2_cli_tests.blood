@@ -188,13 +188,29 @@ test "m2 cli: pkg lock, fetch, add, and dep checks" {
         .Err(e) => assert e.code == "E_PKG",
     }
     let gh = m2c_pf("\"fs.read(\\\"docs/**\\\")\"".clone(), m2c_calc("".clone()), false, "".clone())
-    let ghm = PkgManifest { name: gh.manifest.name.clone(), version: gh.manifest.version.clone(), entry: gh.manifest.entry.clone(), deps: [PkgDep { name: "remote".clone(), source: "github:acme/tools@v1".clone(), version: "1.0.0".clone() }], enabled_tools: Vec.new(), grants: Vec.new() }
-    let ghf = PkgFiles { manifest: ghm, main_files: gh.main_files.clone(), dep_files: Vec.new(), lock_src: .None }
+    let ghm = PkgManifest { name: gh.manifest.name.clone(), version: gh.manifest.version.clone(), entry: gh.manifest.entry.clone(), deps: [PkgDep { name: "shared".clone(), source: "github:acme/tools@v1".clone(), version: "0.1.0".clone() }], enabled_tools: Vec.new(), grants: Vec.new() }
+    let ghm_keep = ghm.clone()
+    let ghf = PkgFiles { manifest: ghm, main_files: gh.main_files.clone(), dep_files: gh.dep_files.clone(), lock_src: .None }
     match pcmd_make_lock_text(ghf) {
+        .Ok(t) => {
+            assert t.contains("dep shared github:acme/tools@v1 0.1.0 ")
+            let gh_locked = PkgFiles { manifest: ghm_keep.clone(), main_files: gh.main_files.clone(), dep_files: gh.dep_files.clone(), lock_src: .Some(t.clone()) }
+            match pcmd_pkg_fetch_result(gh_locked) {
+                .Ok(out) => {
+                    assert out.contains("fetched shared (github:acme/tools@v1)")
+                    assert !out.contains("missing")
+                },
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    let gh_missing = PkgFiles { manifest: ghm_keep, main_files: gh.main_files.clone(), dep_files: Vec.new(), lock_src: .None }
+    match pcmd_make_lock_text(gh_missing) {
         .Ok(_) => assert false,
         .Err(e) => {
             assert e.code == "E_PKG"
-            assert e.message.contains("github")
+            assert e.message.contains("no package files")
         },
     }
     let dep = PkgDep { name: "shared".clone(), source: "path:deps/shared".clone(), version: "0.1.0".clone() }

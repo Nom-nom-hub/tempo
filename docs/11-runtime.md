@@ -295,3 +295,33 @@ All M3 runtime modules are pure Blood in `src/` (`runtime_caps.blood`,
   the real host path. `net.*` was tested only against a local loopback HTTP
   server; `examples/workflow` reports `status: offline` because
   `api.example.test:443` does not resolve here.
+
+
+## M4 implementation notes (2026-12-30)
+
+- **Registry and tool path**: `src/m4.blood` (pure JSON/Value conversion,
+  schema validation, `ToolRec`/`M4Registry`, cards, grants, MCP builders) and
+  `src/m4_disk.blood` (disk registry at `$TEMPO_REGISTRY_DIR/registry-v1.txt`,
+  CLI `tool` commands, persistent worker, pipeline, MCP server, bench). CLI
+  wiring is in `src/cli.blood`; package enable/grant checks in
+  `src/pkg_cmd.blood`; GitHub tag dependency clone in `read_pkg_dir`.
+- **Worker path on tools**: a normal `tempo run` tool call still uses the M3
+  real worker path (`cmd_tool_worker_path` / `runtime_workers_real.blood`);
+  the M4 registry path uses its own persistent worker per tool version
+  (`cmd_m4_worker` under `/tmp/tempo-m4-workers/<hash>/`, file queue polled
+  every 1 ms). Both respect `TEMPO_WORKER_GATE`; the M4 worker also accepts
+  package sources, loads the full package with `pcmd_load_program`, and finds
+  module-mangled tool names (`m__name`).
+- **MCP**: `tempo serve --mcp` is implemented in `src/m4_disk.blood`
+  (`cmd_m4_serve_mcp`), reading stdin to EOF and answering the five tested
+  JSON-RPC methods. Not a streaming server yet; only Linux native was run.
+- **Memory**: table memory evaluation uses the same `HostOps.mem_op` file
+  backend with JSON-encoded record values; `TEMPO_MEMORY_DIR` and
+  `TEMPO_MEMORY_NS_PREFIX` configure the path/namespace from host env. The
+  full native test count is 99 executed (57 VM-fiber tests refused); VM 142
+  executed (14 native-only refused). Tool benchmark numbers are in
+  `docs/13-roadmap.md` M4 status (Linux x86_64, AMD Ryzen 7 3800X, 2 vCPUs,
+  Blood 0.0.26, commit `b050f7a7061e4dc5ab03a9135ead6a2f5b366a6e`).
+- **Not tested**: Windows/macOS native builds, interactive MCP clients,
+  non-GitHub dependency fetch, worker behavior under long-running concurrent
+  load.

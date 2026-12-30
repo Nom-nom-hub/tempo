@@ -141,3 +141,28 @@ config or `tempo run --memory-backend`):
   and a virtual clock (`std.tasks.SimClock` / `std.sys.Clock.Test`).
 - Untrusted keys use keyed hashing (`std.SecureMap`), never Blood's unseeded
   `Map` (see `01-research-blood.md` §1.4).
+
+
+## 9.7 M4 implementation notes (2026-12-30)
+
+- **Table field queries are implemented** in `src/memory_lang.blood`. For a
+  declaration `kind table of V keyed by field`, the key is the record field
+  named after `keyed by`; values are stored as JSON and decoded back to the
+  declared record `V`. Implemented methods: `get(key) -> maybe<V>`, `put(value,
+  ttl: ...) -> Outcome<unit, Failure>` (insert/replace by key), `put_if_absent(value)
+  -> Outcome<bool, Failure>`, `remove(key) -> Outcome<bool, Failure>`,
+  `find(field: value, limit: ...) -> list<V>` (named field equality; positional
+  `(field_name, value, limit)` also accepted), `list(limit: ..., after: ...) ->
+  list<V>`, `count() -> int`, and `keys(prefix: ...) -> list<text>`. Field
+  queries use `memory.read("namespace")`; mutations use `memory.write(...)`,
+  deletes use `memory.delete(...)`. Not implemented: `put_if_version` /
+  optimistic concurrency, `session memory` runtime methods, and migrations
+  (M5).
+- **Backend path and namespace configuration.** On native runs the real file
+  backend (`real_mem_op`) reads `TEMPO_MEMORY_DIR` for the directory (default
+  `/tmp/tempo-m3-memory/`) and `TEMPO_MEMORY_NS_PREFIX` for an optional
+  namespace prefix; with prefix `demo` and namespace `team.owners`, the file
+  is `<dir>/demo_team_owners.mem`. Environment values are read from the host
+  env (CLI process env). `docs/samples/memory.tempo` checks and runs with the
+  new table methods; `examples/toolpkg` uses a capability-granted tool and
+  `examples/tooluser` shows explicit enable+grants.

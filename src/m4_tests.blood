@@ -1,0 +1,231 @@
+namespace tempo
+
+// M4 pure unit tests: JSON/schema, registry model (versions, fingerprints,
+// conflicts, activation), tool cards, grants, pipeline stage checks, MCP
+// builders, and diagnostic-code mapping. Run on VM or native.
+
+priv fn t_rec(name: str, version: str, fp: str) -> ToolRec {
+    ToolRec {
+        name: name.clone(),
+        version: version.clone(),
+        purpose: "Echo text.".clone(),
+        uses: ["clock.now".clone()],
+        raises: "Failure".clone(),
+        input_schema: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}".clone(),
+        output_schema: "{\"type\":\"string\"}".clone(),
+        fingerprint: fp.clone(),
+        tests: ["echoes".clone()],
+        state: "candidate".clone(),
+        source_path: "/tmp/m4_unit.tempo".clone(),
+        func_name: "echo".clone(),
+    }
+}
+
+test "m4 unit: JSON parse and dump" {
+    match m4_json_parse("{\"a\":[1,true,null,\"x\"],\"b\":2}".clone()) {
+        .Ok(j) => {
+            let d = m4_jdump(j.clone(), 0u64)
+            assert d.contains("\"a\"")
+            assert d.contains("[1, true, null, \"x\"]")
+            match m4_jget(j, "b".clone()) {
+                .Some(JVal.JInt(n)) => assert n == 2i64,
+                _ => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    match m4_json_parse("{bad".clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e != "",
+    }
+}
+
+test "m4 unit: schema input and output validation" {
+    let src = r#"tool m4_add(x: int) -> int
+    version 1.0.0
+    purpose "Add one."
+    ensures result > x
+{
+    x + 1
+}
+"#
+    assert src.len() > 0u64
+    match parse(src.clone()) {
+        .Ok(p) => match check(p.clone()) {
+            .Ok(cp) => match m4_find_tool_decl(cp.clone(), "m4_add".clone()) {
+                .Some(d) => {
+                    match m4_parse_input(cp.clone(), d.clone(), "{\"x\":41}".clone()) {
+                        .Ok(args) => {
+                            assert args.len() == 1u64
+                            assert args[0u64].0 == "x"
+                        },
+                        .Err(_) => assert false,
+                    }
+                    match m4_parse_input(cp.clone(), d.clone(), "{\"x\":\"bad\"}".clone()) {
+                        .Ok(_) => assert false,
+                        .Err(e) => assert e.contains("x"),
+                    }
+                    match m4_parse_input(cp.clone(), d.clone(), "{}".clone()) {
+                        .Ok(_) => assert false,
+                        .Err(e) => assert e.contains("x"),
+                    }
+                    match m4_parse_input(cp.clone(), d.clone(), "{not json".clone()) {
+                        .Ok(_) => assert false,
+                        .Err(_) => assert true,
+                    }
+                    match m4_validate_output(cp.clone(), d.clone(), "42".clone()) {
+                        .Ok(Value.Int(n)) => assert n == 42i64,
+                        _ => assert false,
+                    }
+                    match m4_validate_output(cp.clone(), d.clone(), "\"nope\"".clone()) {
+                        .Ok(_) => assert false,
+                        .Err(_) => assert true,
+                    }
+                },
+                .None => assert false,
+            },
+            .Err(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "m4 unit: registry versions fingerprints conflicts and activation" {
+    let r0 = m4_reg_empty()
+    let a = t_rec("echo".clone(), "1.0.0".clone(), "fp-a".clone())
+    let reg1 = match m4_reg_register(r0.clone(), a.clone()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; r0.clone() },
+    }
+    assert m4_reg_versions(reg1.clone(), "echo".clone()).len() == 1u64
+    match m4_reg_inspect(reg1.clone(), "echo".clone(), "".clone()) {
+        .Ok(t) => assert t.version == "1.0.0",
+        .Err(_) => assert false,
+    }
+    // Same name, same version, different fingerprint must be refused E_TOOL.
+    let bad = t_rec("echo".clone(), "1.0.0".clone(), "fp-different".clone())
+    match m4_reg_register(reg1.clone(), bad.clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_TOOL",
+    }
+    // Same fingerprint is idempotent (no duplicate version row).
+    let same = t_rec("echo".clone(), "1.0.0".clone(), "fp-a".clone())
+    let reg_same = match m4_reg_register(reg1.clone(), same) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; reg1.clone() },
+    }
+    assert m4_reg_versions(reg_same, "echo".clone()).len() == 1u64
+    // Register 1.1.0, activate it, then roll back to 1.0.0.
+    let b = t_rec("echo".clone(), "1.1.0".clone(), "fp-b".clone())
+    let reg2 = match m4_reg_register(reg1.clone(), b) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; reg1.clone() },
+    }
+    assert m4_reg_versions(reg2.clone(), "echo".clone()).len() == 2u64
+    let reg3 = match m4_reg_activate(reg2.clone(), "echo".clone(), "1.1.0".clone()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; reg2.clone() },
+    }
+    match m4_reg_inspect(reg3.clone(), "echo".clone(), "".clone()) {
+        .Ok(t) => assert t.version == "1.1.0",
+        .Err(_) => assert false,
+    }
+    match m4_reg_activate(reg3.clone(), "echo".clone(), "1.0.0".clone()) {
+        .Ok(r) => {
+            match m4_reg_inspect(r.clone(), "echo".clone(), "".clone()) {
+                .Ok(t) => assert t.version == "1.0.0",
+                .Err(_) => assert false,
+            }
+            // encode/decode keeps versions, fingerprints and active pointer
+            let enc = m4_reg_encode(r.clone())
+            match m4_reg_decode(enc) {
+                .Ok(rr) => {
+                    assert m4_reg_versions(rr.clone(), "echo".clone()).len() == 2u64
+                    match m4_reg_inspect(rr.clone(), "echo".clone(), "1.1.0".clone()) {
+                        .Ok(t) => assert t.fingerprint == "fp-b",
+                        .Err(_) => assert false,
+                    }
+                    match m4_reg_inspect(rr, "echo".clone(), "".clone()) {
+                        .Ok(t) => assert t.version == "1.0.0",
+                        .Err(_) => assert false,
+                    }
+                },
+                .Err(_) => assert false,
+            }
+            // unknown activation refused
+            match m4_reg_activate(r.clone(), "echo".clone(), "9.9.9".clone()) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.code == "E_TOOL",
+            }
+            let found = m4_reg_find(r, "Echo".clone())
+            assert found.len() == 2u64
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "m4 unit: tool cards, registry JSON, grants" {
+    let r0 = m4_reg_empty()
+    let rec = t_rec("echo".clone(), "1.0.0".clone(), "fp-a".clone())
+    let reg = match m4_reg_register(r0, rec) {
+        .Ok(r) => r,
+        .Err(e) => { assert e.code == "E_TOOL"; m4_reg_empty() },
+    }
+    let got = match m4_reg_inspect(reg.clone(), "echo".clone(), "".clone()) {
+        .Ok(t) => t,
+        .Err(_) => t_rec("".clone(), "".clone(), "".clone()),
+    }
+    let card = m4_card_json(got, true)
+    let rj = m4_registry_json(reg.clone())
+    assert rj.contains("\"tools\"")
+    assert rj.contains("\"active\"")
+    match m4_grants_cover(["a(\"x\")".clone()], ["a(\"x\")".clone()]) {
+        .Ok(_) => assert true,
+        .Err(_) => assert false,
+    }
+    match m4_grants_cover(["a(\"x\")".clone()], ["a(\"y\")".clone()]) {
+        .Ok(_) => assert false,
+        .Err(m) => assert m.contains("a(\"y\")"),
+    }
+    match m4_grants_cover(["fs.read(\"docs/**\")".clone()], ["fs.read(\"docs/a.txt\")".clone()]) {
+        .Ok(_) => assert true,
+        .Err(_) => assert false,
+    }
+}
+
+test "m4 unit: MCP tool list and reply builders" {
+    let r0 = m4_reg_empty()
+    let reg = match m4_reg_register(r0, t_rec("echo".clone(), "1.0.0".clone(), "fp-a".clone())) {
+        .Ok(r) => r,
+        .Err(_) => m4_reg_empty(),
+    }
+    let res = m4_mcp_tools_result(reg.clone())
+    let line = m4_mcp_result(JVal.JInt(1i64), res.clone())
+    assert line.contains("\"jsonrpc\":\"2.0\"")
+    assert line.contains("\"tools\"")
+    assert line.contains("\"echo\"")
+    assert line.contains("\"inputSchema\"")
+    assert line.contains("\"x-version\"")
+    let err = m4_mcp_error(JVal.JInt(2i64), -32601i64, "method not found".clone())
+    assert err.contains("-32601")
+    assert err.contains("method not found")
+    // Only the active version appears as an MCP tool.
+    let r2 = match m4_reg_register(reg.clone(), t_rec("echo".clone(), "2.0.0".clone(), "fp-b".clone())) {
+        .Ok(r) => r,
+        .Err(_) => reg.clone(),
+    }
+    let res2 = m4_mcp_result(JVal.JInt(3i64), m4_mcp_tools_result(r2))
+    assert res2.contains("\"1.0.0\"")
+    assert !res2.contains("\"2.0.0\"")
+}
+
+test "m4 unit: every M4 diagnostic code is mapped" {
+    assert m4_code_for_kind("InvalidInput".clone()) == "E_INPUT"
+    assert m4_code_for_kind("Denied".clone()) == "E_CAP"
+    assert m4_code_for_kind("PreconditionFailed".clone()) == "E_PRE"
+    assert m4_code_for_kind("PostconditionFailed".clone()) == "E_POST"
+    assert m4_code_for_kind("InvalidOutput".clone()) == "E_OUTPUT"
+    assert m4_code_for_kind("Timeout".clone()) == "E_TIMEOUT"
+    assert m4_code_for_kind("Crash".clone()) == "E_CRASH"
+    assert m4_code_for_kind("Other".clone()) == "E_TOOL"
+}
