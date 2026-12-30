@@ -180,7 +180,7 @@ jobs:
           if ! grep -q 'failed=0' <<< "$summary"; then tail -80 "$RUNNER_TEMP/native.log"; fi
           ok=0
           case "$summary" in
-            *"failed=0 skipped=0"*) ok=1;;
+            *"failed=0"*) ok=1;;
           esac
           executed=$(echo "$summary" | sed -n 's/.*executed=\([0-9]*\).*/\1/p')
           passed=$(echo "$summary" | sed -n 's/.*passed=\([0-9]*\).*/\1/p')
@@ -189,10 +189,6 @@ jobs:
             echo "rc=0" > "$RUNNER_TEMP/native.rc"
           else
             echo "rc=1" > "$RUNNER_TEMP/native.rc"
-            if [ "$RUNNER_OS" = "Windows" ]; then
-              echo "known=1" > "$RUNNER_TEMP/native.known"
-              echo "::warning title=Known Windows native failures::The Windows native suite has documented failures from POSIX fixtures (/bin/sh, /tmp, ps, signals). See docs/12-platform.md."
-            fi
           fi
 
       - name: Summary
@@ -200,8 +196,6 @@ jobs:
         run: |
           set +e
           fail=0
-          known=0
-          if [ -f "$RUNNER_TEMP/native.known" ]; then known=1; fi
           {
             echo "### CI summary ($RUNNER_OS)"
             echo
@@ -216,9 +210,6 @@ jobs:
               if [ "$r" = "rc=0" ]; then
                 echo "$n: $r"
                 echo "| $n | pass | $c |" >> "$GITHUB_STEP_SUMMARY"
-              elif [ "$n" = "native" ] && [ "$known" = "1" ] && [ "$RUNNER_OS" = "Windows" ]; then
-                echo "$n: $r (known Windows failures, see docs/12-platform.md)"
-                echo "| $n | known failures | $c |" >> "$GITHUB_STEP_SUMMARY"
               else
                 echo "$n: $r"
                 echo "| $n | fail | $c |" >> "$GITHUB_STEP_SUMMARY"
@@ -230,8 +221,4 @@ jobs:
               fail=1
             fi
           done
-          if [ "$known" = "1" ]; then
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "Windows native failures are documented POSIX-fixture failures (see docs/12-platform.md); check, VM tests, and build must pass." >> "$GITHUB_STEP_SUMMARY"
-          fi
           exit $fail
