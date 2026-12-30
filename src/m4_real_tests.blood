@@ -140,13 +140,14 @@ tool m4_slow(x: int) -> int
 test "m4 real: persistent worker reuse, crash replacement, and pipeline failures" {
     provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
         let base: Vec<str> = ["PATH=/usr/bin:/bin".clone(), "HOME=/tmp".clone()]
-        m4_sh("rm -rf /tmp/tempo-m4-workers /tmp/m4_pre_side.txt /tmp/m4_flaky_mark /tmp/m4_flaky_done".clone(), base.clone())
+        m4_sh("rm -f /tmp/m4_pre_side.txt /tmp/m4_flaky_mark /tmp/m4_flaky_done".clone(), base.clone())
         let path = "/tmp/m4_t_tool.tempo".clone()
         assert m4w(path.clone(), m4_tool_src())
         let prog = m4_load_prog(path.clone())
         let no_uses: Vec<str> = Vec.new()
         let rec_add = m4_mk_src(prog.clone(), path.clone(), "m4_add".clone(), no_uses.clone())
         assert rec_add.name == "m4_add"
+        m4_worker_cleanup(m4_worker_dir_for(rec_add.clone()))
 
         // Two calls on the same tool version reuse one persistent worker.
         let a1 = m4_pipeline_call(prog.clone(), rec_add.clone(), "{\"x\":41}".clone(), no_uses.clone(), 5000000000u64)
@@ -170,6 +171,7 @@ test "m4 real: persistent worker reuse, crash replacement, and pipeline failures
         // Missing grant fails before the worker starts (E_CAP): no pid file.
         let use_uses: Vec<str> = ["clock.now".clone()]
         let rec_use = m4_mk_src(prog.clone(), path.clone(), "m4_use".clone(), use_uses.clone())
+        m4_worker_cleanup(m4_worker_dir_for(rec_use.clone()))
         let denied = m4_pipeline_call(prog.clone(), rec_use.clone(), "{\"x\":1}".clone(), no_uses.clone(), 5000000000u64)
         assert !denied.ok
         assert denied.kind == "Denied"
@@ -179,6 +181,7 @@ test "m4 real: persistent worker reuse, crash replacement, and pipeline failures
         // Precondition failure happens before the body's side effect (E_PRE).
         let sh_uses: Vec<str> = ["process.spawn(\"/bin/sh\")".clone()]
         let rec_pre = m4_mk_src(prog.clone(), path.clone(), "m4_pre".clone(), sh_uses.clone())
+        m4_worker_cleanup(m4_worker_dir_for(rec_pre.clone()))
         let pre = m4_pipeline_call(prog.clone(), rec_pre.clone(), "{\"x\":0}".clone(), sh_uses.clone(), 5000000000u64)
         assert !pre.ok
         assert pre.kind == "PreconditionFailed"
@@ -191,6 +194,7 @@ test "m4 real: persistent worker reuse, crash replacement, and pipeline failures
 
         // Postcondition failure (E_POST).
         let rec_post = m4_mk_src(prog.clone(), path.clone(), "m4_post".clone(), no_uses.clone())
+        m4_worker_cleanup(m4_worker_dir_for(rec_post.clone()))
         let post = m4_pipeline_call(prog.clone(), rec_post.clone(), "{\"x\":1}".clone(), no_uses.clone(), 5000000000u64)
         assert !post.ok
         assert post.kind == "PostconditionFailed"
@@ -198,6 +202,7 @@ test "m4 real: persistent worker reuse, crash replacement, and pipeline failures
 
         // Crash: worker dies; the next call spawns a replacement worker (E_CRASH).
         let rec_flaky = m4_mk_src(prog.clone(), path.clone(), "m4_flaky".clone(), sh_uses.clone())
+        m4_worker_cleanup(m4_worker_dir_for(rec_flaky.clone()))
         let f1 = m4_pipeline_call(prog.clone(), rec_flaky.clone(), "{\"x\":1}".clone(), sh_uses.clone(), 5000000000u64)
         assert f1.ok
         let flaky_pid_path = join_path(m4_worker_dir_for(rec_flaky.clone()), "pid".clone())
@@ -216,6 +221,7 @@ test "m4 real: persistent worker reuse, crash replacement, and pipeline failures
         // Timeout kills the worker (E_TIMEOUT).
         let sleep_uses: Vec<str> = ["process.spawn(\"/bin/sleep\")".clone()]
         let rec_slow = m4_mk_src(prog.clone(), path.clone(), "m4_slow".clone(), sleep_uses.clone())
+        m4_worker_cleanup(m4_worker_dir_for(rec_slow.clone()))
         let slow = m4_pipeline_call(prog.clone(), rec_slow.clone(), "{\"x\":1}".clone(), sleep_uses.clone(), 300000000u64)
         assert !slow.ok
         assert slow.kind == "Timeout"
