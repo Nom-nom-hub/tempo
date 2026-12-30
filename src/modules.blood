@@ -1,0 +1,1073 @@
+namespace tempo
+
+// Tempo M2 module linker: resolves imports, checks module cycles and names,
+// and merges several modules into one checked Program. Every top-level name is
+// mangled to m<idx>__<name> so modules in one package cannot collide.
+
+pub struct ModImport {
+    pub alias: str
+    pub target: u64
+    pub names: Vec<(str, str)>
+}
+
+pub struct ModCtx {
+    pub decls: Vec<(str, str)>
+    pub imports: Vec<ModImport>
+}
+
+pub struct ModUnit {
+    pub path: str
+    pub prog: Program
+}
+
+pub struct ModLinkState {
+    pub files: Vec<(str, str)>
+    pub loaded_paths: Vec<str>
+    pub stack: Vec<str>
+    pub units: Vec<ModUnit>
+}
+
+pub fn mod_err(code: str, message: str, line: u64, col: u64) -> Raised {
+    Raised { code: code.clone(), message: message.clone(), line: line, col: col }
+}
+
+pub fn mod_file_src(files: Vec<(str, str)>, path: str) -> Option<str> {
+    let out: Option<str> = .None
+    let i = 0u64
+    while i < files.len() {
+        if files[i].0 == path {
+            out = .Some(files[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn mod_has_path(xs: Vec<str>, p: str) -> bool {
+    let found = false
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == p {
+            found = true
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn mod_index_path(xs: Vec<str>, p: str) -> Option<u64> {
+    let out: Option<u64> = .None
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == p {
+            out = .Some(i)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn mod_lookup(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    let i = 0u64
+    while i < pairs.len() {
+        if pairs[i].0 == key {
+            out = .Some(pairs[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn mod_must(pairs: Vec<(str, str)>, key: str) -> str fails { Raised } {
+    match mod_lookup(pairs, key.clone()) {
+        .Some(m) => m,
+        .None => fail mod_err("E_MODULE", "internal: missing declaration '${key}'", 1u64, 1u64),
+    }
+}
+
+pub fn mod_prefix_of(path: str) -> str {
+    if path.starts_with("dep:") {
+        let rest = path[4u64..path.len()].clone()
+        let parts = rest.split("/")
+        if parts.len() >= 2u64 {
+            return "dep:${parts[0u64]}"
+        }
+    }
+    ""
+}
+
+pub fn mod_rel_in_pkg(path: str) -> str {
+    let p = mod_prefix_of(path.clone())
+    if p == "" {
+        path.clone()
+    } else {
+        path[p.len() + 1u64..path.len()].clone()
+    }
+}
+
+pub fn mod_strip_tempo(path: str) -> str {
+    if path.len() >= 6u64 && path.ends_with(".tempo") {
+        path[0u64..path.len() - 6u64].clone()
+    } else {
+        path.clone()
+    }
+}
+
+pub fn mod_to_dots(path: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47u8 {
+            out.push(".")
+        } else {
+            out.push(path[i..i + 1u64].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn mod_implied_name(path: str) -> str {
+    let rel = mod_rel_in_pkg(path.clone())
+    let base = mod_strip_tempo(rel)
+    mod_to_dots(base)
+}
+
+pub fn mod_dep_name(path: str) -> str {
+    let p = mod_prefix_of(path.clone())
+    if p == "" {
+        "".clone()
+    } else {
+        p[4u64..p.len()].clone()
+    }
+}
+
+pub fn mod_import_rel(ipath: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < ipath.len() {
+        let b = ipath.byte(i)
+        if b == 46u8 {
+            out.push("/")
+        } else {
+            out.push(ipath[i..i + 1u64].clone())
+        }
+        i = i + 1u64
+    }
+    "${out}.tempo"
+}
+
+pub fn mod_exists(files: Vec<(str, str)>, p: str) -> bool {
+    match mod_file_src(files, p) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn mod_resolve(importer: str, ipath: str, files: Vec<(str, str)>) -> Option<str> {
+    let rel = mod_import_rel(ipath.clone())
+    let pref = mod_prefix_of(importer.clone())
+    if pref != "" {
+        let own = "${pref}/${rel}"
+        if mod_exists(files.clone(), own.clone()) {
+            return .Some(own)
+        }
+    }
+    if mod_exists(files.clone(), rel.clone()) {
+        return .Some(rel)
+    }
+    let parts = ipath.split(".")
+    if parts.len() >= 2u64 {
+        let first = parts[0u64].clone()
+        let rest = ""
+        let j = 1u64
+        while j < parts.len() {
+            if j > 1u64 {
+                rest.push(".")
+            }
+            rest.push(parts[j].clone())
+            j = j + 1u64
+        }
+        let cand = "dep:${first}/${mod_import_rel(rest)}"
+        if mod_exists(files.clone(), cand.clone()) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+pub fn mod_cycle_text(stack: Vec<str>, from: u64, path: str) -> str {
+    let out = ""
+    let i = from
+    while i < stack.len() {
+        out = "${out}${stack[i]} -> "
+        i = i + 1u64
+    }
+    "${out}${path}"
+}
+
+pub fn mod_load(mut st: ModLinkState, path: str) -> () fails { Raised } {
+    if mod_has_path(st.loaded_paths.clone(), path.clone()) {
+        return
+    }
+    match mod_index_path(st.stack.clone(), path.clone()) {
+        .Some(si) => {
+            let chain = mod_cycle_text(st.stack.clone(), si, path.clone())
+            fail mod_err("E_MODULE", "import cycle: ${chain}", 1u64, 1u64)
+        },
+        .None => {}
+    }
+    let src = match mod_file_src(st.files.clone(), path.clone()) {
+        .Some(s) => s,
+        .None => fail mod_err("E_MODULE", "module file '${path}' not found", 1u64, 1u64),
+    }
+    let prog = match parse(src.clone()) {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
+    if prog.module_name != "" {
+        let implied = mod_implied_name(path.clone())
+        let dep = mod_dep_name(path.clone())
+        let full = if dep == "" { implied.clone() } else { "${dep}.${implied}" }
+        if prog.module_name != implied && prog.module_name != full {
+            fail mod_err("E_MODULE", "module name '${prog.module_name}' does not match file '${path}' (expected '${implied}')", 1u64, 1u64)
+        }
+    }
+    st.stack.push(path.clone())
+    let i = 0u64
+    while i < prog.imports.len() {
+        let im = prog.imports[i].clone()
+        match mod_resolve(path.clone(), im.path.clone(), st.files.clone()) {
+            .None => {
+                fail mod_err("E_MODULE", "cannot resolve import '${im.path}' in '${path}'", im.line, im.col)
+            },
+            .Some(tp) => {
+                mod_load(mut st, tp)?
+            },
+        }
+        i = i + 1u64
+    }
+    let n = st.stack.len()
+    if n > 0u64 {
+        st.stack.truncate(n - 1u64)
+    }
+    st.loaded_paths.push(path.clone())
+    st.units.push(ModUnit { path: path.clone(), prog: prog })
+}
+
+// ---------------------------------------------------------------------------
+// AST rewriting
+// ---------------------------------------------------------------------------
+
+pub fn mod_rw_type_name(name: str, c: ModCtx, line: u64, col: u64) -> str fails { Raised } {
+    if name.contains(".") {
+        let parts = name.split(".")
+        let first = parts[0u64].clone()
+        let rest = ""
+        let j = 1u64
+        while j < parts.len() {
+            if j > 1u64 {
+                rest.push(".")
+            }
+            rest.push(parts[j].clone())
+            j = j + 1u64
+        }
+        let k = 0u64
+        while k < c.imports.len() {
+            let im = c.imports[k].clone()
+            if im.alias == first {
+                match mod_lookup(im.names.clone(), rest.clone()) {
+                    .Some(m) => return m,
+                    .None => fail mod_err("E_MODULE", "module '${first}' has no declaration '${rest}'", line, col),
+                }
+            }
+            k = k + 1u64
+        }
+        return name.clone()
+    }
+    match mod_lookup(c.decls.clone(), name.clone()) {
+        .Some(m) => m,
+        .None => name.clone(),
+    }
+}
+
+pub fn mod_rw_type(te: TypeExpr, c: ModCtx) -> TypeExpr fails { Raised } {
+    let te_o = te.clone()
+    match te_o {
+        .Named { name, args, line, col } => {
+            let a2: Vec<TypeExpr> = Vec.new()
+            let i = 0u64
+            while i < args.len() {
+                a2.push(mod_rw_type(args[i].clone(), c.clone())?)
+                i = i + 1u64
+            }
+            let n2 = mod_rw_type_name(name.clone(), c.clone(), line, col)?
+            TypeExpr.Named { name: n2, args: a2, line: line, col: col }
+        },
+        .Fn { params, ret, line, col } => {
+            let p2: Vec<TypeExpr> = Vec.new()
+            let i = 0u64
+            while i < params.len() {
+                p2.push(mod_rw_type(params[i].clone(), c.clone())?)
+                i = i + 1u64
+            }
+            let r2: Option<TypeExpr> = .None
+            match ret {
+                .Some(r) => {
+                    r2 = .Some(mod_rw_type(r, c.clone())?)
+                },
+                .None => {}
+            }
+            TypeExpr.Fn { params: p2, ret: r2, line: line, col: col }
+        },
+        .Record { fields, line, col } => {
+            let f2: Vec<(str, TypeExpr)> = Vec.new()
+            let i = 0u64
+            while i < fields.len() {
+                let f = fields[i].clone()
+                f2.push((f.0.clone(), mod_rw_type(f.1.clone(), c.clone())?))
+                i = i + 1u64
+            }
+            TypeExpr.Record { fields: f2, line: line, col: col }
+        },
+    }
+}
+
+pub fn mod_rw_test_pattern(tp: TestPattern, c: ModCtx) -> TestPattern fails { Raised } {
+    let tp_o = tp.clone()
+    match tp_o {
+        .Wild => TestPattern.Wild,
+        .Lit(l) => TestPattern.Lit(l),
+        .NoneT => TestPattern.NoneT,
+        .SomeT(inner) => TestPattern.SomeT(mod_rw_test_pattern(inner, c.clone())?),
+        .OkT(inner) => TestPattern.OkT(mod_rw_test_pattern(inner, c.clone())?),
+        .ErrT(inner) => TestPattern.ErrT(mod_rw_test_pattern(inner, c.clone())?),
+        .OrT(alts) => {
+            let out: Vec<TestPattern> = Vec.new()
+            let i = 0u64
+            while i < alts.len() {
+                out.push(mod_rw_test_pattern(alts[i].clone(), c.clone())?)
+                i = i + 1u64
+            }
+            TestPattern.OrT(out)
+        },
+        .IdentT(name) => {
+            match mod_lookup(c.decls.clone(), name.clone()) {
+                .Some(m) => TestPattern.IdentT(m),
+                .None => TestPattern.IdentT(name.clone()),
+            }
+        },
+        .CtorT { name, args } => {
+            let n2 = match mod_lookup(c.decls.clone(), name.clone()) {
+                .Some(m) => m,
+                .None => name.clone(),
+            }
+            let a2: Vec<TestPattern> = Vec.new()
+            let i = 0u64
+            while i < args.len() {
+                a2.push(mod_rw_test_pattern(args[i].clone(), c.clone())?)
+                i = i + 1u64
+            }
+            TestPattern.CtorT { name: n2, args: a2 }
+        },
+    }
+}
+
+pub fn mod_rw_pat(pat: Pattern, c: ModCtx) -> Pattern fails { Raised } {
+    let pat_o = pat.clone()
+    match pat_o {
+        .Wild { line, col } => Pattern.Wild { line: line, col: col },
+        .Ident { name, line, col } => Pattern.Ident { name: name, line: line, col: col },
+        .Lit { lit, line, col } => Pattern.Lit { lit: lit, line: line, col: col },
+        .NoneP { line, col } => Pattern.NoneP { line: line, col: col },
+        .SomeP { inner, line, col } => {
+            Pattern.SomeP { inner: mod_rw_pat(inner, c.clone())?, line: line, col: col }
+        },
+        .OkP { inner, line, col } => {
+            Pattern.OkP { inner: mod_rw_pat(inner, c.clone())?, line: line, col: col }
+        },
+        .ErrP { inner, line, col } => {
+            Pattern.ErrP { inner: mod_rw_pat(inner, c.clone())?, line: line, col: col }
+        },
+        .Ctor { name, args, fields, line, col } => {
+            let n2 = match mod_lookup(c.decls.clone(), name.clone()) {
+                .Some(m) => m,
+                .None => name.clone(),
+            }
+            let a2: Vec<Pattern> = Vec.new()
+            let i = 0u64
+            while i < args.len() {
+                a2.push(mod_rw_pat(args[i].clone(), c.clone())?)
+                i = i + 1u64
+            }
+            let f2: Vec<(str, Pattern)> = Vec.new()
+            let i = 0u64
+            while i < fields.len() {
+                let f = fields[i].clone()
+                f2.push((f.0.clone(), mod_rw_pat(f.1.clone(), c.clone())?))
+                i = i + 1u64
+            }
+            Pattern.Ctor { name: n2, args: a2, fields: f2, line: line, col: col }
+        },
+        .RecordP { name, fields, line, col } => {
+            let n2 = if name == "" {
+                "".clone()
+            } else {
+                mod_rw_type_name(name.clone(), c.clone(), line, col)?
+            }
+            let f2: Vec<(str, Pattern)> = Vec.new()
+            let i = 0u64
+            while i < fields.len() {
+                let f = fields[i].clone()
+                f2.push((f.0.clone(), mod_rw_pat(f.1.clone(), c.clone())?))
+                i = i + 1u64
+            }
+            Pattern.RecordP { name: n2, fields: f2, line: line, col: col }
+        },
+    }
+}
+
+pub fn mod_rw_place(pl: Place, c: ModCtx) -> Place fails { Raised } {
+    let pl_o = pl.clone()
+    match pl_o {
+        .Name { name, line, col } => Place.Name { name: name, line: line, col: col },
+        .Field { base, name, line, col } => {
+            Place.Field { base: mod_rw_place(base, c.clone())?, name: name, line: line, col: col }
+        },
+        .Index { base, index, line, col } => {
+            Place.Index { base: mod_rw_place(base, c.clone())?, index: mod_rw_expr(index, c.clone())?, line: line, col: col }
+        },
+    }
+}
+
+pub fn mod_rw_expr(e: Expr, c: ModCtx) -> Expr fails { Raised } {
+    let e_o = e.clone()
+    match e_o {
+        .UnitLit { line, col } => Expr.UnitLit { line: line, col: col },
+        .BoolLit { value, line, col } => Expr.BoolLit { value: value, line: line, col: col },
+        .IntLit { value, line, col } => Expr.IntLit { value: value, line: line, col: col },
+        .FloatLit { value, line, col } => Expr.FloatLit { value: value, line: line, col: col },
+        .DurLit { value, line, col } => Expr.DurLit { value: value, line: line, col: col },
+        .TextLit { value, line, col } => Expr.TextLit { value: value, line: line, col: col },
+        .NoneLit { line, col } => Expr.NoneLit { line: line, col: col },
+        .Ident { name, line, col } => {
+            match mod_lookup(c.decls.clone(), name.clone()) {
+                .Some(m) => Expr.Ident { name: m, line: line, col: col },
+                .None => Expr.Ident { name: name, line: line, col: col },
+            }
+        },
+        .Field { base, name, line, col } => {
+            match base.clone() {
+                .Ident { name: bname, line: bl, col: bc } => {
+                    let k = 0u64
+                    while k < c.imports.len() {
+                        let im = c.imports[k].clone()
+                        if im.alias == bname {
+                            match mod_lookup(im.names.clone(), name.clone()) {
+                                .Some(m) => return Expr.Ident { name: m, line: line, col: col },
+                                .None => fail mod_err("E_MODULE", "module '${bname}' has no declaration '${name}'", line, col),
+                            }
+                        }
+                        k = k + 1u64
+                    }
+                    let _ = bl
+                    let _ = bc
+                    Expr.Field { base: base.clone(), name: name, line: line, col: col }
+                },
+                other => {
+                    Expr.Field { base: mod_rw_expr(other, c.clone())?, name: name, line: line, col: col }
+                },
+            }
+        },
+        .Interp { parts, line, col } => {
+            let p2: Vec<Expr> = Vec.new()
+            let i = 0u64
+            while i < parts.len() {
+                p2.push(mod_rw_expr(parts[i].clone(), c.clone())?)
+                i = i + 1u64
+            }
+            Expr.Interp { parts: p2, line: line, col: col }
+        },
+        .ListLit { items, line, col } => {
+            let i2: Vec<Expr> = Vec.new()
+            let i = 0u64
+            while i < items.len() {
+                i2.push(mod_rw_expr(items[i].clone(), c.clone())?)
+                i = i + 1u64
+            }
+            Expr.ListLit { items: i2, line: line, col: col }
+        },
+        .RecordLit { name, fields, line, col } => {
+            let n2 = if name == "" {
+                "".clone()
+            } else {
+                mod_rw_type_name(name.clone(), c.clone(), line, col)?
+            }
+            let f2: Vec<(str, Expr)> = Vec.new()
+            let i = 0u64
+            while i < fields.len() {
+                let f = fields[i].clone()
+                f2.push((f.0.clone(), mod_rw_expr(f.1.clone(), c.clone())?))
+                i = i + 1u64
+            }
+            Expr.RecordLit { name: n2, fields: f2, line: line, col: col }
+        },
+        .Unary { op, expr, line, col } => {
+            Expr.Unary { op: op, expr: mod_rw_expr(expr, c.clone())?, line: line, col: col }
+        },
+        .Binary { op, left, right, line, col } => {
+            Expr.Binary { op: op, left: mod_rw_expr(left, c.clone())?, right: mod_rw_expr(right, c.clone())?, line: line, col: col }
+        },
+        .Fallback { left, right, line, col } => {
+            Expr.Fallback { left: mod_rw_expr(left, c.clone())?, right: mod_rw_expr(right, c.clone())?, line: line, col: col }
+        },
+        .Is { value, pattern, line, col } => {
+            Expr.Is { value: mod_rw_expr(value, c.clone())?, pattern: mod_rw_test_pattern(pattern, c.clone())?, line: line, col: col }
+        },
+        .Try { expr, line, col } => {
+            Expr.Try { expr: mod_rw_expr(expr, c.clone())?, line: line, col: col }
+        },
+        .Call { callee, type_args, args, line, col } => {
+            let cal2 = mod_rw_expr(callee, c.clone())?
+            let ta2: Vec<TypeExpr> = Vec.new()
+            let i = 0u64
+            while i < type_args.len() {
+                ta2.push(mod_rw_type(type_args[i].clone(), c.clone())?)
+                i = i + 1u64
+            }
+            let a2: Vec<Arg> = Vec.new()
+            let i = 0u64
+            while i < args.len() {
+                let a = args[i].clone()
+                a2.push(Arg { name: a.name, value: mod_rw_expr(a.value, c.clone())?, line: a.line, col: a.col })
+                i = i + 1u64
+            }
+            Expr.Call { callee: cal2, type_args: ta2, args: a2, line: line, col: col }
+        },
+        .Index { base, index, line, col } => {
+            Expr.Index { base: mod_rw_expr(base, c.clone())?, index: mod_rw_expr(index, c.clone())?, line: line, col: col }
+        },
+        .If { cond, yes, no, line, col } => {
+            let c2 = mod_rw_expr(cond, c.clone())?
+            let y2 = mod_rw_stmts(yes, c.clone())?
+            let n2: Option<ElseBranch> = .None
+            match no {
+                .Some(br) => match br {
+                    .Block(bs) => {
+                        n2 = .Some(ElseBranch.Block(mod_rw_stmts(bs, c.clone())?))
+                    },
+                    .If(ie) => {
+                        n2 = .Some(ElseBranch.If(mod_rw_expr(ie, c.clone())?))
+                    },
+                },
+                .None => {}
+            }
+            Expr.If { cond: c2, yes: y2, no: n2, line: line, col: col }
+        },
+        .When { subject, arms, line, col } => {
+            let s2 = mod_rw_expr(subject, c.clone())?
+            let a2: Vec<Arm> = Vec.new()
+            let i = 0u64
+            while i < arms.len() {
+                let a = arms[i].clone()
+                let g2: Option<Expr> = .None
+                match a.guard {
+                    .Some(g) => {
+                        g2 = .Some(mod_rw_expr(g, c.clone())?)
+                    },
+                    .None => {}
+                }
+                a2.push(Arm { pat: mod_rw_pat(a.pat, c.clone())?, guard: g2, body: mod_rw_expr(a.body, c.clone())?, line: a.line, col: a.col })
+                i = i + 1u64
+            }
+            Expr.When { subject: s2, arms: a2, line: line, col: col }
+        },
+        .Parallel { limit, arms, line, col } => {
+            let l2: Option<Expr> = .None
+            match limit {
+                .Some(l) => {
+                    l2 = .Some(mod_rw_expr(l, c.clone())?)
+                },
+                .None => {}
+            }
+            let a2: Vec<(str, Expr)> = Vec.new()
+            let i = 0u64
+            while i < arms.len() {
+                let a = arms[i].clone()
+                a2.push((a.0.clone(), mod_rw_expr(a.1.clone(), c.clone())?))
+                i = i + 1u64
+            }
+            Expr.Parallel { limit: l2, arms: a2, line: line, col: col }
+        },
+        .All { arms, line, col } => {
+            let a2: Vec<(str, Expr)> = Vec.new()
+            let i = 0u64
+            while i < arms.len() {
+                let a = arms[i].clone()
+                a2.push((a.0.clone(), mod_rw_expr(a.1.clone(), c.clone())?))
+                i = i + 1u64
+            }
+            Expr.All { arms: a2, line: line, col: col }
+        },
+        .Race { arms, line, col } => {
+            let a2: Vec<(Option<str>, Expr)> = Vec.new()
+            let i = 0u64
+            while i < arms.len() {
+                let a = arms[i].clone()
+                a2.push((a.0, mod_rw_expr(a.1, c.clone())?))
+                i = i + 1u64
+            }
+            Expr.Race { arms: a2, line: line, col: col }
+        },
+        .Sequence { body, line, col } => {
+            Expr.Sequence { body: mod_rw_stmts(body, c.clone())?, line: line, col: col }
+        },
+        .Timeout { dur, body, line, col } => {
+            let d2 = mod_rw_expr(dur, c.clone())?
+            Expr.Timeout { dur: d2, body: mod_rw_stmts(body, c.clone())?, line: line, col: col }
+        },
+        .Verified { body, line, col } => {
+            Expr.Verified { body: mod_rw_stmts(body, c.clone())?, line: line, col: col }
+        },
+        .Spawn { expr, line, col } => {
+            Expr.Spawn { expr: mod_rw_expr(expr, c.clone())?, line: line, col: col }
+        },
+        .Cancel { expr, line, col } => {
+            Expr.Cancel { expr: mod_rw_expr(expr, c.clone())?, line: line, col: col }
+        },
+        .Await { expr, line, col } => {
+            Expr.Await { expr: mod_rw_expr(expr, c.clone())?, line: line, col: col }
+        },
+        .With { layer, body, line, col } => {
+            let l2 = mod_rw_expr(layer, c.clone())?
+            Expr.With { layer: l2, body: mod_rw_stmts(body, c.clone())?, line: line, col: col }
+        },
+        .Block { body, line, col } => {
+            Expr.Block { body: mod_rw_stmts(body, c.clone())?, line: line, col: col }
+        },
+    }
+}
+
+pub fn mod_rw_verify_else(ve: VerifyElse, c: ModCtx) -> VerifyElse fails { Raised } {
+    let ve_o = ve.clone()
+    match ve_o {
+        .NoneE => VerifyElse.NoneE,
+        .RaiseE { value } => VerifyElse.RaiseE { value: mod_rw_expr(value, c.clone())? },
+        .BlockE { body } => VerifyElse.BlockE { body: mod_rw_stmts(body, c.clone())? },
+    }
+}
+
+pub fn mod_rw_stmt(st: Stmt, c: ModCtx) -> Stmt fails { Raised } {
+    let st_o = st.clone()
+    match st_o {
+        .Let { pat, ty, value, line, col } => {
+            let p2 = mod_rw_pat(pat, c.clone())?
+            let t2: Option<TypeExpr> = .None
+            match ty.clone() {
+                .Some(t) => {
+                    t2 = .Some(mod_rw_type(t, c.clone())?)
+                },
+                .None => {}
+            }
+            Stmt.Let { pat: p2, ty: t2, value: mod_rw_expr(value, c.clone())?, line: line, col: col }
+        },
+        .Assign { target, op, value, line, col } => {
+            Stmt.Assign { target: mod_rw_place(target, c.clone())?, op: op, value: mod_rw_expr(value, c.clone())?, line: line, col: col }
+        },
+        .Return { value, line, col } => {
+            let v2: Option<Expr> = .None
+            match value.clone() {
+                .Some(v) => {
+                    v2 = .Some(mod_rw_expr(v, c.clone())?)
+                },
+                .None => {}
+            }
+            Stmt.Return { value: v2, line: line, col: col }
+        },
+        .Raise { value, line, col } => {
+            Stmt.Raise { value: mod_rw_expr(value, c.clone())?, line: line, col: col }
+        },
+        .Verify { cond, otherwise, line, col } => {
+            Stmt.Verify { cond: mod_rw_expr(cond, c.clone())?, otherwise: mod_rw_verify_else(otherwise, c.clone())?, line: line, col: col }
+        },
+        .For { pat, iter, body, line, col } => {
+            Stmt.For { pat: mod_rw_pat(pat, c.clone())?, iter: mod_rw_expr(iter, c.clone())?, body: mod_rw_stmts(body, c.clone())?, line: line, col: col }
+        },
+        .While { cond, body, line, col } => {
+            Stmt.While { cond: mod_rw_expr(cond, c.clone())?, body: mod_rw_stmts(body, c.clone())?, line: line, col: col }
+        },
+        .Break { line, col } => Stmt.Break { line: line, col: col },
+        .Continue { line, col } => Stmt.Continue { line: line, col: col },
+        .ExprStmt { expr, line, col } => {
+            Stmt.ExprStmt { expr: mod_rw_expr(expr, c.clone())?, line: line, col: col }
+        },
+    }
+}
+
+pub fn mod_rw_stmts(stmts: Vec<Stmt>, c: ModCtx) -> Vec<Stmt> fails { Raised } {
+    let out: Vec<Stmt> = Vec.new()
+    let i = 0u64
+    while i < stmts.len() {
+        out.push(mod_rw_stmt(stmts[i].clone(), c.clone())?)
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn mod_rw_fn(d: FnDecl, c: ModCtx) -> FnDecl fails { Raised } {
+    let params: Vec<Param> = Vec.new()
+    let i = 0u64
+    while i < d.params.len() {
+        let p = d.params[i].clone()
+        let def: Option<Expr> = .None
+        match p.default.clone() {
+            .Some(de) => {
+                def = .Some(mod_rw_expr(de, c.clone())?)
+            },
+            .None => {}
+        }
+        params.push(Param { name: p.name.clone(), ty: mod_rw_type(p.ty.clone(), c.clone())?, default: def, line: p.line, col: p.col })
+        i = i + 1u64
+    }
+    let ret: Option<TypeExpr> = .None
+    match d.ret.clone() {
+        .Some(r) => {
+            ret = .Some(mod_rw_type(r, c.clone())?)
+        },
+        .None => {}
+    }
+    let raises: Option<TypeExpr> = .None
+    match d.raises.clone() {
+        .Some(r) => {
+            raises = .Some(mod_rw_type(r, c.clone())?)
+        },
+        .None => {}
+    }
+    let reqs: Vec<Expr> = Vec.new()
+    let i = 0u64
+    while i < d.reqs.len() {
+        reqs.push(mod_rw_expr(d.reqs[i].clone(), c.clone())?)
+        i = i + 1u64
+    }
+    let ens: Vec<Expr> = Vec.new()
+    let i = 0u64
+    while i < d.ens.len() {
+        ens.push(mod_rw_expr(d.ens[i].clone(), c.clone())?)
+        i = i + 1u64
+    }
+    let body = mod_rw_stmts(d.body.clone(), c.clone())?
+    FnDecl {
+        name: d.name.clone(),
+        kind: d.kind.clone(),
+        type_params: d.type_params.clone(),
+        params: params,
+        ret: ret,
+        uses: d.uses.clone(),
+        raises: raises,
+        raises_never: d.raises_never,
+        reqs: reqs,
+        ens: ens,
+        purpose: d.purpose.clone(),
+        version: d.version.clone(),
+        body: body,
+        line: d.line,
+        col: d.col,
+    }
+}
+
+pub fn mod_rw_prog(prog: Program, c: ModCtx) -> Program fails { Raised } {
+    let fns: Vec<FnDecl> = Vec.new()
+    let i = 0u64
+    while i < prog.fns.len() {
+        fns.push(mod_rw_fn(prog.fns[i].clone(), c.clone())?)
+        i = i + 1u64
+    }
+    let records: Vec<RecordDecl> = Vec.new()
+    let i = 0u64
+    while i < prog.records.len() {
+        let r = prog.records[i].clone()
+        let fields: Vec<FieldDecl> = Vec.new()
+        let j = 0u64
+        while j < r.fields.len() {
+            let f = r.fields[j].clone()
+            let def: Option<Expr> = .None
+            match f.default.clone() {
+                .Some(de) => {
+                    def = .Some(mod_rw_expr(de, c.clone())?)
+                },
+                .None => {}
+            }
+            fields.push(FieldDecl { name: f.name.clone(), ty: mod_rw_type(f.ty.clone(), c.clone())?, default: def, line: f.line, col: f.col })
+            j = j + 1u64
+        }
+        records.push(RecordDecl { name: r.name.clone(), type_params: r.type_params.clone(), fields: fields, line: r.line, col: r.col })
+        i = i + 1u64
+    }
+    let enums: Vec<EnumDecl> = Vec.new()
+    let i = 0u64
+    while i < prog.enums.len() {
+        let en = prog.enums[i].clone()
+        let cases: Vec<CaseDecl> = Vec.new()
+        let j = 0u64
+        while j < en.cases.len() {
+            let cd = en.cases[j].clone()
+            let pos: Vec<TypeExpr> = Vec.new()
+            let k = 0u64
+            while k < cd.positional.len() {
+                pos.push(mod_rw_type(cd.positional[k].clone(), c.clone())?)
+                k = k + 1u64
+            }
+            let named: Vec<(str, TypeExpr)> = Vec.new()
+            let k = 0u64
+            while k < cd.named.len() {
+                let nf = cd.named[k].clone()
+                named.push((nf.0.clone(), mod_rw_type(nf.1.clone(), c.clone())?))
+                k = k + 1u64
+            }
+            cases.push(CaseDecl { name: cd.name.clone(), positional: pos, named: named, line: cd.line, col: cd.col })
+            j = j + 1u64
+        }
+        enums.push(EnumDecl { name: en.name.clone(), type_params: en.type_params.clone(), cases: cases, line: en.line, col: en.col })
+        i = i + 1u64
+    }
+    let aliases: Vec<AliasDecl> = Vec.new()
+    let i = 0u64
+    while i < prog.aliases.len() {
+        let al = prog.aliases[i].clone()
+        aliases.push(AliasDecl { name: al.name.clone(), ty: mod_rw_type(al.ty.clone(), c.clone())?, line: al.line, col: al.col })
+        i = i + 1u64
+    }
+    let consts: Vec<ConstDecl> = Vec.new()
+    let i = 0u64
+    while i < prog.consts.len() {
+        let cd = prog.consts[i].clone()
+        consts.push(ConstDecl { name: cd.name.clone(), ty: mod_rw_type(cd.ty.clone(), c.clone())?, value: mod_rw_expr(cd.value.clone(), c.clone())?, line: cd.line, col: cd.col })
+        i = i + 1u64
+    }
+    let tests: Vec<TestDecl> = Vec.new()
+    let i = 0u64
+    while i < prog.tests.len() {
+        let t = prog.tests[i].clone()
+        let tgt: Option<str> = .None
+        match t.target.clone() {
+            .Some(tn) => {
+                match mod_lookup(c.decls.clone(), tn.clone()) {
+                    .Some(m) => {
+                        tgt = .Some(m)
+                    },
+                    .None => {
+                        tgt = .Some(tn)
+                    },
+                }
+            },
+            .None => {}
+        }
+        tests.push(TestDecl { target: tgt, name: t.name.clone(), body: mod_rw_stmts(t.body.clone(), c.clone())?, line: t.line, col: t.col })
+        i = i + 1u64
+    }
+    let stmts = mod_rw_stmts(prog.stmts.clone(), c.clone())?
+    Program {
+        module_name: prog.module_name.clone(),
+        imports: Vec.new(),
+        fns: fns,
+        records: records,
+        enums: enums,
+        aliases: aliases,
+        consts: consts,
+        tests: tests,
+        stmts: stmts,
+    }
+}
+
+pub fn mod_decl_map(u: ModUnit, idx: u64) -> Vec<(str, str)> {
+    let d: Vec<(str, str)> = Vec.new()
+    let p = "m${idx}__"
+    let i = 0u64
+    while i < u.prog.fns.len() {
+        let nm = u.prog.fns[i].name.clone()
+        d.push((nm.clone(), "${p}${nm}"))
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < u.prog.records.len() {
+        let nm = u.prog.records[i].name.clone()
+        d.push((nm.clone(), "${p}${nm}"))
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < u.prog.enums.len() {
+        let en = u.prog.enums[i].clone()
+        d.push((en.name.clone(), "${p}${en.name}"))
+        let j = 0u64
+        while j < en.cases.len() {
+            let cn = en.cases[j].name.clone()
+            d.push((cn.clone(), "${p}${cn}"))
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < u.prog.aliases.len() {
+        let nm = u.prog.aliases[i].name.clone()
+        d.push((nm.clone(), "${p}${nm}"))
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < u.prog.consts.len() {
+        let nm = u.prog.consts[i].name.clone()
+        d.push((nm.clone(), "${p}${nm}"))
+        i = i + 1u64
+    }
+    d
+}
+
+pub fn mod_find_unit(units: Vec<ModUnit>, path: str) -> Option<u64> {
+    let out: Option<u64> = .None
+    let i = 0u64
+    while i < units.len() {
+        if units[i].path == path {
+            out = .Some(i)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn mod_link_inner(entry: str, files: Vec<(str, str)>) -> Program fails { Raised } {
+    let st = ModLinkState {
+        files: files.clone(),
+        loaded_paths: Vec.new(),
+        stack: Vec.new(),
+        units: Vec.new(),
+    }
+    mod_load(mut st, entry.clone())?
+    let units = st.units.clone()
+    let n = units.len()
+    if n == 1u64 {
+        let only = units[0u64].prog.clone()
+        if only.imports.len() == 0u64 {
+            let mn = if only.module_name == "" { "main" } else { only.module_name.clone() }
+            return Program {
+                module_name: mn,
+                imports: Vec.new(),
+                fns: only.fns.clone(),
+                records: only.records.clone(),
+                enums: only.enums.clone(),
+                aliases: only.aliases.clone(),
+                consts: only.consts.clone(),
+                tests: only.tests.clone(),
+                stmts: only.stmts.clone(),
+            }
+        }
+    }
+    let maps: Vec<Vec<(str, str)>> = Vec.new()
+    let i = 0u64
+    while i < n {
+        maps.push(mod_decl_map(units[i].clone(), i))
+        i = i + 1u64
+    }
+    let out_fns: Vec<FnDecl> = Vec.new()
+    let out_records: Vec<RecordDecl> = Vec.new()
+    let out_enums: Vec<EnumDecl> = Vec.new()
+    let out_aliases: Vec<AliasDecl> = Vec.new()
+    let out_consts: Vec<ConstDecl> = Vec.new()
+    let out_tests: Vec<TestDecl> = Vec.new()
+    let out_stmts: Vec<Stmt> = Vec.new()
+    let ui = 0u64
+    while ui < n {
+        let u = units[ui].clone()
+        let imps: Vec<ModImport> = Vec.new()
+        let ii = 0u64
+        while ii < u.prog.imports.len() {
+            let im = u.prog.imports[ii].clone()
+            match mod_resolve(u.path.clone(), im.path.clone(), files.clone()) {
+                .Some(tp) => match mod_find_unit(units.clone(), tp) {
+                    .Some(tidx) => {
+                        imps.push(ModImport { alias: im.alias.clone(), target: tidx, names: maps[tidx].clone() })
+                    },
+                    .None => {
+                        fail mod_err("E_MODULE", "cannot resolve import '${im.path}'", im.line, im.col)
+                    },
+                },
+                .None => {
+                    fail mod_err("E_MODULE", "cannot resolve import '${im.path}'", im.line, im.col)
+                },
+            }
+            ii = ii + 1u64
+        }
+        let ctx = ModCtx { decls: maps[ui].clone(), imports: imps }
+        let rp = mod_rw_prog(u.prog.clone(), ctx.clone())?
+        let j = 0u64
+        while j < rp.fns.len() {
+            let f = rp.fns[j].clone()
+            f.name = mod_must(ctx.decls.clone(), f.name.clone())?
+            out_fns.push(f)
+            j = j + 1u64
+        }
+        let j = 0u64
+        while j < rp.records.len() {
+            let r = rp.records[j].clone()
+            r.name = mod_must(ctx.decls.clone(), r.name.clone())?
+            out_records.push(r)
+            j = j + 1u64
+        }
+        let j = 0u64
+        while j < rp.enums.len() {
+            let en = rp.enums[j].clone()
+            en.name = mod_must(ctx.decls.clone(), en.name.clone())?
+            let cs: Vec<CaseDecl> = Vec.new()
+            let k = 0u64
+            while k < en.cases.len() {
+                let cd = en.cases[k].clone()
+                cd.name = mod_must(ctx.decls.clone(), cd.name.clone())?
+                cs.push(cd)
+                k = k + 1u64
+            }
+            en.cases = cs
+            out_enums.push(en)
+            j = j + 1u64
+        }
+        let j = 0u64
+        while j < rp.aliases.len() {
+            let al = rp.aliases[j].clone()
+            al.name = mod_must(ctx.decls.clone(), al.name.clone())?
+            out_aliases.push(al)
+            j = j + 1u64
+        }
+        let j = 0u64
+        while j < rp.consts.len() {
+            let cd = rp.consts[j].clone()
+            cd.name = mod_must(ctx.decls.clone(), cd.name.clone())?
+            out_consts.push(cd)
+            j = j + 1u64
+        }
+        let j = 0u64
+        while j < rp.tests.len() {
+            out_tests.push(rp.tests[j].clone())
+            j = j + 1u64
+        }
+        let j = 0u64
+        while j < rp.stmts.len() {
+            out_stmts.push(rp.stmts[j].clone())
+            j = j + 1u64
+        }
+        ui = ui + 1u64
+    }
+    Program {
+        module_name: "main",
+        imports: Vec.new(),
+        fns: out_fns,
+        records: out_records,
+        enums: out_enums,
+        aliases: out_aliases,
+        consts: out_consts,
+        tests: out_tests,
+        stmts: out_stmts,
+    }
+}
+
+pub fn mod_link_files(entry: str, files: Vec<(str, str)>) -> Result<Program, Raised> {
+    try mod_link_inner(entry, files)
+}
