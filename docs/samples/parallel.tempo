@@ -1,0 +1,43 @@
+# Tempo example: one workflow using race, timeout, parallel, all, and sequence.
+
+workflow triage(ticket: Ticket) -> Report
+    uses net.get("api.github.com"), fs.read("docs/**"),
+         memory.read("team.owners"), memory.write("team.triage")
+    raises Failure
+{
+    # `race`: both arms start; the first to finish wins; the other is cancelled and joined.
+    let owner = race {
+        primary: timeout(2s) { directory.lookup(ticket.repo, ticket.component) },
+        cached: timeout(500ms) { team_owners.get(ticket.component) },
+    }?
+
+    # `parallel`: independent arms start at once (at most 4 running here).
+    # Each field of `evidence` is its own Outcome; a failure stays local to its arm.
+    let evidence = parallel(limit: 4) {
+        docs: search_docs(ticket.text, allow: "docs/**"),
+        logs: timeout(8s) { logs.fetch(ticket.id, lines: 200) },
+        history: similar_tickets(ticket.text, limit: 5),
+    }
+
+    # `all`: fail-fast. The first failure cancels the other arm and is raised here.
+    # Inside an `all` arm, `evidence.docs?` unwraps the Outcome or raises into that arm.
+    let bundle = all {
+        summary: summarize(
+            ticket,
+            docs: evidence.docs?,
+            logs: evidence.logs?,
+            history: evidence.history?,
+        ),
+        owner: complete_owner(owner, ticket.repo),
+    }
+
+    verify bundle.owner.team != "" else raise Unverified("no owner for ${ticket.component}")
+
+    # `sequence`: ordered, traced steps; `?` stops the sequence at the first failure.
+    let report = sequence {
+        let draft = compose(ticket, summary: bundle.summary, owner: bundle.owner)?
+        team_triage.put(ticket.id, draft)?
+        draft
+    }?
+    report
+}

@@ -1,0 +1,801 @@
+namespace tempo
+
+// Language tests for the Tempo M1 implementation: lexer, parser, checker,
+// evaluator, contracts, reports, and the parallel combinators.
+// Run with: cd src && blood test --engine vm
+
+priv fn run_src(src: str) -> RunReport needs { std.tasks.Tasks } {
+    match parse(src.clone()) {
+        .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col },
+        .Ok(p) => match check(p) {
+            .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col },
+            .Ok(cp) => run_program(cp),
+        },
+    }
+}
+
+priv fn ec(src: str) -> str {
+    match parse(src.clone()) {
+        .Err(e) => "${e.code} ${e.message}",
+        .Ok(p) => match check(p) {
+            .Err(e) => "${e.code} ${e.message}",
+            .Ok(_) => "ok",
+        },
+    }
+}
+
+priv fn ec_code(src: str) -> str {
+    match parse(src.clone()) {
+        .Err(e) => e.code,
+        .Ok(p) => match check(p) {
+            .Err(e) => e.code,
+            .Ok(_) => "ok",
+        },
+    }
+}
+
+priv fn timed(src: str) -> (RunReport, u64) needs { std.tasks.Tasks } {
+    let t0 = std.tasks.fiber_now()
+    let r = run_src(src)
+    let t1 = std.tasks.fiber_now()
+    (r, t1 - t0)
+}
+
+// ---------------------------------------------------------------------------
+// Lexer and parser
+// ---------------------------------------------------------------------------
+
+test "lexer: numbers, durations, strings, comments" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let q = "\""
+        let hash = "#"
+        let raw_line = "print(r#${q}a\\nb $${x}${q}${hash})\n"
+        let src = "# comment\n## doc comment\nprint(0x1F)\nprint(0b1010)\nprint(0o755)\nprint(1_000)\nprint(250ms)\nprint(2s + 500ms)\nprint(1m + 30s)\nprint(1h)\nprint(7d)\nprint(500us)\nprint(250ns)\n${raw_line}print(\"q\\\"w\")\nprint(\"dollar: \\$$x\")\nprint(\"sum $${1 + 2}\")\n"
+        let r = run_src(src)
+        assert r.error == ""
+        let expected = "31\n10\n493\n1000\n250ms\n2500ms\n90s\n1h\n7d\n500us\n250ns\na\\nb $${x}\nq\"w\ndollar: $$x\nsum 3\n"
+        assert concat_lines(r.output) == expected
+    }
+}
+
+test "parser: rejects M2+ declarations and bad syntax" {
+    let codes = ""
+    codes = "${codes}${ec_code("module a.b\n")},"
+    codes = "${codes}${ec_code("import a.b\n")},"
+    codes = "${codes}${ec_code("agent a\n    purpose \"x\"\n{\n}\n")},"
+    codes = "${codes}${ec_code("memory m\n    kind kv of int keyed by text\n")},"
+    codes = "${codes}${ec_code("session memory s\n    scope run\n")},"
+    codes = "${codes}${ec_code("revise f {\n}\n")},"
+    codes = "${codes}${ec_code("task t() {\n    1\n}\n")},"
+    codes = "${codes}${ec_code("print(true && false)\n")},"
+    codes = "${codes}${ec_code("print(\"abc)\n")},"
+    codes = "${codes}${ec_code("fn f( {\n")},"
+    codes = "${codes}${ec_code("let x = \n")}"
+    let expected = "E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_LEX,E_LEX,E_PARSE,E_PARSE"
+    assert codes == expected
+}
+
+test "parser: tool metadata and clauses are recorded" {
+    let src = "tool double(n: int) -> int\n    version 1.0.0\n    purpose \"Double a number.\"\n    uses clock.now\n    raises ToolError\n    requires n >= 0\n    ensures result >= 0\n{\n    n * 2\n}\n"
+    let report = provide { std.tasks.Tasks.Deterministic } { run_src(src) }
+    assert report.ok
+    match parse(src) {
+        .Ok(prog) => {
+            assert prog.fns.len() == 1u64
+            assert prog.fns[0].kind == "tool"
+            assert prog.fns[0].name == "double"
+            assert prog.fns[0].version == "1.0.0"
+            assert prog.fns[0].purpose == "Double a number."
+            assert prog.fns[0].uses.len() == 1u64
+            assert prog.fns[0].uses[0u64].contains("clock")
+            assert prog.fns[0].reqs.len() == 1u64
+            assert prog.fns[0].ens.len() == 1u64
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parser: comments, pub, workflow, anonymous records, semicolons" {
+    let src = "pub fn one() -> int { 1 }\nworkflow flow(x: int) -> int raises Failure {\n    let row = { a: x, b: \"t\" }\n    row.a\n}\nlet r = { a: one(), b: \"x\" }\nprint(r.a); print(r.b)\n"
+    let r = provide { std.tasks.Tasks.Deterministic } { run_src(src) }
+    assert r.ok
+    assert concat_lines(r.output) == "1\nx\n"
+}
+
+// ---------------------------------------------------------------------------
+// Type checker
+// ---------------------------------------------------------------------------
+
+test "checker: accepts a program that uses every M1 feature" {
+    let src = r#"record Point { x: int, y: int, label: text = "p" }
+enum Shape {
+    Dot
+    Circle(radius: int)
+    Rect { w: int, h: int }
+}
+type Name = text
+const ORIGIN: Point = Point { x: 0, y: 0 }
+fn area(s: Shape) -> int {
+    when s {
+        Dot => 0,
+        Circle(r) => 3 * r * r,
+        Rect { w, h } => w * h,
+    }
+}
+fn maybe_area(s: Shape) -> maybe<int> {
+    some(area(s))
+}
+fn pick(n: int) -> Outcome<int, Failure> {
+    if n < 0 { return err(ToolError("negative")) }
+    ok(n)
+}
+let p: Point = Point { x: 1, y: 2 }
+let name: Name = "shape"
+let m: map<text, int> = map()
+m.put("a", 1)
+let xs: list<int> = [1, 2, 3]
+let o: Outcome<int> = pick(2)
+print(area(Rect { w: 2, h: 3 }))
+print(pick(-1) ?? -1)
+print(maybe_area(Dot) ?? -1)
+print(o ?? -1)
+print(name)
+print(p.x + ORIGIN.x)
+"#;
+    let r = provide { std.tasks.Tasks.Deterministic } { run_src(src) }
+    assert r.ok
+    assert concat_lines(r.output) == "6\n-1\n0\n2\nshape\n1\n"
+}
+
+test "checker: error codes for bad programs" {
+    let codes = ""
+    codes = "${codes}${ec_code("let x: int = \"s\"\nprint(x)\n")},"
+    codes = "${codes}${ec_code("print(nope)\n")},"
+    codes = "${codes}${ec_code("fn f(a: int) -> int { a }\nprint(f(1, 2))\n")},"
+    codes = "${codes}${ec_code("record Report { a: int }\n")},"
+    codes = "${codes}${ec_code("enum Color {\n    Red\n    Blue\n}\nfn f(c: Color) -> int {\n    when c {\n        Red => 1\n    }\n}\n")},"
+    codes = "${codes}${ec_code("let x = 1\nx = \"s\"\n")},"
+    codes = "${codes}${ec_code("record P { x: int }\nlet p = P { x: 1 }\nprint(p.y)\n")},"
+    codes = "${codes}${ec_code("fn id<T>(x: T) -> T { x }\n")},"
+    codes = "${codes}${ec_code("let t = spawn 1\n")},"
+    codes = "${codes}${ec_code("fn f() {\n    let x = await 1\n}\n")},"
+    codes = "${codes}${ec_code("const A: int = B\nconst B: int = 1\nprint(A)\n")},"
+    codes = "${codes}${ec_code("for i in 5 {\n    print(i)\n}\n")},"
+    codes = "${codes}${ec_code("break\n")},"
+    codes = "${codes}${ec_code("fn f() -> int {\n    verify true else {\n        let y = 1\n    }\n    1\n}\n")},"
+    codes = "${codes}${ec_code("let o: Outcome<int, MyError> = ok(1)\n")}"
+    let expected = "E_TYPE,E_NAME,E_ARITY,E_NAME,E_TYPE,E_TYPE,E_TYPE,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_NAME,E_TYPE,E_TYPE,E_TYPE,E_TYPE"
+    assert codes == expected
+}
+
+test "checker: constants see only earlier constants" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let bad = ec_code("const A: int = B\nconst B: int = 1\nprint(A)\n")
+        assert bad == "E_NAME"
+        let r = run_src("const B: int = 1\nconst A: int = B + 1\nprint(A)\n")
+        assert r.ok
+        assert concat_lines(r.output) == "2\n"
+        let r2 = run_src("record Box { n: int = LIMIT }\nconst LIMIT: int = 4\nprint(Box {}.n)\n")
+        assert r2.ok
+        assert concat_lines(r2.output) == "4\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluator: values, arithmetic, text, collections
+// ---------------------------------------------------------------------------
+
+test "eval: checked arithmetic and short-circuit logic" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let r = run_src("print(2 + 3 * 4 - 6 / 2)\nprint(7 / -2)\nprint(7 % -3)\nprint(-(3))\nprint(true or false and false)\nprint(not false)\nprint(1 < 2 and 2 <= 2)\nprint(3 != 4)\nprint(1.5 * 2.0)\nfn boom() -> bool { raise \"no\" }\nprint(false and boom())\nprint(true or boom())\n")
+        assert r.ok
+        assert concat_lines(r.output) == "11\n-3\n1\n-3\ntrue\ntrue\ntrue\ntrue\n3.0\nfalse\ntrue\n"
+
+        let add = run_src("print(9223372036854775807 + 1)\n")
+        assert !add.ok
+        assert add.error == "ArithmeticError: integer overflow"
+        let mul = run_src("print(4000000000 * 4000000000)\n")
+        assert !mul.ok
+        assert mul.error == "ArithmeticError: integer overflow"
+        let div = run_src("print(1 / 0)\n")
+        assert !div.ok
+        assert div.error == "ArithmeticError: division by zero"
+        let rem = run_src("print(1 % 0)\n")
+        assert !rem.ok
+        assert rem.error == "ArithmeticError: remainder by zero"
+        let minint = run_src("let m = -9223372036854775807 - 1\nprint(m / -1)\n")
+        assert !minint.ok
+        assert minint.error == "ArithmeticError: integer overflow"
+    }
+}
+
+test "eval: text methods and interpolation" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = r#"print("abc".len())
+print("  hi  ".trim())
+print("abc".is_empty())
+print("".is_empty())
+print("hello".contains("ell"))
+print("hello".starts_with("he"))
+print("hello".ends_with("lo"))
+print("a,b,c".split(","))
+print("a,b".split(",").len())
+print("42".to_int())
+print("x".to_int() ?? -1)
+print("3.5".to_float())
+print("ab".to_text())
+print(42.to_text())
+print(7.to_float())
+print("v=${some(3)} m=${none} l=${[1, 2]}")
+"#;
+        let r = run_src(src)
+        assert r.error == ""
+        let expected = "3\nhi\nfalse\ntrue\ntrue\ntrue\ntrue\n[a, b, c]\n2\n42\n-1\n3.5\nab\n42\n7.0\nv=some(3) m=none l=[1, 2]\n"
+        assert concat_lines(r.output) == expected
+    }
+}
+
+test "eval: lists, maps, records, enums, when, patterns" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = r#"record Point { x: int, y: int, label: text = "p" }
+enum Shape {
+    Dot
+    Circle(radius: int)
+    Rect { w: int, h: int }
+}
+fn describe(s: Shape) -> text {
+    when s {
+        Dot => "dot",
+        Circle(radius) => "circle ${radius}",
+        Rect { w, h } => "rect ${w}x${h}",
+    }
+}
+let p = Point { x: 1, y: 2 }
+p.x = 5
+print(p)
+print(p.x)
+print(describe(Dot))
+print(describe(Circle(3)))
+print(describe(Rect { w: 4, h: 2 }))
+
+let xs = [3, 1, 2]
+xs.push(9)
+print(xs)
+print(xs.len())
+print(xs.get(0))
+print(xs.contains(2))
+print(xs.is_empty())
+print(["a", "b"].join(","))
+
+let m: map<text, int> = map()
+print(m.is_empty())
+m.put("a", 1)
+m.put("b", 2)
+m.put("a", 5)
+print(m.get("a"))
+print(m.get("z") ?? 0)
+print(m.has("b"))
+print(m.keys())
+print(m.values())
+m.delete("b")
+print(m.len())
+print(m)
+
+let o: Outcome<int> = ok(4)
+print(o ?? 0)
+let e: Outcome<int> = err(ToolError("bad"))
+print(e ?? 7)
+print(e is err(ToolError))
+print(e is err(Timeout))
+let maybe: maybe<int> = none
+print(maybe ?? 42)
+print(some(5) ?? 0)
+print(some(5) is some(_))
+print(some(5) is some(5))
+print(some(5) is none)
+
+let anon = { a: 1, b: "x" }
+print(anon.a)
+print(anon.b)
+
+let total = 0
+for i in range(1, 5) {
+    if i == 2 { continue }
+    total += i
+}
+print(total)
+let k = 0
+while k < 3 { k += 1 }
+print(k)
+let found = 0
+for x in [1, 2, 3, 4] {
+    if x == 3 {
+        found = x
+        break
+    }
+}
+print(found)
+let words = ""
+for w in ["a", "b"] {
+    words = words + w
+}
+print(words)
+"#;
+        let r = run_src(src)
+        assert r.error == ""
+        let expected = "Point { x: 5, y: 2, label: p }\n5\ndot\ncircle 3\nrect 4x2\n[3, 1, 2, 9]\n4\nsome(3)\ntrue\nfalse\na,b\ntrue\nsome(5)\n0\ntrue\n[a, b]\n[5, 2]\n1\nmap { a: 5 }\n4\n7\ntrue\nfalse\n42\n5\ntrue\ntrue\nfalse\n1\nx\n8\n3\n3\nab\n"
+        assert concat_lines(r.output) == expected
+    }
+}
+
+test "eval: builtins abs, min, max, range, str, len, ok, err, some, map" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = r#"print(abs(-3))
+print(abs(-2.5))
+print(min(3, 1))
+print(max(3, 1))
+print(range(1, 4))
+print(str(42))
+print(len([1, 2]))
+print(len("ab"))
+print(map())
+print(ok(1))
+print(err(ToolError("x")))
+print(some(1))
+print(none)
+"#;
+        let r = run_src(src)
+        assert r.error == ""
+        let expected = "3\n2.5\n1\n3\n[1, 2, 3]\n42\n2\n2\nmap { }\nok(1)\nerr(ToolError(x))\nsome(1)\nnone\n"
+        assert concat_lines(r.output) == expected
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Functions, contracts, and error flow
+// ---------------------------------------------------------------------------
+
+test "eval: functions, defaults, named args, requires and ensures" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = r#"fn fib(n: int) -> int {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+fn greet(name: text, greeting: text = "hello") -> text {
+    "${greeting}, ${name}"
+}
+fn positive(n: int) -> int
+    raises Usage
+    requires n > 0
+{
+    n * 2
+}
+fn even_result(n: int) -> int
+    raises Usage
+    ensures result % 2 == 0
+{
+    n
+}
+fn early(n: int) -> int {
+    let i = 0
+    while i < 10 {
+        if i == n { return i * 10 }
+        i += 1
+    }
+    -1
+}
+print(fib(10))
+print(greet("agent"))
+print(greet("agent", greeting: "hi"))
+print(greet(greeting: "yo", name: "bob"))
+print(positive(3))
+print(positive(0) ?? -1)
+print(even_result(4))
+print(even_result(3) ?? -2)
+print(early(3))
+print(early(99))
+let f = { a: positive(2) ?? 0, b: positive(-1) ?? 0 }
+print(f.a ?? 0)
+print(f.b ?? 0)
+"#;
+        let r = run_src(src)
+        assert r.error == ""
+        let expected = "55\nhello, agent\nhi, agent\nyo, bob\n6\n-1\n4\n-2\n30\n-1\n4\n0\n"
+        assert concat_lines(r.output) == expected
+    }
+}
+
+test "eval: ?, ??, when on Outcome and maybe, verify, failure fields" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = r#"fn half(n: int) -> Outcome<int, Failure> {
+    if n % 2 == 0 {
+        ok(n / 2)
+    } else {
+        err(ToolError("odd"))
+    }
+}
+fn quarter(n: int) -> Outcome<int, Failure> {
+    let h = half(n)?
+    let q = half(h)?
+    ok(q)
+}
+fn first_even(xs: list<int>) -> maybe<int> {
+    for x in xs {
+        if x % 2 == 0 { return some(x) }
+    }
+    none
+}
+fn double_first(xs: list<int>) -> maybe<int> {
+    let v = first_even(xs)?
+    some(v * 2)
+}
+fn may_fail(okv: bool) -> int raises Failure {
+    if not okv { raise Limit("out of budget") }
+    10
+}
+print(quarter(16))
+print(quarter(6))
+print(quarter(4) ?? -1)
+print(double_first([1, 3, 4]))
+print(double_first([1, 3]))
+print(may_fail(true))
+print(may_fail(false) ?? 0)
+print(may_fail(false) is err(Timeout))
+
+let r = half(3)
+when r {
+    ok(v) => print("ok ${v}"),
+    err(reason) => print("${reason.kind}: ${reason.message}: ${reason.retryable}"),
+}
+when first_even([1, 2]) {
+    some(v) => print("some ${v}"),
+    none => print("none"),
+}
+when first_even([1, 3]) {
+    some(v) => print("some ${v}"),
+    none => print("none"),
+}
+when "none" {
+    "a" => print("wrong"),
+    _ => print("wildcard"),
+}
+"#;
+        let r = run_src(src)
+        assert r.error == ""
+        let expected = "ok(4)\nerr(ToolError(odd))\n1\nsome(8)\nnone\n10\n0\nfalse\nToolError: odd: false\nsome 2\nnone\nwildcard\n"
+        assert concat_lines(r.output) == expected
+    }
+}
+
+test "eval: verify else raise, raise value kinds, unhandled failure keeps output" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let r = run_src("verify 1 + 1 == 2\nprint(\"after\")\nlet x = 4\nverify x > 10 else raise Unverified(\"too small\")\nprint(\"not reached\")\n")
+        assert !r.ok
+        assert concat_lines(r.output) == "after\n"
+        assert r.error == "Unverified: too small"
+        assert r.error_line == 4u64
+
+        let r2 = run_src("fn f() -> int {\n    verify false else {\n        raise PreconditionFailed(\"nope\")\n    }\n    1\n}\nlet a = f() ?? 5\nprint(a)\n")
+        assert r2.ok
+        assert concat_lines(r2.output) == "5\n"
+
+        let r3 = run_src("fn boom() -> int {\n    raise Timeout\n}\nprint(\"before\")\nlet n = boom()\nprint(n)\n")
+        assert !r3.ok
+        assert concat_lines(r3.output) == "before\n"
+        assert r3.error == "Timeout"
+        assert r3.error_line == 2u64
+
+        let r4 = run_src("raise \"plain text\"\n")
+        assert !r4.ok
+        assert r4.error == "Internal: plain text"
+
+        let r5 = run_src("let x = 0\nprint(1 / x)\n")
+        assert !r5.ok
+        assert r5.error_line == 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tools and verified reports
+// ---------------------------------------------------------------------------
+
+test "tool pipeline: requires, ensures, body failure, reports" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = r#"tool twice(n: int) -> int
+    version 1.2.0
+    purpose "Double a positive number."
+    raises ToolError
+    requires n > 0
+    ensures result > 10
+{
+    n * 2
+}
+tool risky(n: int) -> int
+    raises ToolError
+{
+    if n == 0 { raise ToolError("zero") }
+    n
+}
+let a = twice(6)
+print(a)
+print(a.report.ok)
+print(a.report.verified)
+print(a.report.failed_step)
+print(a.report.trace)
+let b = twice(0)
+print(b)
+print(b.report.ok)
+print(b.report.verified)
+print(b.report.failed_step)
+let c = twice(3)
+print(c)
+print(c.report.verified)
+print(c.report.failed_step)
+let d = risky(0)
+print(d)
+print(d.report.verified)
+print(d.report.failed_step)
+print(risky(7) ?? -1)
+"#;
+        let r = run_src(src)
+        assert r.error == ""
+        let expected = "ok(12)\ntrue\ntrue\nnone\n[]\nerr(PreconditionFailed)\nfalse\nfalse\nsome(requires)\nerr(Unverified)\nfalse\nsome(ensures)\nerr(ToolError(zero))\ntrue\nnone\n7\n"
+        assert concat_lines(r.output) == expected
+    }
+}
+
+test "verified block: report fields, duration, failure classification" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = r#"fn good() -> Outcome<int, Failure> {
+    verified {
+        sleep(5ms)
+        verify 2 > 1
+        7
+    }
+}
+fn bad() -> Outcome<int, Failure> {
+    verified {
+        verify false else raise Unverified("nope")
+        1
+    }
+}
+fn broken() -> Outcome<int, Failure> {
+    verified {
+        raise ToolError("kaput")
+    }
+}
+let v = good()
+print(v ?? -1)
+print(v.report.ok)
+print(v.report.verified)
+print(v.report.failed_step)
+print(v.report.steps > 0)
+print(v.report.duration >= 5ms)
+print(v.report.trace)
+print(v.report.checks)
+print(v.report.capabilities_used)
+let b = bad()
+print(b)
+print(b.report.ok)
+print(b.report.verified)
+print(b.report.failed_step)
+let x = broken()
+print(x)
+print(x.report.ok)
+print(x.report.verified)
+print(x.report.failed_step)
+"#;
+        let (r, elapsed) = timed(src)
+        assert r.error == ""
+        let expected = "7\ntrue\ntrue\nnone\ntrue\ntrue\n[]\n[]\n[]\nerr(Unverified(nope))\nfalse\nfalse\nsome(verify)\nerr(ToolError(kaput))\nfalse\ntrue\nnone\n"
+        assert concat_lines(r.output) == expected
+        assert elapsed >= 5_000_000u64
+        assert elapsed < 100_000_000u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency: parallel, all, race, timeout, sequence
+// ---------------------------------------------------------------------------
+
+test "parallel: limit bounds concurrency, output stays in declaration order" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let body = r#"fn noisy(tag: text, delay: duration) -> text {
+    sleep(delay)
+    print(tag)
+    tag
+}
+let r = parallel(limit: LIMIT) {
+    late: noisy("late", 20ms),
+    early: noisy("early", 5ms),
+    mid: noisy("mid", 10ms),
+}
+print(r.late)
+print(r.early)
+print(r.mid)
+"#;
+        let serial_src = "const LIMIT: int = 1\n${body}"
+        let (rs, serial) = timed(serial_src)
+        assert rs.ok
+        assert concat_lines(rs.output) == "late\nearly\nmid\nok(late)\nok(early)\nok(mid)\n"
+        assert serial >= 35_000_000u64
+
+        let two_src = "const LIMIT: int = 2\n${body}"
+        let (r2, two) = timed(two_src)
+        assert r2.ok
+        assert concat_lines(r2.output) == "late\nearly\nmid\nok(late)\nok(early)\nok(mid)\n"
+        assert two >= 20_000_000u64
+        assert two < serial
+    }
+}
+
+test "parallel: limit below one is a Usage failure" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let r = run_src("let p = parallel(limit: 0) {\n    a: 1,\n}\nprint(p)\n")
+        assert !r.ok
+        assert r.error == "Usage: parallel limit must be at least 1"
+        let empty = run_src("let p = parallel(limit: 2) {\n}\nprint(p)\n")
+        assert empty.ok
+        assert concat_lines(empty.output) == "{ }\n"
+    }
+}
+
+test "race: fastest arm wins, losers are cancelled, virtual time is bounded" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = r#"fn slow(tag: text, delay: duration) -> text {
+    sleep(delay)
+    tag
+}
+let w = race {
+    first: slow("slow", 50ms),
+    second: slow("fast", 5ms),
+    third: slow("medium", 20ms),
+}
+print(w ?? "none")
+let nested = race {
+    inner: race {
+        a: slow("inner-fast", 3ms),
+        b: slow("inner-slow", 40ms),
+    },
+    outer: slow("outer", 30ms),
+}
+print(nested ?? "none")
+let deadline = race {
+    limited: timeout(10ms) { slow("too-slow", 50ms) },
+    other: slow("later", 30ms),
+}
+print(deadline)
+"#;
+        let (r, elapsed) = timed(src)
+        assert r.ok
+        assert concat_lines(r.output) == "fast\ninner-fast\nerr(Timeout)\n"
+        assert elapsed >= 18_000_000u64
+        assert elapsed < 80_000_000u64
+    }
+}
+
+test "timeout: returns err(Timeout) at the deadline, keeps fast values" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let slow_src = "let r = timeout(10ms) {\n    sleep(50ms)\n    \"done\"\n}\nprint(r)\n"
+        let (rs, slow) = timed(slow_src)
+        assert rs.ok
+        assert concat_lines(rs.output) == "err(Timeout)\n"
+        assert slow >= 10_000_000u64
+        assert slow < 40_000_000u64
+
+        let fast_src = "let r = timeout(1s) {\n    sleep(5ms)\n    \"done\"\n}\nprint(r)\n"
+        let (rf, fast) = timed(fast_src)
+        assert rf.ok
+        assert concat_lines(rf.output) == "ok(done)\n"
+        assert fast >= 5_000_000u64
+        assert fast < 100_000_000u64
+
+        let r0 = run_src("let r = timeout(0ms) { 1 }\nprint(r)\n")
+        assert r0.ok
+        assert concat_lines(r0.output) == "err(Timeout)\n"
+    }
+}
+
+test "all: waits for every arm, raises the first declared failure" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let ok_src = r#"fn work(tag: text, delay: duration, value: int) -> int {
+    sleep(delay)
+    print(tag)
+    value
+}
+let a = all {
+    x: work("x", 5ms, 1),
+    y: work("y", 15ms, 2),
+}
+print(a.x + a.y)
+"#;
+        let (rok, took) = timed(ok_src)
+        assert rok.ok
+        assert concat_lines(rok.output) == "x\ny\n3\n"
+        assert took >= 15_000_000u64
+        assert took < 60_000_000u64
+
+        let fail_src = r#"fn fail_late(tag: text, delay: duration) -> int raises Failure {
+    sleep(delay)
+    raise Failure("${tag} failed")
+}
+let a = all {
+    first: fail_late("first", 20ms),
+    second: fail_late("second", 5ms),
+}
+print(a)
+"#;
+        let (rfail, failed) = timed(fail_src)
+        assert !rfail.ok
+        assert rfail.error == "Failure: first failed"
+        assert failed >= 20_000_000u64
+        assert failed < 60_000_000u64
+    }
+}
+
+test "sequence: ordered steps, ? stops at the first failure" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = r#"let r = sequence {
+    print("one")
+    let a = timeout(1ms) {
+        sleep(20ms)
+        1
+    }?
+    print("not reached")
+    a
+}
+print(r)
+"#;
+        let (r, elapsed) = timed(src)
+        assert r.ok
+        assert concat_lines(r.output) == "one\nerr(Timeout)\n"
+        assert elapsed >= 1_000_000u64
+        assert elapsed < 30_000_000u64
+
+        let ok_src = r#"let r = sequence {
+    let a = ok(2)?
+    let b = ok(3)?
+    print("steps")
+    a * b
+}
+print(r ?? -1)
+"#;
+        let r2 = run_src(ok_src)
+        assert r2.ok
+        assert concat_lines(r2.output) == "steps\n6\n"
+    }
+}
+
+test "parallel: sibling failure stays local, nested combinators work" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = r#"fn bad() -> int raises Unavailable {
+    sleep(5ms)
+    raise Unavailable("offline")
+}
+fn slow_add(a: int, b: int) -> int {
+    sleep(10ms)
+    a + b
+}
+let p = parallel(limit: 2) {
+    ok1: slow_add(1, 2),
+    bad1: bad(),
+    ok2: slow_add(3, 4),
+}
+print(p.ok1 ?? -1)
+print(p.bad1)
+print(p.ok2 ?? -1)
+print(p.bad1.report.verified)
+let inner = parallel(limit: 2) {
+    a: slow_add(1, 1),
+    b: slow_add(2, 2),
+}
+let outer = race {
+    fast: inner.a,
+    slow: bad(),
+}
+print(outer ?? -1)
+"#;
+        let r = run_src(src)
+        assert r.ok
+        assert concat_lines(r.output) == "3\nerr(Unavailable(offline))\n7\ntrue\n2\n"
+    }
+}

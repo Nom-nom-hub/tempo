@@ -1,0 +1,472 @@
+namespace tempo
+
+// Tempo M1: shared error type, tokens, and the lexer.
+// Implements the lexical rules in docs/03-grammar.md section 3.1.
+
+/// A parse, check, or usage error. Runtime failures are values (see eval.blood).
+pub struct Raised {
+    pub code: str
+    pub message: str
+    pub line: u64
+    pub col: u64
+}
+
+pub enum TokKind {
+    Num(i64)
+    Float(str)
+    Dur(i64)
+    Text(str)
+    RawText(str)
+    Word(str)
+    Sym(str)
+    Nl
+    End
+}
+
+pub struct Tok {
+    pub kind: TokKind
+    pub line: u64
+    pub col: u64
+}
+
+pub fn show_kind(k: TokKind) -> str {
+    match k {
+        .Num(n) => "number ${n}",
+        .Float(s) => "number ${s}",
+        .Dur(_) => "duration",
+        .Text(_) => "string",
+        .RawText(_) => "raw string",
+        .Word(w) => "'${w}'",
+        .Sym(s) => "'${s}'",
+        .Nl => "newline",
+        .End => "end of input",
+    }
+}
+
+/// Reserved keywords from docs/03-grammar.md section 3.1. They cannot be identifiers.
+pub fn is_keyword(w: str) -> bool {
+    w == "agent" || w == "all" || w == "and" || w == "as" || w == "await"
+        || w == "break" || w == "cancel" || w == "const" || w == "continue"
+        || w == "else" || w == "enum" || w == "false" || w == "fn" || w == "for"
+        || w == "from" || w == "if" || w == "import" || w == "in" || w == "is"
+        || w == "let" || w == "memory" || w == "module" || w == "none" || w == "not"
+        || w == "or" || w == "parallel" || w == "pub" || w == "race" || w == "raise"
+        || w == "record" || w == "requires" || w == "return" || w == "revise"
+        || w == "raises" || w == "sequence" || w == "session" || w == "spawn"
+        || w == "task" || w == "test" || w == "then" || w == "timeout" || w == "to"
+        || w == "tool" || w == "true" || w == "type" || w == "uses" || w == "verified"
+        || w == "verify" || w == "when" || w == "while" || w == "with" || w == "workflow"
+}
+
+pub fn is_word_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+pub fn is_word_char(b: u8) -> bool {
+    is_word_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn is_oct_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 55u8
+}
+
+priv fn push_nl(mut toks: Vec<Tok>, line: u64, col: u64) {
+    if toks.len() > 0u64 {
+        let last = toks[toks.len() - 1u64].kind.clone()
+        let is_nl = match last {
+            .Nl => true,
+            _ => false,
+        }
+        if !is_nl {
+            toks.push(Tok { kind: TokKind.Nl, line: line, col: col })
+        }
+    }
+}
+
+priv fn parse_digits(text: str, radix: i64, line: u64, col: u64) -> i64 fails { Raised } {
+    let val: i64 = 0
+    let any = false
+    let i: u64 = 0
+    let n = text.len()
+    let maxv: i64 = 9223372036854775807i64
+    let lim: i64 = maxv / radix
+    let rem: i64 = maxv % radix
+    while i < n {
+        let b = text.byte(i)
+        if b != 95u8 {
+            let d: i64 = 0
+            if b >= 48u8 && b <= 57u8 {
+                d = (b - 48u8).to_i64()
+            } else if b >= 97u8 && b <= 102u8 {
+                d = (b - 97u8).to_i64() + 10i64
+            } else if b >= 65u8 && b <= 70u8 {
+                d = (b - 65u8).to_i64() + 10i64
+            } else {
+                fail Raised { code: "E_LEX", message: "invalid digit in number literal", line: line, col: col }
+            }
+            if d >= radix {
+                fail Raised { code: "E_LEX", message: "digit '${text.byte(i)}' is not valid for base ${radix}", line: line, col: col }
+            }
+            if val > lim || (val == lim && d > rem) {
+                fail Raised { code: "E_LEX", message: "number literal is too large", line: line, col: col }
+            }
+            val = val * radix + d
+            any = true
+        }
+        i += 1u64
+    }
+    if !any {
+        fail Raised { code: "E_LEX", message: "number literal has no digits", line: line, col: col }
+    }
+    val
+}
+
+/// Parse the text of a float literal (no sign, no underscores).
+pub fn float_text(text: str, line: u64, col: u64) -> f64 fails { Raised } {
+    let mant: f64 = 0.0
+    let frac: i64 = 0i64
+    let seen_dot = false
+    let exp: i64 = 0i64
+    let exp_neg = false
+    let i: u64 = 0u64
+    let n = text.len()
+    let in_exp = false
+    let any = false
+    while i < n {
+        let b = text.byte(i)
+        if b == 46u8 {
+            seen_dot = true
+            i += 1u64
+        } else if b == 101u8 || b == 69u8 {
+            in_exp = true
+            i += 1u64
+            if i < n && text.byte(i) == 45u8 {
+                exp_neg = true
+                i += 1u64
+            } else if i < n && text.byte(i) == 43u8 {
+                i += 1u64
+            }
+        } else if is_digit(b) {
+            let d = (b - 48u8).to_i64()
+            any = true
+            if in_exp {
+                if exp < 1000i64 {
+                    exp = exp * 10i64 + d
+                }
+            } else {
+                mant = mant * 10.0 + (d.to_f64())
+                if seen_dot {
+                    frac += 1i64
+                }
+            }
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    if !any {
+        fail Raised { code: "E_LEX", message: "invalid float literal", line: line, col: col }
+    }
+    let k: i64 = 0i64
+    while k < frac {
+        mant = mant / 10.0
+        k += 1i64
+    }
+    k = 0i64
+    while k < exp {
+        if exp_neg {
+            mant = mant / 10.0
+        } else {
+            mant = mant * 10.0
+        }
+        k += 1i64
+    }
+    mant
+}
+
+priv fn scan_raw(src: str, start_byte: u64, line: u64, col: u64) -> (str, u64) fails { Raised } {
+    // start_byte points at 'r'. Count hashes between r and the opening quote.
+    let n = src.len()
+    let j = start_byte + 1u64
+    let hashes: u64 = 0u64
+    while j < n && src.byte(j) == 35u8 {
+        hashes += 1u64
+        j += 1u64
+    }
+    let content_start = j + 1u64
+    let k = content_start
+    let closed = false
+    let content_end = content_start
+    let after = content_start
+    while k < n && !closed {
+        let c = src.byte(k)
+        if c == 10u8 {
+            fail Raised { code: "E_LEX", message: "newline inside a raw string literal", line: line, col: col }
+        }
+        if c == 34u8 {
+            let h: u64 = 0u64
+            let q = k + 1u64
+            while h < hashes && q < n && src.byte(q) == 35u8 {
+                h += 1u64
+                q += 1u64
+            }
+            if h == hashes {
+                closed = true
+                content_end = k
+                after = q
+            } else {
+                k += 1u64
+            }
+        } else {
+            k += 1u64
+        }
+    }
+    if !closed {
+        fail Raised { code: "E_LEX", message: "unterminated raw string literal", line: line, col: col }
+    }
+    (src[content_start..content_end].clone(), after)
+}
+
+priv fn is_two_char_sym(two: str) -> bool {
+    two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "->"
+        || two == "=>" || two == "??" || two == "+=" || two == "-="
+}
+
+priv fn is_one_char_sym(b: u8) -> bool {
+    b == 43u8 || b == 45u8 || b == 42u8 || b == 47u8 || b == 37u8
+        || b == 60u8 || b == 62u8 || b == 61u8 || b == 58u8 || b == 44u8
+        || b == 46u8 || b == 63u8 || b == 40u8 || b == 41u8 || b == 91u8
+        || b == 93u8 || b == 123u8 || b == 125u8 || b == 59u8
+}
+
+priv fn lex_inner(src: str) -> Vec<Tok> fails { Raised } {
+    let toks: Vec<Tok> = Vec.new()
+    let n = src.len()
+    let i: u64 = 0u64
+    let line: u64 = 1u64
+    let line_start: u64 = 0u64
+    let depth: u64 = 0u64
+    while i < n {
+        let b = src.byte(i)
+        let col = i - line_start + 1u64
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            i += 1u64
+            continue
+        }
+        if b == 10u8 {
+            if depth == 0u64 {
+                push_nl(mut toks, line, col)
+            }
+            i += 1u64
+            line += 1u64
+            line_start = i
+            continue
+        }
+        if b == 35u8 {
+            while i < n && src.byte(i) != 10u8 {
+                i += 1u64
+            }
+            continue
+        }
+        if is_digit(b) {
+            let start = i
+            if b == 48u8 && i + 1u64 < n {
+                let b1 = src.byte(i + 1u64)
+                if b1 == 120u8 || b1 == 88u8 {
+                    i += 2u64
+                    let hstart = i
+                    while i < n && (is_hex_digit(src.byte(i)) || src.byte(i) == 95u8) {
+                        i += 1u64
+                    }
+                    let val = parse_digits(src[hstart..i].clone(), 16i64, line, col)?
+                    toks.push(Tok { kind: TokKind.Num(val), line: line, col: col })
+                    continue
+                }
+                if b1 == 98u8 || b1 == 66u8 {
+                    i += 2u64
+                    let hstart = i
+                    while i < n && (src.byte(i) == 48u8 || src.byte(i) == 49u8 || src.byte(i) == 95u8) {
+                        i += 1u64
+                    }
+                    let val = parse_digits(src[hstart..i].clone(), 2i64, line, col)?
+                    toks.push(Tok { kind: TokKind.Num(val), line: line, col: col })
+                    continue
+                }
+                if b1 == 111u8 || b1 == 79u8 {
+                    i += 2u64
+                    let hstart = i
+                    while i < n && (is_oct_digit(src.byte(i)) || src.byte(i) == 95u8) {
+                        i += 1u64
+                    }
+                    let val = parse_digits(src[hstart..i].clone(), 8i64, line, col)?
+                    toks.push(Tok { kind: TokKind.Num(val), line: line, col: col })
+                    continue
+                }
+            }
+            while i < n && (is_digit(src.byte(i)) || src.byte(i) == 95u8) {
+                i += 1u64
+            }
+            let digits = src[start..i].clone()
+            let fp = i
+            let is_f = false
+            if fp + 1u64 < n && src.byte(fp) == 46u8 && is_digit(src.byte(fp + 1u64)) {
+                is_f = true
+                fp += 2u64
+                while fp < n && (is_digit(src.byte(fp)) || src.byte(fp) == 95u8) {
+                    fp += 1u64
+                }
+            }
+            if fp < n && (src.byte(fp) == 101u8 || src.byte(fp) == 69u8) {
+                let q = fp + 1u64
+                if q < n && (src.byte(q) == 43u8 || src.byte(q) == 45u8) {
+                    q += 1u64
+                }
+                if q < n && is_digit(src.byte(q)) {
+                    is_f = true
+                    while q < n && is_digit(src.byte(q)) {
+                        q += 1u64
+                    }
+                    fp = q
+                }
+            }
+            if is_f {
+                let text = src[start..fp].clone()
+                let _check = float_text(text.clone(), line, col)?
+                toks.push(Tok { kind: TokKind.Float(text), line: line, col: col })
+                i = fp
+                continue
+            }
+            if i < n && is_word_start(src.byte(i)) {
+                let sstart = i
+                while i < n && is_word_char(src.byte(i)) {
+                    i += 1u64
+                }
+                let suffix = src[sstart..i].clone()
+                let unit: i64 = 0i64
+                if suffix == "ns" {
+                    unit = 1i64
+                } else if suffix == "us" {
+                    unit = 1000i64
+                } else if suffix == "ms" {
+                    unit = 1000000i64
+                } else if suffix == "s" {
+                    unit = 1000000000i64
+                } else if suffix == "m" {
+                    unit = 60000000000i64
+                } else if suffix == "h" {
+                    unit = 3600000000000i64
+                } else if suffix == "d" {
+                    unit = 86400000000000i64
+                } else {
+                    fail Raised { code: "E_LEX", message: "unknown duration unit '${suffix}'", line: line, col: col }
+                }
+                let base = parse_digits(digits.clone(), 10i64, line, col)?
+                let maxv: i64 = 9223372036854775807i64
+                if base > maxv / unit {
+                    fail Raised { code: "E_LEX", message: "duration literal is too large", line: line, col: col }
+                }
+                toks.push(Tok { kind: TokKind.Dur(base * unit), line: line, col: col })
+                continue
+            }
+            let base = parse_digits(digits.clone(), 10i64, line, col)?
+            toks.push(Tok { kind: TokKind.Num(base), line: line, col: col })
+            continue
+        }
+        if b == 114u8 && i + 1u64 < n {
+            let nb = src.byte(i + 1u64)
+            if nb == 34u8 || nb == 35u8 {
+                // Only a raw string when the quote follows the hashes.
+                let j = i + 1u64
+                while j < n && src.byte(j) == 35u8 {
+                    j += 1u64
+                }
+                if j < n && src.byte(j) == 34u8 {
+                    let r = scan_raw(src, i, line, col)?
+                    toks.push(Tok { kind: TokKind.RawText(r.0.clone()), line: line, col: col })
+                    i = r.1
+                    continue
+                }
+            }
+        }
+        if b == 34u8 {
+            let start = i + 1u64
+            let j = start
+            let closed = false
+            while j < n && !closed {
+                let c = src.byte(j)
+                if c == 10u8 {
+                    fail Raised { code: "E_LEX", message: "newline inside a string literal", line: line, col: col }
+                }
+                if c == 92u8 {
+                    if j + 1u64 >= n {
+                        fail Raised { code: "E_LEX", message: "unterminated string literal", line: line, col: col }
+                    }
+                    if src.byte(j + 1u64) == 10u8 {
+                        fail Raised { code: "E_LEX", message: "newline inside a string literal", line: line, col: col }
+                    }
+                    j += 2u64
+                } else if c == 34u8 {
+                    closed = true
+                } else {
+                    j += 1u64
+                }
+            }
+            if !closed {
+                fail Raised { code: "E_LEX", message: "unterminated string literal", line: line, col: col }
+            }
+            toks.push(Tok { kind: TokKind.Text(src[start..j].clone()), line: line, col: col })
+            i = j + 1u64
+            continue
+        }
+        if is_word_start(b) {
+            let start = i
+            while i < n && is_word_char(src.byte(i)) {
+                i += 1u64
+            }
+            toks.push(Tok { kind: TokKind.Word(src[start..i].clone()), line: line, col: col })
+            continue
+        }
+        if i + 1u64 < n {
+            let two = src[i..i + 2u64].clone()
+            if two == "&&" {
+                fail Raised { code: "E_LEX", message: "use 'and' instead of '&&'", line: line, col: col }
+            }
+            if two == "||" {
+                fail Raised { code: "E_LEX", message: "use 'or' instead of '||'", line: line, col: col }
+            }
+            if is_two_char_sym(two) {
+                toks.push(Tok { kind: TokKind.Sym(two), line: line, col: col })
+                i += 2u64
+                continue
+            }
+        }
+        if is_one_char_sym(b) {
+            let s = src[i..i + 1u64].clone()
+            if s == "(" || s == "[" {
+                depth += 1u64
+            } else if s == ")" || s == "]" {
+                if depth > 0u64 {
+                    depth -= 1u64
+                }
+            }
+            toks.push(Tok { kind: TokKind.Sym(s), line: line, col: col })
+            i += 1u64
+            continue
+        }
+        fail Raised { code: "E_LEX", message: "unexpected character (byte ${b})", line: line, col: col }
+    }
+    toks.push(Tok { kind: TokKind.End, line: line, col: i - line_start + 1u64 })
+    toks
+}
+
+pub fn lex(src: str) -> Result<Vec<Tok>, Raised> {
+    try lex_inner(src)
+}

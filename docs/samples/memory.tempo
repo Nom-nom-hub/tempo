@@ -1,0 +1,53 @@
+# Tempo example: persistent table memory, session memory, TTL, and access policy.
+
+record Owner { team: text, contact: text, since: duration = 0s }
+
+memory team_owners
+    kind table of Owner keyed by team
+    namespace "team.owners"
+    ttl default 30d max 180d
+    allow read { resolver, triage }
+    allow write { triage }
+    allow delete { admin }
+
+session memory scratch
+    namespace "run.scratch"
+    scope run
+    ttl idle 1h
+    persist false
+
+fn remember_owner(owner: Owner) -> Outcome<unit, Failure>
+    uses memory.write("team.owners")
+{
+    team_owners.put(owner, ttl: 7d)
+}
+
+fn owner_of(component: text) -> maybe<Owner>
+    uses memory.read("team.owners")
+{
+    team_owners.get(component)
+}
+
+# This function is named `triage` in the memory policy above, so writes are allowed.
+fn refresh_owner(component: text, owner: Owner) -> Outcome<Owner, Failure>
+    uses memory.read("team.owners"), memory.write("team.owners")
+{
+    team_owners.put(owner, ttl: 7d)?
+    let found = team_owners.get(component)
+    verify found is some(_) else raise Unverified("owner missing after put")
+    found
+}
+
+# Query by field (equality) with a limit; returns a list, never raises on "no rows".
+fn billing_contacts(limit: int = 5) -> list<Owner>
+    uses memory.read("team.owners")
+{
+    team_owners.find(team: "billing", limit: limit)
+}
+
+# Session memory lives only for this run (scope run; persist false).
+fn note_last_ticket(ticket_id: text) -> Outcome<unit, Failure>
+    uses memory.write("run.scratch")
+{
+    scratch.put("last_ticket", ticket_id)
+}

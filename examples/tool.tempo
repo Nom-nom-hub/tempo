@@ -1,6 +1,13 @@
-# Tempo example: a native tool definition.
-# A tool is a first-class value: typed inputs and outputs, purpose text, version,
-# declared capabilities, contracts, and its own tests.
+# Tempo example: a tool declaration with contracts and its own tests.
+#
+# Run:   tempo run examples/tool.tempo
+# Check: tempo check examples/tool.tempo
+# Test:  tempo test examples/tool.tempo
+#
+# Output:
+#   issue 42: Add retries (closed)
+#   issue 7: Fix typo (open)
+#   err(PreconditionFailed)
 
 record Issue {
     number: int
@@ -8,31 +15,39 @@ record Issue {
     state: text
 }
 
-## Read one issue from GitHub and verify that the remote answer matches the request.
-tool read_issue(repo: text, number: int) -> Issue
+## Format one issue as a single line. The number must be positive.
+tool format_issue(number: int, title: text, state: text = "open") -> text
     version 1.0.0
-    purpose "Read one issue from GitHub and verify its number."
-    uses net.get("api.github.com"), secret("github.token")
+    purpose "Format an issue as one line of text."
     raises ToolError
-    ensures result.number == number
+    requires number > 0
+    ensures result != ""
 {
-    let token = secret("github.token")?
-    let url = "https://api.github.com/repos/${repo}/issues/${number}"
-    let reply = timeout(10s) { net.get(url, headers: { "Authorization": "Bearer ${token}" }) }?
-    verify reply.status == 200 else raise ToolError("github answered ${reply.status}")
-    let issue: Issue = decode<Issue>(reply.body)?
-    verify issue.number == number else raise ToolError("expected #${number}, got #${issue.number}")
-    issue
+    "issue ${number}: ${title} (${state})"
 }
 
-# Calling a tool as a function uses the same pipeline as registry.call:
-# authorize -> validate input -> requires -> run -> validate output -> ensures.
-#   let issue = read_issue("acme/app", 42)
+# Calling a tool runs its pipeline: requires -> body -> ensures -> ok(value).
+# A failed contract comes back as err(...), never as an unhandled failure.
+let good = format_issue(42, "Add retries", state: "closed")
+print(good ?? "unexpected")
+print(format_issue(7, "Fix typo") ?? "unexpected")
 
-# Tool tests run with stubbed capabilities and gate the tool's activation.
-test read_issue "rejects a mismatched issue number" {
-    with net.stub("api.github.com", reply: 200, body: r#"{"number": 7, "title": "other", "state": "open"}"#) {
-        let answer = read_issue("acme/app", 42)
-        verify answer is err(ToolError) else raise "a mismatched issue number must be rejected"
+let bad = format_issue(0, "Not an issue")
+print(bad)
+
+test format_issue "rejects a non-positive number before running" {
+    let answer = format_issue(0, "zero")
+    verify answer is err(PreconditionFailed) else raise "a bad number must be rejected"
+}
+
+test format_issue "keeps the default state" {
+    let answer = format_issue(5, "Five")
+    when answer {
+        ok(text) => {
+            verify text == "issue 5: Five (open)" else raise "wrong text"
+        },
+        err(reason) => {
+            raise "unexpected failure: ${reason.message}"
+        },
     }
 }

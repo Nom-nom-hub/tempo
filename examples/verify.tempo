@@ -1,4 +1,18 @@
-# Tempo example: verified results, pre/postconditions, and safe tool evolution.
+# Tempo example: verified results, contracts, and a receipt with evidence (M1 form).
+#
+# `revise` blocks arrive in M6 (see docs/samples/verify.tempo). This M1 version
+# keeps the tool contracts, the verified block, and the evidence report.
+#
+# Run:  tempo run examples/verify.tempo
+# Test: tempo test examples/verify.tempo
+#
+# Output:
+#   merged: true
+#   sha: a1b2c3d
+#   verified: true
+#   failed_step: none
+#   refused: err(PreconditionFailed)
+#   refused verified: false
 
 record MergeReceipt {
     merged: bool
@@ -6,55 +20,50 @@ record MergeReceipt {
     reason: text = ""
 }
 
-## Merge a pull request only after the remote confirms the merge; never report success early.
+## Merge a pull request only after confirmation; a refused call has no effect.
 tool merge_pull_request(repo: text, number: int, confirm: bool) -> MergeReceipt
     version 1.2.0
-    purpose "Merge one pull request and return the remote's receipt."
-    uses net.post("api.github.com"), secret("github.token")
+    purpose "Merge one pull request and return the receipt."
     raises ToolError
     requires confirm == true
     ensures result.merged or result.reason != ""
 {
-    let receipt = http.post_json(
-        "https://api.github.com/repos/${repo}/pulls/${number}/merge",
-        token: secret("github.token")?,
-        body: { confirm: confirm },
-        timeout: 15s,
-    )?
-    verify receipt.status is ok(_) else raise ToolError("merge call failed: ${receipt.status}")
-    receipt.body
+    verify number > 0 else raise ToolError("bad pull request number")
+    MergeReceipt { merged: true, sha: "a1b2c3d" }
 }
 
-fn merge_and_confirm(repo: text, number: int) -> Outcome<MergeReceipt, Failure>
-    uses net.post("api.github.com"), secret("github.token")
-{
-    # `verified` records every step and check; the block's value is an Outcome with .report.
+## Run the merge inside `verified`; the block's value is an Outcome with .report.
+fn merge_and_confirm(repo: text, number: int) -> Outcome<MergeReceipt, Failure> {
     verified {
         let receipt = merge_pull_request(repo, number, confirm: true)?
-        verify receipt.merged else raise Unverified("remote did not confirm the merge (${receipt.reason})")
+        verify receipt.merged else raise Unverified("remote did not confirm the merge")
         receipt
     }
 }
 
-# The evidence an agent can inspect:
-# outcome.ok, outcome.report.verified, outcome.report.steps, outcome.report.duration,
-# outcome.report.trace, outcome.report.checks, outcome.report.failed_step
+let outcome = merge_and_confirm("acme/app", 42)
+when outcome {
+    ok(receipt) => {
+        print("merged: ${receipt.merged}")
+        print("sha: ${receipt.sha}")
+    },
+    err(reason) => {
+        print("merge failed: ${reason.message}")
+    },
+}
+print("verified: ${outcome.report.verified}")
+print("failed_step: ${outcome.report.failed_step}")
+
+let refused = merge_pull_request("acme/app", 42, confirm: false)
+print("refused: ${refused}")
+print("refused verified: ${refused.report.verified}")
 
 test merge_pull_request "does nothing without confirm" {
     let answer = merge_pull_request("acme/app", 42, confirm: false)
     verify answer is err(PreconditionFailed) else raise "side effect without confirmation"
 }
 
-# Evolve the tool safely. Candidates are isolated; every gate must pass; the block
-# must end with `else keep current`; a failed gate changes nothing.
-revise merge_pull_request {
-    candidate merge_v2 from "tools/merge_v2.tempo" as 2.0.0-rc.1
-    gate tests("merge_cases").all_pass
-    gate bench("merge_bench").p95 <= current.bench("merge_bench").p95 * 0.9
-    gate permissions(merge_v2) within permissions(merge_pull_request)
-    gate verified("merge_cases").all_pass
-    gate review_approved
-    promote 2.0.0-rc.1 when all_gates_pass and review_approved
-    else keep current
-    rollback to 1.2.0 when canary("merge_prod").error_rate > 0.01
+test merge_pull_request "merges with confirmation" {
+    let answer = merge_pull_request("acme/app", 42, confirm: true)
+    verify answer is ok(_) else raise "merge should succeed"
 }

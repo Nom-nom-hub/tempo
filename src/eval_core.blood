@@ -1,0 +1,894 @@
+namespace tempo
+
+// Tempo M1 evaluator, part 3: expressions, statements, and blocks.
+
+pub struct ArgEval {
+    pub names: Vec<Option<str>>
+    pub vals: Vec<Value>
+    pub out: Vec<str>
+    pub steps: u64
+}
+
+pub fn eval_binary_vals(op: str, lv: Value, rv: Value, line: u64, col: u64) -> Value fails { Throw } {
+    if op == "==" {
+        return Value.Bool(values_equal(lv, rv))
+    }
+    if op == "!=" {
+        return Value.Bool(!values_equal(lv, rv))
+    }
+    match lv {
+        .Int(a) => match rv {
+            .Int(b) => {
+                if op == "+" {
+                    return Value.Int(int_add(a, b, line, col)?)
+                }
+                if op == "-" {
+                    return Value.Int(int_sub(a, b, line, col)?)
+                }
+                if op == "*" {
+                    return Value.Int(int_mul(a, b, line, col)?)
+                }
+                if op == "/" {
+                    return Value.Int(int_div(a, b, line, col)?)
+                }
+                if op == "%" {
+                    return Value.Int(int_rem(a, b, line, col)?)
+                }
+                if op == "<" {
+                    return Value.Bool(a < b)
+                }
+                if op == "<=" {
+                    return Value.Bool(a <= b)
+                }
+                if op == ">" {
+                    return Value.Bool(a > b)
+                }
+                if op == ">=" {
+                    return Value.Bool(a >= b)
+                }
+                fail throw_fail("Internal", "unknown operator '${op}'", line, col)
+            },
+            other => {
+                let s = show(other)
+                fail throw_fail("Internal", "operator '${op}' cannot use an int and ${s}", line, col)
+            },
+        },
+        .Float(a) => match rv {
+            .Float(b) => {
+                if op == "+" {
+                    return Value.Float(a + b)
+                }
+                if op == "-" {
+                    return Value.Float(a - b)
+                }
+                if op == "*" {
+                    return Value.Float(a * b)
+                }
+                if op == "/" {
+                    return Value.Float(a / b)
+                }
+                if op == "<" {
+                    return Value.Bool(a < b)
+                }
+                if op == "<=" {
+                    return Value.Bool(a <= b)
+                }
+                if op == ">" {
+                    return Value.Bool(a > b)
+                }
+                if op == ">=" {
+                    return Value.Bool(a >= b)
+                }
+                fail throw_fail("Internal", "unknown operator '${op}'", line, col)
+            },
+            other => {
+                let s = show(other)
+                fail throw_fail("Internal", "operator '${op}' cannot use a float and ${s}", line, col)
+            },
+        },
+        .Text(a) => match rv {
+            .Text(b) => {
+                if op == "+" {
+                    return Value.Text("${a}${b}")
+                }
+                if op == "<" {
+                    return Value.Bool(a < b)
+                }
+                if op == "<=" {
+                    return Value.Bool(a <= b)
+                }
+                if op == ">" {
+                    return Value.Bool(a > b)
+                }
+                if op == ">=" {
+                    return Value.Bool(a >= b)
+                }
+                fail throw_fail("Internal", "unknown operator '${op}' for text", line, col)
+            },
+            other => {
+                let s = show(other)
+                fail throw_fail("Internal", "operator '${op}' cannot use text and ${s}", line, col)
+            },
+        },
+        .Dur(a) => match rv {
+            .Dur(b) => {
+                if op == "+" {
+                    return Value.Dur(int_add(a, b, line, col)?)
+                }
+                if op == "-" {
+                    return Value.Dur(int_sub(a, b, line, col)?)
+                }
+                if op == "<" {
+                    return Value.Bool(a < b)
+                }
+                if op == "<=" {
+                    return Value.Bool(a <= b)
+                }
+                if op == ">" {
+                    return Value.Bool(a > b)
+                }
+                if op == ">=" {
+                    return Value.Bool(a >= b)
+                }
+                fail throw_fail("Internal", "unknown operator '${op}' for duration", line, col)
+            },
+            other => {
+                let s = show(other)
+                fail throw_fail("Internal", "operator '${op}' cannot use a duration and ${s}", line, col)
+            },
+        },
+        other => {
+            let s = show(other)
+            fail throw_fail("Internal", "operator '${op}' does not accept ${s}", line, col)
+        },
+    }
+}
+
+pub fn eval_record_lit(ev: Ev, mut env: Env, name: str, fields: Vec<(str, Expr)>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
+    if name == "" {
+        let out_fields: Vec<(str, Value)> = Vec.new()
+        let i = 0u64
+        while i < fields.len() {
+            let f = fields[i].clone()
+            let fe = eval_expr(mut env, ev.clone(), f.1)?
+            merge_out(mut acc, fe.out.clone())
+            acc.steps = acc.steps + fe.steps
+            out_fields.push((f.0, fe.val))
+            i = i + 1u64
+        }
+        acc.val = Value.Rec { ty: "", fields: out_fields }
+        acc.steps = acc.steps + 1u64
+        return acc
+    }
+    let rec = ev_find_record(ev.clone(), name.clone())
+    match rec {
+        .Some(d) => {
+            let out_fields: Vec<(str, Value)> = Vec.new()
+            let i = 0u64
+            while i < d.fields.len() {
+                let fd = d.fields[i].clone()
+                let given: Option<Expr> = .None
+                let k = 0u64
+                while k < fields.len() {
+                    if fields[k].0 == fd.name {
+                        given = .Some(fields[k].1.clone())
+                    }
+                    k = k + 1u64
+                }
+                let fv: Value = match given {
+                    .Some(ge) => {
+                        let fe = eval_expr(mut env, ev.clone(), ge)?
+                        merge_out(mut acc, fe.out.clone())
+                        acc.steps = acc.steps + fe.steps
+                        fe.val
+                    },
+                    .None => match fd.default.clone() {
+                        .Some(de) => {
+                            let denv = Env { vars: env.vars.clone() }
+                            let denv_m = Env { vars: denv.vars.clone() }
+                            let fe = eval_expr(mut denv_m, ev.clone(), de)?
+                            fe.val
+                        },
+                        .None => fail throw_fail("Internal", "missing field '${fd.name}' in '${name}'", line, col),
+                    },
+                }
+                out_fields.push((fd.name.clone(), fv))
+                i = i + 1u64
+            }
+            acc.val = Value.Rec { ty: name.clone(), fields: out_fields }
+            acc.steps = acc.steps + 1u64
+            return acc
+        },
+        .None => {}
+    }
+    let c = ev_find_case(ev.clone(), name.clone())
+    match c {
+        .Some((ename, cd)) => {
+            let out_fields: Vec<(str, Value)> = Vec.new()
+            let i = 0u64
+            while i < cd.named.len() {
+                let nf = cd.named[i].clone()
+                let given: Option<Expr> = .None
+                let k = 0u64
+                while k < fields.len() {
+                    if fields[k].0 == nf.0 {
+                        given = .Some(fields[k].1.clone())
+                    }
+                    k = k + 1u64
+                }
+                let fv: Value = match given {
+                    .Some(ge) => {
+                        let fe = eval_expr(mut env, ev.clone(), ge)?
+                        merge_out(mut acc, fe.out.clone())
+                        acc.steps = acc.steps + fe.steps
+                        fe.val
+                    },
+                    .None => fail throw_fail("Internal", "missing field '${nf.0}' in '${name}'", line, col),
+                }
+                out_fields.push((nf.0.clone(), fv))
+                i = i + 1u64
+            }
+            acc.val = Value.Enum { ty: ename, case: cd.name, fields: out_fields }
+            acc.steps = acc.steps + 1u64
+            return acc
+        },
+        .None => {}
+    }
+    fail throw_fail("Internal", "unknown record or case '${name}'", line, col)
+}
+
+pub fn eval_args(ev: Ev, mut env: Env, args: Vec<Arg>) -> ArgEval needs { std.tasks.Tasks } fails { Throw } {
+    let names: Vec<Option<str>> = Vec.new()
+    let vals: Vec<Value> = Vec.new()
+    let out: Vec<str> = Vec.new()
+    let steps = 0u64
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        let r: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), a.value.clone())
+        match r {
+            .Ok(av) => {
+                names.push(a.name.clone())
+                vals.push(av.val.clone())
+                merge_out_simple(mut out, av.out.clone())
+                steps = steps + av.steps
+            },
+            .Err(e) => {
+                merge_out_simple(mut out, e.out.clone())
+                fail Throw { value: e.value, line: e.line, col: e.col, out: out.clone() }
+            },
+        }
+        i = i + 1u64
+    }
+    ArgEval { names: names, vals: vals, out: out, steps: steps }
+}
+
+pub fn merge_out_simple(mut out: Vec<str>, more: Vec<str>) {
+    let i = 0u64
+    while i < more.len() {
+        out.push(more[i].clone())
+        i = i + 1u64
+    }
+}
+
+pub fn eval_call(ev: Ev, mut env: Env, callee: Expr, args: Vec<Arg>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    match callee {
+        .Field { base, name, .. } => {
+            let av = eval_args(ev.clone(), mut env, args)?
+            let me = eval_method(ev, mut env, base, name, av.vals, line, col)?
+            let acc = Evaluated { val: me.val, out: av.out.clone(), steps: av.steps + me.steps, flow: .None }
+            merge_out(mut acc, me.out)
+            acc
+        },
+        .Ident { name, .. } => {
+            let av = eval_args(ev.clone(), mut env, args)?
+            let res: Evaluated = {
+                if is_builtin_fn_name(name.clone()) {
+                    eval_builtin(name.clone(), av.vals.clone(), line, col)?
+                } else if is_error_kind(name.clone()) {
+                    let msg = if av.vals.len() == 1u64 {
+                        match av.vals[0u64].clone() {
+                            .Text(t) => t,
+                            other => show(other),
+                        }
+                    } else {
+                        ""
+                    }
+                    mk_eval(Value.Fail { kind: name.clone(), message: msg, retryable: false }, 1u64)
+                } else {
+                    let fc = ev_find_case(ev.clone(), name.clone())
+                    match fc {
+                        .Some((ename, cd)) => {
+                            // positional or named construction
+                            let ef: Vec<(str, Value)> = Vec.new()
+                            if cd.named.len() > 0u64 {
+                                let i = 0u64
+                                while i < cd.named.len() {
+                                    let nf = cd.named[i].clone()
+                                    let val: Value = if i < av.vals.len() && av.names[i] == .None {
+                                        // positional in declaration order
+                                        av.vals[i].clone()
+                                    } else {
+                                        let found: Option<Value> = .None
+                                        let k = 0u64
+                                        while k < av.names.len() {
+                                            match av.names[k].clone() {
+                                                .Some(n) => {
+                                                    if n == nf.0 {
+                                                        found = .Some(av.vals[k].clone())
+                                                    }
+                                                },
+                                                .None => {}
+                                            }
+                                            k = k + 1u64
+                                        }
+                                        match found {
+                                            .Some(v) => v,
+                                            .None => fail throw_fail("Internal", "missing field '${nf.0}' in '${name}'", line, col),
+                                        }
+                                    }
+                                    ef.push((nf.0.clone(), val))
+                                    i = i + 1u64
+                                }
+                            } else {
+                                let i = 0u64
+                                while i < av.vals.len() {
+                                    ef.push(("${i}", av.vals[i].clone()))
+                                    i = i + 1u64
+                                }
+                            }
+                            mk_eval(Value.Enum { ty: ename, case: cd.name, fields: ef }, 1u64)
+                        },
+                        .None => {
+                            let fd = ev_find_fn(ev.clone(), name.clone())
+                            match fd {
+                                .Some(d) => {
+                                    if d.kind == "tool" {
+                                        eval_tool(ev.clone(), d, av.names.clone(), av.vals.clone(), line, col)
+                                    } else {
+                                        call_fn(ev.clone(), d, av.names.clone(), av.vals.clone(), line, col)?
+                                    }
+                                },
+                                .None => fail throw_fail("Internal", "unknown function '${name}'", line, col),
+                            }
+                        },
+                    }
+                }
+            }
+            let acc = Evaluated { val: res.val, out: av.out.clone(), steps: av.steps + res.steps, flow: .None }
+            merge_out(mut acc, res.out)
+            acc
+        },
+        _ => fail throw_fail("Internal", "only named functions and methods can be called in M1", line, col),
+    }
+}
+
+pub fn eval_unary(op: str, v: Value, line: u64, col: u64) -> Value fails { Throw } {
+    if op == "not" {
+        return Value.Bool(!as_bool(v, line, col)?)
+    }
+    match v {
+        .Int(n) => Value.Int(int_sub(0i64, n, line, col)?),
+        .Float(f) => Value.Float(0.0f64 - f),
+        .Dur(d) => Value.Dur(int_sub(0i64, d, line, col)?),
+        other => {
+            let s = show(other)
+            fail throw_fail("Internal", "unary '-' does not accept ${s}", line, col)
+        },
+    }
+}
+
+pub fn eval_expr(mut env: Env, ev: Ev, e: Expr) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    match e {
+        .UnitLit { .. } => mk_eval(Value.Unit, 1u64),
+        .BoolLit { value, .. } => mk_eval(Value.Bool(value), 1u64),
+        .IntLit { value, .. } => mk_eval(Value.Int(value), 1u64),
+        .FloatLit { value, .. } => mk_eval(Value.Float(value), 1u64),
+        .DurLit { value, .. } => mk_eval(Value.Dur(value), 1u64),
+        .TextLit { value, .. } => mk_eval(Value.Text(value.clone()), 1u64),
+        .NoneLit { .. } => mk_eval(Value.NoneV, 1u64),
+        .Interp { parts, .. } => {
+            let s = ""
+            let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
+            let i = 0u64
+            while i < parts.len() {
+                let pe = eval_expr(mut env, ev.clone(), parts[i].clone())?
+                merge_out(mut acc, pe.out.clone())
+                acc.steps = acc.steps + pe.steps
+                let t = show(pe.val.clone())
+                s = "${s}${t}"
+                i = i + 1u64
+            }
+            acc.val = Value.Text(s)
+            acc.steps = acc.steps + 1u64
+            acc
+        },
+        .Ident { name, line, col } => {
+            let local = env_get(env.clone(), name.clone())
+            match local {
+                .Some(v) => mk_eval(v, 1u64),
+                .None => {
+                    if is_error_kind(name.clone()) {
+                        return mk_eval(Value.Fail { kind: name.clone(), message: "", retryable: false }, 1u64)
+                    }
+                    let fc = ev_find_case(ev.clone(), name.clone())
+                    match fc {
+                        .Some((ename, cd)) => {
+                            let ef: Vec<(str, Value)> = Vec.new()
+                            mk_eval(Value.Enum { ty: ename, case: cd.name, fields: ef }, 1u64)
+                        },
+                        .None => fail throw_fail("Internal", "unknown name '${name}'", line, col),
+                    }
+                },
+            }
+        },
+        .ListLit { items, line, col } => {
+            let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
+            let out_items: Vec<Value> = Vec.new()
+            let i = 0u64
+            while i < items.len() {
+                let r: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), items[i].clone())
+                match r {
+                    .Ok(ie) => {
+                        merge_out(mut acc, ie.out.clone())
+                        acc.steps = acc.steps + ie.steps
+                        out_items.push(ie.val)
+                    },
+                    .Err(er) => {
+                        merge_out(mut acc, er.out.clone())
+                        fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+                    },
+                }
+                i = i + 1u64
+            }
+            let _ = line
+            let _ = col
+            acc.val = Value.List(out_items)
+            acc.steps = acc.steps + 1u64
+            acc
+        },
+        .RecordLit { name, fields, line, col } => eval_record_lit(ev, mut env, name, fields, line, col)?,
+        .Unary { op, expr, line, col } => {
+            let ie = eval_expr(mut env, ev, expr)?
+            let v = eval_unary(op, ie.val, line, col)?
+            Evaluated { val: v, out: ie.out, steps: ie.steps + 1u64, flow: .None }
+        },
+        .Binary { op, left, right, line, col } => {
+            let le = eval_expr(mut env, ev.clone(), left)?
+            if op == "and" || op == "or" {
+                let lb = as_bool(le.val.clone(), line, col)?
+                let acc = Evaluated { val: Value.Unit, out: le.out.clone(), steps: le.steps + 1u64, flow: .None }
+                if op == "and" && !lb {
+                    acc.val = Value.Bool(false)
+                    return acc
+                }
+                if op == "or" && lb {
+                    acc.val = Value.Bool(true)
+                    return acc
+                }
+                let r: Result<Evaluated, Throw> = try eval_expr(mut env, ev, right)
+                match r {
+                    .Ok(re) => {
+                        merge_out(mut acc, re.out.clone())
+                        acc.steps = acc.steps + re.steps
+                        let rb = as_bool(re.val, line, col)?
+                        acc.val = Value.Bool(rb)
+                        return acc
+                    },
+                    .Err(er) => {
+                        merge_out(mut acc, er.out.clone())
+                        fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+                    },
+                }
+            }
+            let r: Result<Evaluated, Throw> = try eval_expr(mut env, ev, right)
+            match r {
+                .Ok(re) => {
+                    let v = eval_binary_vals(op, le.val, re.val, line, col)?
+                    let acc = Evaluated { val: v, out: le.out.clone(), steps: le.steps + re.steps + 1u64, flow: .None }
+                    merge_out(mut acc, re.out)
+                    acc
+                },
+                .Err(er) => {
+                    let acc = Evaluated { val: Value.Unit, out: le.out.clone(), steps: le.steps, flow: .None }
+                    merge_out(mut acc, er.out.clone())
+                    fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+                },
+            }
+        },
+        .Fallback { left, right, line, col } => {
+            let _ = line
+            let _ = col
+            let lr: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), left)
+            match lr {
+                .Err(_) => eval_expr(mut env, ev, right)?,
+                .Ok(le) => match le.val.clone() {
+                    .Ok { value, .. } => Evaluated { val: value, out: le.out, steps: le.steps + 1u64, flow: .None },
+                    .Some(inner) => Evaluated { val: inner, out: le.out, steps: le.steps + 1u64, flow: .None },
+                    .Err { .. } => eval_expr(mut env, ev, right)?,
+                    .NoneV => eval_expr(mut env, ev, right)?,
+                    other => Evaluated { val: other, out: le.out, steps: le.steps + 1u64, flow: .None },
+                },
+            }
+        },
+        .Is { value, pattern, line, col } => {
+            let _ = line
+            let _ = col
+            let vr: Result<Evaluated, Throw> = try eval_expr(mut env, ev, value)
+            match vr {
+                .Ok(ve) => {
+                    let b = is_match(ve.val, pattern)
+                    Evaluated { val: Value.Bool(b), out: ve.out, steps: ve.steps + 1u64, flow: .None }
+                },
+                .Err(er) => {
+                    let f = to_failure(er.value)
+                    let rep = make_report(false, false, 1u64, 0i64, .None)
+                    let b = is_match(Value.Err { error: f, report: rep }, pattern)
+                    Evaluated { val: Value.Bool(b), out: er.out, steps: 1u64, flow: .None }
+                },
+            }
+        },
+        .Try { expr, line, col } => {
+            let ie = eval_expr(mut env, ev, expr)?
+            match ie.val.clone() {
+                .Ok { value, .. } => Evaluated { val: value, out: ie.out, steps: ie.steps + 1u64, flow: .None },
+                .Some(inner) => Evaluated { val: inner, out: ie.out, steps: ie.steps + 1u64, flow: .None },
+                .Err { error, .. } => fail Throw { value: error, line: line, col: col, out: ie.out },
+                .NoneV => fail Throw { value: mk_fail("NotFound", "none", false), line: line, col: col, out: ie.out },
+                other => {
+                    let s = show(other)
+                    fail throw_fail("Internal", "'?' needs an Outcome or maybe value, got ${s}", line, col)
+                },
+            }
+        },
+        .Call { callee, args, line, col, .. } => eval_call(ev, mut env, callee, args, line, col)?,
+        .Field { base, name, line, col } => {
+            let be = eval_expr(mut env, ev, base)?
+            let v = value_field(be.val, name, line, col)?
+            Evaluated { val: v, out: be.out, steps: be.steps + 1u64, flow: .None }
+        },
+        .Index { base, index, line, col } => {
+            let be = eval_expr(mut env, ev.clone(), base)?
+            let acc = Evaluated { val: Value.Unit, out: be.out.clone(), steps: be.steps + 1u64, flow: .None }
+            let r: Result<Evaluated, Throw> = try eval_expr(mut env, ev, index)
+            match r {
+                .Ok(ie) => {
+                    let v = value_index(be.val, ie.val, line, col)?
+                    merge_out(mut acc, ie.out)
+                    acc.val = v
+                    acc.steps = acc.steps + ie.steps
+                    acc
+                },
+                .Err(er) => {
+                    merge_out(mut acc, er.out.clone())
+                    fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+                },
+            }
+        },
+        .If { cond, yes, no, line, col } => {
+            let ce = eval_expr(mut env, ev.clone(), cond)?
+            let b = as_bool(ce.val, line, col)?
+            let acc = Evaluated { val: Value.Unit, out: ce.out.clone(), steps: ce.steps + 1u64, flow: .None }
+            let r: Result<Evaluated, Throw> = try eval_if_branches(ev, mut env, yes, no, b)
+            match r {
+                .Ok(be) => {
+                    merge_out(mut acc, be.out)
+                    acc.val = be.val
+                    acc.flow = be.flow
+                    acc.steps = acc.steps + be.steps
+                    acc
+                },
+                .Err(er) => {
+                    merge_out(mut acc, er.out.clone())
+                    fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+                },
+            }
+        },
+        .When { subject, arms, line, col } => {
+            let se = eval_expr(mut env, ev.clone(), subject)?
+            let acc = Evaluated { val: Value.Unit, out: se.out.clone(), steps: se.steps + 1u64, flow: .None }
+            let i = 0u64
+            while i < arms.len() {
+                let a = arms[i].clone()
+                let mark = env.vars.len()
+                let matched = bind_match(mut env, a.pat.clone(), se.val.clone())
+                if matched {
+                    let guard_ok = true
+                    match a.guard.clone() {
+                        .Some(g) => {
+                            let gr: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), g)
+                            match gr {
+                                .Ok(ge) => {
+                                    merge_out(mut acc, ge.out.clone())
+                                    acc.steps = acc.steps + ge.steps
+                                    match ge.val {
+                                        .Bool(b) => guard_ok = b,
+                                        other => fail throw_fail("Internal", "when guard must be bool, got ${show(other)}", a.line, a.col),
+                                    }
+                                },
+                                .Err(er) => {
+                                    merge_out(mut acc, er.out.clone())
+                                    fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+                                },
+                            }
+                        },
+                        .None => {}
+                    }
+                    if guard_ok {
+                        let br: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), a.body.clone())
+                        env_truncate(mut env, mark)
+                        match br {
+                            .Ok(be) => {
+                                merge_out(mut acc, be.out)
+                                acc.val = be.val
+                                acc.flow = be.flow
+                                acc.steps = acc.steps + be.steps
+                                return acc
+                            },
+                            .Err(er) => {
+                                merge_out(mut acc, er.out.clone())
+                                fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+                            },
+                        }
+                    }
+                }
+                env_truncate(mut env, mark)
+                i = i + 1u64
+            }
+            fail Throw { value: mk_fail("Internal", "no when arm matched", false), line: line, col: col, out: acc.out.clone() }
+        },
+        .Parallel { limit, arms, line, col } => eval_parallel(ev, limit, arms, mut env, line, col)?,
+        .All { arms, line, col } => eval_all(ev, arms, mut env, line, col)?,
+        .Race { arms, line, col } => eval_race(ev, arms, env, line, col)?,
+        .Sequence { body, .. } => eval_sequence(ev, body, env),
+        .Timeout { dur, body, line, col } => eval_timeout(ev, dur, body, mut env, line, col)?,
+        .Verified { body, .. } => eval_verified(ev, body, env),
+        .Spawn { line, col, .. } => fail throw_fail("Internal", "'spawn' is not supported in M1", line, col),
+        .Cancel { line, col, .. } => fail throw_fail("Internal", "'cancel' is not supported in M1", line, col),
+        .Await { line, col, .. } => fail throw_fail("Internal", "'await' is not supported in M1", line, col),
+        .With { line, col, .. } => fail throw_fail("Internal", "'with' layers are not supported in M1", line, col),
+        .Block { body, .. } => eval_block(mut env, ev, body)?,
+    }
+}
+
+pub fn eval_if_branches(ev: Ev, mut env: Env, yes: Vec<Stmt>, no: Option<ElseBranch>, b: bool) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    if b {
+        return eval_block(mut env, ev, yes)?
+    }
+    match no {
+        .Some(eb) => match eb {
+            .Block(body) => eval_block(mut env, ev, body)?,
+            .If(e2) => eval_expr(mut env, ev, e2)?,
+        },
+        .None => mk_eval(Value.Unit, 1u64),
+    }
+}
+
+pub fn eval_block(mut env: Env, ev: Ev, stmts: Vec<Stmt>) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    let mark = env.vars.len()
+    let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
+    let i = 0u64
+    while i < stmts.len() {
+        let r: Result<Evaluated, Throw> = try eval_stmt(ev.clone(), mut env, stmts[i].clone())
+        match r {
+            .Ok(se) => {
+                merge_out(mut acc, se.out.clone())
+                acc.steps = acc.steps + se.steps
+                acc.val = se.val
+                match se.flow {
+                    .Some(f) => {
+                        acc.flow = .Some(f)
+                        env_truncate(mut env, mark)
+                        return acc
+                    },
+                    .None => {}
+                }
+            },
+            .Err(er) => {
+                merge_out(mut acc, er.out.clone())
+                env_truncate(mut env, mark)
+                fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+            },
+        }
+        i = i + 1u64
+    }
+    env_truncate(mut env, mark)
+    acc
+}
+
+pub fn eval_stmt(ev: Ev, mut env: Env, st: Stmt) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    match st {
+        .Let { pat, value, line, col, .. } => {
+            let ve = eval_expr(mut env, ev, value)?
+            let ok = bind_match(mut env, pat, ve.val)
+            if !ok {
+                fail Throw { value: mk_fail("Internal", "let pattern did not match", false), line: line, col: col, out: ve.out.clone() }
+            }
+            Evaluated { val: Value.Unit, out: ve.out, steps: ve.steps + 1u64, flow: .None }
+        },
+        .Assign { target, op, value, line, col } => {
+            if op == "=" {
+                let ve = eval_expr(mut env, ev.clone(), value)?
+                write_place_p(ev, mut env, target, ve.val.clone())?
+                Evaluated { val: Value.Unit, out: ve.out, steps: ve.steps + 1u64, flow: .None }
+            } else {
+                let cur = read_place_p(env.clone(), ev.clone(), target.clone())?
+                let ve = eval_expr(mut env, ev.clone(), value)?
+                let bop = if op == "+=" { "+" } else { "-" }
+                let nv = eval_binary_vals(bop, cur, ve.val, line, col)?
+                write_place_p(ev, mut env, target, nv)?
+                Evaluated { val: Value.Unit, out: ve.out, steps: ve.steps + 2u64, flow: .None }
+            }
+        },
+        .Return { value, .. } => match value {
+            .Some(e) => {
+                let ve = eval_expr(mut env, ev, e)?
+                let v = ve.val.clone()
+                Evaluated { val: v.clone(), out: ve.out, steps: ve.steps + 1u64, flow: .Some(Flow.Return(v)) }
+            },
+            .None => {
+                let out: Vec<str> = Vec.new()
+                Evaluated { val: Value.Unit, out: out, steps: 1u64, flow: .Some(Flow.Return(Value.Unit)) }
+            },
+        },
+        .Raise { value, line, col } => {
+            let ve = eval_expr(mut env, ev, value)?
+            let f = to_failure(ve.val)
+            fail Throw { value: f, line: line, col: col, out: ve.out }
+        },
+        .Verify { cond, otherwise, line, col } => {
+            let ce = eval_expr(mut env, ev.clone(), cond)?
+            let b = as_bool(ce.val.clone(), line, col)?
+            if b {
+                return Evaluated { val: Value.Unit, out: ce.out, steps: ce.steps + 1u64, flow: .None }
+            }
+            match otherwise {
+                .NoneE => fail Throw { value: mk_fail("Unverified", "", false), line: line, col: col, out: ce.out },
+                .RaiseE { value } => {
+                    let ve = eval_expr(mut env, ev, value)?
+                    let f = to_failure(ve.val)
+                    let acc = Evaluated { val: Value.Unit, out: ce.out.clone(), steps: ce.steps, flow: .None }
+                    merge_out(mut acc, ve.out)
+                    fail Throw { value: f, line: line, col: col, out: acc.out.clone() }
+                },
+                .BlockE { body } => {
+                    let be = eval_block(mut env, ev, body)?
+                    let acc = Evaluated { val: Value.Unit, out: ce.out.clone(), steps: ce.steps + be.steps, flow: .None }
+                    merge_out(mut acc, be.out)
+                    match be.flow {
+                        .Some(Flow.Return(v)) => {
+                            acc.val = v.clone()
+                            acc.flow = .Some(Flow.Return(v))
+                            acc
+                        },
+                        _ => fail Throw { value: mk_fail("Unverified", "", false), line: line, col: col, out: acc.out.clone() },
+                    }
+                },
+            }
+        },
+        .For { pat, iter, body, line, col } => {
+            let ie = eval_expr(mut env, ev.clone(), iter)?
+            let items: Vec<Value> = match ie.val.clone() {
+                .List(xs) => xs,
+                other => {
+                    let s = show(other)
+                    fail throw_fail("Internal", "for loop needs a list, got ${s}", line, col)
+                },
+            }
+            let acc = Evaluated { val: Value.Unit, out: ie.out.clone(), steps: ie.steps + 1u64, flow: .None }
+            let mark = env.vars.len()
+            let i = 0u64
+            while i < items.len() {
+                let ok = bind_match(mut env, pat.clone(), items[i].clone())
+                if !ok {
+                    env_truncate(mut env, mark)
+                    fail throw_fail("Internal", "for pattern did not match", line, col)
+                }
+                let br: Result<Evaluated, Throw> = try eval_block(mut env, ev.clone(), body.clone())
+                match br {
+                    .Ok(be) => {
+                        merge_out(mut acc, be.out.clone())
+                        acc.steps = acc.steps + be.steps
+                        let stop = false
+                        let ret: Option<Flow> = .None
+                        match be.flow {
+                            .Some(Flow.Break) => {
+                                stop = true
+                            },
+                            .Some(Flow.Continue) => {}
+                            .Some(Flow.Return(v)) => {
+                                stop = true
+                                ret = .Some(Flow.Return(v))
+                            },
+                            .None => {}
+                        }
+                        env_truncate(mut env, mark)
+                        if stop {
+                            match ret {
+                                .Some(f) => {
+                                    acc.flow = .Some(f)
+                                },
+                                .None => {}
+                            }
+                            return acc
+                        }
+                    },
+                    .Err(er) => {
+                        merge_out(mut acc, er.out.clone())
+                        env_truncate(mut env, mark)
+                        fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+                    },
+                }
+                i = i + 1u64
+            }
+            env_truncate(mut env, mark)
+            acc
+        },
+        .While { cond, body, line, col } => {
+            let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
+            let mark = env.vars.len()
+            let running = true
+            while running {
+                let cr: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), cond.clone())
+                match cr {
+                    .Ok(ce) => {
+                        merge_out(mut acc, ce.out.clone())
+                        acc.steps = acc.steps + ce.steps + 1u64
+                        let b = as_bool(ce.val, line, col)?
+                        if !b {
+                            env_truncate(mut env, mark)
+                            return acc
+                        }
+                    },
+                    .Err(er) => {
+                        merge_out(mut acc, er.out.clone())
+                        env_truncate(mut env, mark)
+                        fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+                    },
+                }
+                let br: Result<Evaluated, Throw> = try eval_block(mut env, ev.clone(), body.clone())
+                match br {
+                    .Ok(be) => {
+                        merge_out(mut acc, be.out.clone())
+                        acc.steps = acc.steps + be.steps
+                        let stop = false
+                        let ret: Option<Flow> = .None
+                        match be.flow {
+                            .Some(Flow.Break) => {
+                                stop = true
+                            },
+                            .Some(Flow.Continue) => {}
+                            .Some(Flow.Return(v)) => {
+                                stop = true
+                                ret = .Some(Flow.Return(v))
+                            },
+                            .None => {}
+                        }
+                        env_truncate(mut env, mark)
+                        if stop {
+                            match ret {
+                                .Some(f) => {
+                                    acc.flow = .Some(f)
+                                },
+                                .None => {}
+                            }
+                            return acc
+                        }
+                    },
+                    .Err(er) => {
+                        merge_out(mut acc, er.out.clone())
+                        env_truncate(mut env, mark)
+                        fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+                    },
+                }
+            }
+            let _ = running
+            env_truncate(mut env, mark)
+            acc
+        },
+        .Break { .. } => Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .Some(Flow.Break) },
+        .Continue { .. } => Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .Some(Flow.Continue) },
+        .ExprStmt { expr, .. } => eval_expr(mut env, ev, expr)?,
+    }
+}

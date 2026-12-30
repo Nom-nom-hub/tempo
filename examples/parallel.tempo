@@ -1,43 +1,88 @@
-# Tempo example: one workflow using race, timeout, parallel, all, and sequence.
+# Tempo example: parallel work with race, timeout, parallel, all, and sequence.
+#
+# Run: tempo run examples/parallel.tempo
+#
+# Output:
+#   owner: payments (cache)
+#   docs: ok(payments owns retries)
+#   logs: err(Unavailable(log store offline))
+#   history: ok(1)
+#   bundle: payments owns retries (1 similar)
+#   draft: ok(triage draft for ticket 17)
+#   late: err(Timeout)
 
-workflow triage(ticket: Ticket) -> Report
-    uses net.get("api.github.com"), fs.read("docs/**"),
-         memory.read("team.owners"), memory.write("team.triage")
-    raises Failure
-{
-    # `race`: both arms start; the first to finish wins; the other is cancelled and joined.
-    let owner = race {
-        primary: timeout(2s) { directory.lookup(ticket.repo, ticket.component) },
-        cached: timeout(500ms) { team_owners.get(ticket.component) },
-    }?
+record Ticket { id: int, component: text, text: text }
+record Owner { team: text, source: text }
+record Evidence { summary: text, sources: int }
 
-    # `parallel`: independent arms start at once (at most 4 running here).
-    # Each field of `evidence` is its own Outcome; a failure stays local to its arm.
-    let evidence = parallel(limit: 4) {
-        docs: search_docs(ticket.text, allow: "docs/**"),
-        logs: timeout(8s) { logs.fetch(ticket.id, lines: 200) },
-        history: similar_tickets(ticket.text, limit: 5),
-    }
-
-    # `all`: fail-fast. The first failure cancels the other arm and is raised here.
-    # Inside an `all` arm, `evidence.docs?` unwraps the Outcome or raises into that arm.
-    let bundle = all {
-        summary: summarize(
-            ticket,
-            docs: evidence.docs?,
-            logs: evidence.logs?,
-            history: evidence.history?,
-        ),
-        owner: complete_owner(owner, ticket.repo),
-    }
-
-    verify bundle.owner.team != "" else raise Unverified("no owner for ${ticket.component}")
-
-    # `sequence`: ordered, traced steps; `?` stops the sequence at the first failure.
-    let report = sequence {
-        let draft = compose(ticket, summary: bundle.summary, owner: bundle.owner)?
-        team_triage.put(ticket.id, draft)?
-        draft
-    }?
-    report
+fn lookup_primary(component: text) -> Owner {
+    sleep(120ms)
+    Owner { team: "payments", source: "primary" }
 }
+
+fn lookup_cached(component: text) -> Owner {
+    sleep(5ms)
+    Owner { team: "payments", source: "cache" }
+}
+
+fn search_docs(text: text) -> text {
+    sleep(10ms)
+    "payments owns retries"
+}
+
+fn fetch_logs(id: int) -> text raises Unavailable {
+    sleep(10ms)
+    raise Unavailable("log store offline")
+}
+
+fn similar_tickets(text: text) -> int {
+    sleep(15ms)
+    1
+}
+
+fn compose(ticket: Ticket, summary: text, owner: Owner) -> text {
+    "triage draft for ticket ${ticket.id}"
+}
+
+let ticket = Ticket { id: 17, component: "billing", text: "retries fail" }
+
+# race: both arms start; the first to finish wins; the other is cancelled and joined.
+let owner = race {
+    primary: timeout(2s) { lookup_primary(ticket.component) },
+    cached: timeout(500ms) { lookup_cached(ticket.component) },
+} ?? Owner { team: "unknown", source: "none" }
+print("owner: ${owner.team} (${owner.source})")
+
+# parallel: independent arms run at once (at most 2 workers here).
+# Each field of `evidence` is its own Outcome; a failure stays local to its arm.
+let evidence = parallel(limit: 2) {
+    docs: search_docs(ticket.text),
+    logs: fetch_logs(ticket.id),
+    history: similar_tickets(ticket.text),
+}
+print("docs: ${evidence.docs}")
+print("logs: ${evidence.logs}")
+print("history: ${evidence.history}")
+
+# all: fail-fast fan-out; every arm must succeed before the block returns.
+# `evidence.docs?` unwraps one Outcome inside the arm or raises into that arm.
+let bundle = all {
+    summary: evidence.docs?,
+    count: similar_tickets(ticket.text),
+}
+print("bundle: ${bundle.summary} (${bundle.count} similar)")
+
+# sequence: ordered, traced steps; `?` stops the sequence at the first failure.
+let draft = sequence {
+    let text = compose(ticket, summary: bundle.summary, owner: owner)
+    verify text.contains("draft") else raise Unverified("draft text is missing")
+    text
+}
+print("draft: ${draft}")
+
+# timeout: a deadline returns err(Timeout) without waiting for the slow body.
+let late = timeout(5ms) {
+    sleep(100ms)
+    "late"
+}
+print("late: ${late}")

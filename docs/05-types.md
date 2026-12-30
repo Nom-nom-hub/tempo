@@ -186,5 +186,38 @@ uses fs.read("docs/**"), fs.write("out/**"), net.get("api.github.com"),
 - No user-defined type classes yet (built-in constraints only).
 - Refinement types such as `text where len > 0` and `int where self > 0` are
   planned for M6 as library-level checked types, not as a core requirement.
-- The proof slice in `proof/` evaluates without the static checker; its values
-  are dynamically tagged. The checker in M2 enforces the rules above.
+- The stage 1 proof slice in `proof/` evaluates without the static checker;
+  its values are dynamically tagged. The M1 checker in `src/` enforces the
+  core rules above; see section 5.10 for its exact scope.
+
+## 5.10 M1 checker status
+
+The M1 checker (`src/checker*.blood`) enforces: declared types and local
+inference; nominal records with defaults and anonymous structural records;
+enums with exhaustive `when`; `Outcome`/`maybe` with `?`/`??`; `when` and `is`
+patterns; loop, `break`/`continue`, and `return` rules; tool calls typed as
+`Outcome<T, Fail>`; `.report` fields on any `Outcome`; and `verify ... else`
+blocks that must end in `raise` or `return`.
+
+Simplifications and gaps in M1 (also listed in `docs/03-grammar.md` §3.5):
+
+- Generics are rejected with `E_UNSUPPORTED`; `fn` and `Tool<...>` types are
+  not accepted yet. `uint` and `bytes` are carried as `int` and `text`.
+- `uses` and `raises` rows are parsed and recorded, not statically checked;
+  row subtyping and capability checking arrive with M2/M3. Any error kind is
+  accepted where `Failure` is expected, and `Outcome<T, E>` allows only
+  `E = Failure` in M1.
+- `Task<T>`, `Channel<T>`, `Stream<T>`, `Agent<A>`, `Memory<K, V>`, and
+  `any` are rejected with `E_UNSUPPORTED`.
+- Built-in type names (`Report`, `Task`, `Failure`, error kinds, `Outcome`,
+  `maybe`, `list`, `map`, and the value types) cannot name a record, enum, or
+  alias (`E_NAME`).
+- An `if` without `else` must have type `unit`, or its branch must always
+  exit (`return`, `raise`, `break`, `continue`).
+- Constants are checked in declaration order: a constant sees only earlier
+  constants; record defaults may use any constant.
+- `??` on a non-`Outcome`, non-`maybe` left side needs a fallback of the same
+  type and catches failures raised by the left side.
+- Tests are checked in a fresh scope: constants are visible, top-level `let`
+  bindings are not. A test target identifier must name a declared function,
+  tool, or workflow.

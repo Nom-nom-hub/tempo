@@ -1,71 +1,69 @@
-# Tempo example: an agent declaration and a coordinator that delegates tasks.
+# Tempo example: a coordinator runs two investigations in parallel (M1 form).
+#
+# Agent declarations arrive in M5 (see docs/samples/agent.tempo). This M1
+# version writes the same flow with ordinary functions and `parallel`.
+#
+# Run: tempo run examples/agent.tempo
+#
+# Output:
+#   reports: 2
+#   payments: payments owns billing (1 source)
+#   search: search owns search (1 source)
 
-record Ticket { id: text, repo: text, component: text, text: text }
-record Budget { steps: int, wall: duration }
+record Ticket { id: int, repo: text, component: text }
 record Owner { team: text, contact: text }
-record Evidence { summary: text, sources: list<text> }
-record Report { ticket: text, owner: Owner, evidence: list<Evidence> }
-record HelpRequest { ticket: text, question: text }
+record Evidence { summary: text, sources: int }
+record Finding { ticket: int, owner: Owner, evidence: Evidence }
 
-agent resolver
-    purpose "Find the owner of a component and gather evidence for a triage report."
-    uses net.get("api.github.com"), fs.read("docs/**"), memory.read("team.owners")
-    model none
-    messages HelpRequest
-{
-    fn lookup(repo: text, component: text) -> Owner
-        uses net.get("api.github.com"), fs.read("docs/**")
-        raises Failure
-    {
-        let codeowners = fs.read("docs/CODEOWNERS", repo: repo)?
-        # ... match component against codeowners and return the Owner
-        Owner { team: "payments", contact: "payments@acme.test" }
+fn lookup(repo: text, component: text) -> Owner raises Failure {
+    sleep(5ms)
+    if component == "" {
+        raise InvalidInput("empty component")
     }
-
-    task investigate(ticket: Ticket, budget: Budget) -> Report
-        uses net.get("api.github.com"), fs.read("docs/**"), memory.read("team.owners")
-        raises Failure
-    {
-        require_budget(budget)
-        let owner = lookup(ticket.repo, ticket.component)?
-        let evidence = parallel(limit: 3) {
-            codeowners: lookup(ticket.repo, ticket.component),
-            docs: search_docs(ticket.text, allow: "docs/**"),
-            history: similar_tickets(ticket.text, limit: 5),
-        }
-        let report = Report {
-            ticket: ticket.id,
-            owner: owner,
-            evidence: [Evidence { summary: "owner ${owner.team}", sources: [ticket.repo] }],
-        }
-        verify report.owner.team != "" else raise Unverified("owner team is empty")
-        report
+    let team = when component {
+        "billing" => "payments",
+        "search" => "search",
+        _ => "platform",
     }
+    Owner { team: team, contact: "${team}@acme.test" }
 }
 
-# Coordinator: one instance, two delegated tasks in parallel, a message, a clean stop.
-# `load_tickets` is a user-defined tool or function that reads tickets from memory.
-let tickets: list<Ticket> = load_tickets()
-let worker = resolver.start(
-    name: "resolver-1",
-    limits: { steps: 40, wall: 2m },
-)?
+fn gather_evidence(ticket: Ticket, owner: Owner) -> Evidence {
+    sleep(5ms)
+    Evidence { summary: "${owner.team} owns ${ticket.component}", sources: 1 }
+}
 
+fn investigate(ticket: Ticket, budget_ms: int) -> Finding raises Failure {
+    verify budget_ms > 0 else raise Limit("budget is empty")
+    let owner = lookup(ticket.repo, ticket.component)
+    let evidence = gather_evidence(ticket, owner)
+    Finding { ticket: ticket.id, owner: owner, evidence: evidence }
+}
+
+let tickets = [
+    Ticket { id: 1, repo: "acme/app", component: "billing" },
+    Ticket { id: 2, repo: "acme/app", component: "search" },
+]
+
+# Two delegated investigations run at the same time (at most 2 workers).
 let results = parallel(limit: 2) {
-    billing: worker.investigate(tickets[0], budget: Budget { steps: 12, wall: 60s }),
-    search:  worker.investigate(tickets[1], budget: Budget { steps: 12, wall: 60s }),
+    billing: investigate(tickets[0], 100),
+    search: investigate(tickets[1], 100),
 }
 
-let reports: list<Report> = []
+# Collect the reports; a failed arm reaches the coordinator as err(reason).
+let reports: list<Finding> = []
 for entry in [results.billing, results.search] {
     when entry {
         ok(report) => reports.push(report),
-        err(reason) => raise "investigation failed: ${reason.message}",
+        err(reason) => {
+            raise "investigation failed: ${reason.message}"
+        },
     }
 }
 
-worker.send(HelpRequest { ticket: tickets[0].id, question: "confirm owner with payments" })
-let reply = worker.receive(timeout: 10s)     # maybe<HelpRequest>
-worker.stop(grace: 5s, drain: true)
-
 verify reports.len() == 2 else raise Unverified("expected two reports")
+print("reports: ${reports.len()}")
+for report in reports {
+    print("${report.owner.team}: ${report.evidence.summary} (${report.evidence.sources} source)")
+}

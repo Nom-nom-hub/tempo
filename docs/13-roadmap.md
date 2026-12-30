@@ -9,7 +9,7 @@ end to end. A stage 1 proof already runs on Blood's VM engine (`proof/`).
 ### M0 — Stage 1: research and architecture (this turn)
 
 - Deliver: Blood research report, full spec set (`docs/`), five syntax
-  samples (`examples/`), and a Blood proof slice: lexer, parser, evaluator
+  samples (`examples/`, kept unchanged in `docs/samples/`), and a Blood proof slice: lexer, parser, evaluator
   that runs a hello script and a parallel example (`parallel`, `all`, `race`,
   `timeout`, `sequence`, `verify`) with 14 tests on `blood test --engine vm`.
 - Runnable result: `cd proof && blood test --engine vm` (verified green in
@@ -31,6 +31,25 @@ end to end. A stage 1 proof already runs on Blood's VM engine (`proof/`).
 - Tests: lexer, parser (incl. error recovery), evaluator unit tests; CLI
   integration; failure tests (parse errors, uncaught raise, exit codes).
 - Docs: README quickstart, CLI help, language guide draft.
+- **Status: implemented in `src/`** (29 tests on `blood test --engine vm`;
+  native `tempo.main` compiled with `blood check` only, not linked, because
+  this sandbox has no Clang 16+). M1 scope as built, with gaps recorded in
+  `docs/03-grammar.md` §3.5, `docs/04-semantics.md` §4.13, and
+  `docs/05-types.md` §5.10:
+  - full M1 grammar and checker for functions, tools, workflows, records,
+    enums, type aliases, constants, `test` blocks, `when`/`is`, loops,
+    `Outcome`/`maybe` with `?`/`??`, `raises`, `verify`/`verified`,
+    `parallel`/`all`/`race`/`timeout`/`sequence`, and the error kinds;
+  - tree-walking evaluator with real `std.tasks` concurrency and a
+    deterministic VM path; `tempo run`, `check`, `test`, `version`, `help`
+    as pure functions in `src/cli.blood` plus the `std.sys` shell;
+  - five runnable examples in `examples/` with documented output; the
+    original syntax samples moved unchanged to `docs/samples/`;
+  - deferred from the M1 bullet above: `tempo new`, JSON diagnostics with
+    spans, `--report`, `--seed`, stdlib json/math modules beyond the M1
+    builtins, static `uses`/`raises` rows, generics, modules/imports, tool
+    workers, and the target `cmd/tempo/...` layout. The checker is in M1 and
+    M2 work continues on rows, generics, and modules.
 
 ### M2 — Types, modules, packages, and tools as declarations
 
@@ -148,16 +167,16 @@ end to end. A stage 1 proof already runs on Blood's VM engine (`proof/`).
 | Architecture | `docs/11`, `docs/12` | M1+ `src/` layout |
 | Grammar definition | `docs/03-grammar.md` + `proof/` subset | full parser M1 |
 | Runtime spec | `docs/04-semantics.md`, `docs/11-runtime.md` | bytecode VM M3 |
-| Compiler | proof lexer/parser/evaluator (`proof/`) | type checker M2, bytecode M3 |
+| Compiler | proof lexer/parser/evaluator (`proof/`) | M1 grammar, checker, evaluator (`src/`); rows/types M2, bytecode M3 |
 | Parallel engine | proof `parallel`/`all`/`race`/`timeout`/`sequence` | full scheduler M3 |
-| Native tool system | spec `docs/07-tools.md`, sample `examples/tool.tempo` | M2 (declared), M4 (registry/workers) |
-| Agent primitives | spec `docs/08-agents.md`, sample `examples/agent.tempo` | M5 |
-| Memory subsystem | spec `docs/09-memory.md`, sample `examples/memory.tempo` | M3 (memory/file), M5 (table/session/migrations) |
+| Native tool system | spec `docs/07-tools.md`, sample `docs/samples/tool.tempo` | M2 (declared), M4 (registry/workers) |
+| Agent primitives | spec `docs/08-agents.md`, sample `docs/samples/agent.tempo` | M5 |
+| Memory subsystem | spec `docs/09-memory.md`, sample `docs/samples/memory.tempo` | M3 (memory/file), M5 (table/session/migrations) |
 | Security model | `docs/10-security.md` | enforcement M3, hardening M7 |
 | Stdlib | spec `docs/11-runtime.md` §11.6 | M1 onward |
-| CLI | proof runner (test-based) | M1 `tempo` binary, new verbs each milestone |
-| Examples and docs | `examples/`, `docs/`, `proof/examples/` | expanded each milestone |
-| Test suite | `proof/tempo_tests.blood` (14 tests) | unit/integration/failure tests per milestone |
+| CLI | proof runner (test-based) | M1 `tempo run/check/test` in `src/cli.blood`; native binary per milestone |
+| Examples and docs | `examples/` (M1 runnable), `docs/samples/` (approved samples), `docs/`, `proof/examples/` | expanded each milestone |
+| Test suite | `proof/tempo_tests.blood` (14 tests), `src/*_tests.blood` (29 M1 tests) | unit/integration/failure tests per milestone |
 | Benchmark suite | measurement plan `docs/06-parallel.md` §6.12 | M2 corpus, M3 scheduler, M4 tool/memory |
 | Cross-platform build instructions | `docs/12-platform.md`, `docs/01` §1.7 | verified per OS each milestone |
 

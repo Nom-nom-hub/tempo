@@ -1,8 +1,9 @@
 # 3. Grammar definition
 
-Status: design specification for Tempo 0.1. Stage 1 implements a declared subset
-of this grammar in Blood (`proof/`, see `proof/README.md`). Where the proof
-subset ends is marked in `13-roadmap.md`.
+Status: design specification for Tempo 0.1. M1 implements the full grammar in
+this document, except for the items rejected with `E_UNSUPPORTED` and the
+notes in section 3.5. The stage 1 proof subset (section 3.4) is kept in
+`proof/` for reference.
 
 ## 3.1 Source text and lexical rules
 
@@ -279,3 +280,47 @@ Not in the proof subset: modules/imports, the static type checker, records and
 enums as declarations, `when`, loops, `with`, agents, memory, `revise`, `test`
 declarations, `spawn`/`await`/`cancel`, `verified` blocks, `is` patterns.
 Those are specified here and scheduled in `13-roadmap.md`.
+
+## 3.5 M1 implementation notes and doc gaps
+
+These are gaps found while implementing M1 in `src/`. None adds a feature;
+each is a small clarification or a documented M1 simplification.
+
+1. **`??` is missing from the EBNF.** The token list (3.1) and the semantics
+   (docs/04) include `??`, but section 3.2 never shows it in `expr`. M1
+   parses `a ?? b` as a low-precedence binary operator, below `or`, and
+   parenthesizes as `(a) ?? (b)` through statements. It supplies a fallback
+   for `err`, `none`, or a raised failure from the left operand.
+2. **Unit literal `()`.** `primary` in the EBNF has no empty unit literal;
+   M1 accepts `()` as a value of type `unit`.
+3. **Raw strings.** Section 3.1 documents `r"..."`. M1 lexes `r#"..."#`
+   instead (the text ends at the first `"#`), because Tempo text often
+   contains double quotes. `r"..."` without hashes is not implemented.
+4. **No map literal.** `primary` has no map literal form. M1 builds maps with
+   the `map()` builtin and `put`/`get`/`delete` methods.
+5. **Enum case labels.** docs/05 writes `Rejected(reason: text)`, while the
+   EBNF `case` uses types only. M1 accepts optional `name:` labels inside
+   `(...)` and binds those fields by position; `{ ... }` remains the
+   named-field form.
+6. **Keyword field names after `.`.** `outcome.report.verified` ends in a
+   reserved keyword. M1 accepts any identifier word after `.` so report
+   fields such as `.verified` are reachable.
+7. **`text.len()` counts bytes.** M1 has no `chars()` or grapheme API; text
+   methods are `len`, `is_empty`, `trim`, `contains`, `starts_with`,
+   `ends_with`, `split`, `to_int`, `to_float`, `to_text`.
+8. **Statement-`if` typing.** An `if` without `else` must have type `unit`,
+   or its branch must always exit (`return`, `raise`, `break`, `continue`).
+9. **Clause placement.** Clauses (`uses`, `raises`, `requires`, `ensures`,
+   `purpose`, `version`) may appear in any order before the body `{`, as
+   section 3.3 note 7 says. A `requires` line after `{` is a body statement
+   and therefore a parse error.
+10. **Diagnostics and CLI scope.** M1 prints plain-text diagnostics
+    `path:line:col: error[CODE]: message` with codes `E_LEX`, `E_PARSE`,
+    `E_UNSUPPORTED`, `E_TYPE`, `E_NAME`, `E_ARITY`; runtime failures print
+    `Kind: message` with exit code 1. `--json` spans, `tempo new`,
+    `--report`, `--seed`, and `tempo doctor` from docs/11 are deferred.
+11. **Rejected in M1 with `E_UNSUPPORTED`.** The parser rejects `module`,
+    `import`, `agent`, `memory`, `session`, `revise`, and `task`. The checker
+    rejects `spawn`, `cancel`, `await`, `with`, generic declarations and
+    calls, `fn` and `Tool<...>` types, `Task`/`Channel`/`Stream`/`Agent`/
+    `Memory`/`any` types, and `Outcome<T, CustomError>` (M1 uses `Failure`).

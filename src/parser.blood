@@ -1,0 +1,1322 @@
+namespace tempo
+
+// Tempo M1 parser: the full M1 grammar in docs/03-grammar.md.
+// Agents, memory, session, revise, module, and import declarations are parsed as
+// keywords but rejected with E_UNSUPPORTED; they arrive in later milestones.
+
+pub struct Parser {
+    pub toks: Vec<Tok>
+    pub pos: u64
+    pub no_record: bool
+}
+
+pub struct FnHeader {
+    pub uses: Vec<str>
+    pub raises: Option<TypeExpr>
+    pub raises_never: bool
+    pub reqs: Vec<Expr>
+    pub ens: Vec<Expr>
+    pub purpose: str
+    pub version: str
+}
+
+pub fn mkerr(code: str, message: str, line: u64, col: u64) -> Raised {
+    Raised { code: code.clone(), message: message.clone(), line: line, col: col }
+}
+pub fn tok_at(p: Parser, idx: u64) -> Tok {
+    if idx < p.toks.len() {
+        p.toks[idx].clone()
+    } else {
+        Tok { kind: TokKind.End, line: 0u64, col: 0u64 }
+    }
+}
+
+pub fn p_kind(p: Parser) -> TokKind {
+    tok_at(p, p.pos).kind.clone()
+}
+
+pub fn p_kind2(p: Parser) -> TokKind {
+    tok_at(p, p.pos + 1u64).kind.clone()
+}
+
+pub fn p_kind3(p: Parser) -> TokKind {
+    tok_at(p, p.pos + 2u64).kind.clone()
+}
+
+pub fn p_line(p: Parser) -> u64 {
+    let t = tok_at(p, p.pos)
+    t.line
+}
+
+pub fn p_col(p: Parser) -> u64 {
+    let t = tok_at(p, p.pos)
+    t.col
+}
+
+pub fn p_bump(mut p: Parser) -> Tok {
+    let t = tok_at(p, p.pos)
+    if p.pos + 1u64 < p.toks.len() {
+        p.pos += 1u64
+    }
+    t
+}
+
+pub fn p_at_end(p: Parser) -> bool {
+    let k = p_kind(p)
+    match k {
+        .End => true,
+        _ => false,
+    }
+}
+
+pub fn is_word(k: TokKind, w: str) -> bool {
+    match k {
+        .Word(x) => x == w,
+        _ => false,
+    }
+}
+
+pub fn is_sym(k: TokKind, s: str) -> bool {
+    match k {
+        .Sym(x) => x == s,
+        _ => false,
+    }
+}
+
+pub fn word_of(k: TokKind) -> str {
+    match k {
+        .Word(x) => x.clone(),
+        _ => "",
+    }
+}
+
+pub fn sym_of(k: TokKind) -> str {
+    match k {
+        .Sym(x) => x.clone(),
+        _ => "",
+    }
+}
+
+pub fn starts_upper(w: str) -> bool {
+    if w.len() == 0u64 {
+        false
+    } else {
+        let b = w.byte(0u64)
+        b >= 65u8 && b <= 90u8
+    }
+}
+
+pub fn p_is_sep(k: TokKind) -> bool {
+    match k {
+        .Nl => true,
+        .Sym(s) => s == ";",
+        _ => false,
+    }
+}
+
+pub fn p_skip_nl(mut p: Parser) {
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        match k {
+            .Nl => {
+                p_bump(mut p)
+            },
+            _ => {
+                done = true
+            },
+        }
+    }
+}
+
+pub fn p_skip_seps(mut p: Parser) {
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        match k {
+            .Nl => {
+                p_bump(mut p)
+            },
+            .Sym(s) => {
+                if s == ";" {
+                    p_bump(mut p)
+                } else {
+                    done = true
+                }
+            },
+            _ => {
+                done = true
+            },
+        }
+    }
+}
+
+pub fn p_expect_sym(mut p: Parser, want: str) -> Tok fails { Raised } {
+    let k = p_kind(p)
+    if is_sym(k.clone(), want) {
+        return p_bump(mut p)
+    }
+    fail mkerr("E_PARSE", "expected '${want}', found ${show_kind(k)}", p_line(p), p_col(p))
+}
+
+pub fn p_expect_ident(mut p: Parser) -> str fails { Raised } {
+    let k = p_kind(p)
+    match k.clone() {
+        .Word(w) => {
+            if is_keyword(w.clone()) {
+                fail mkerr("E_PARSE", "keyword '${w}' cannot be used as a name", p_line(p), p_col(p))
+            }
+            p_bump(mut p)
+            w.clone()
+        },
+        _ => {
+            fail mkerr("E_PARSE", "expected a name, found ${show_kind(k)}", p_line(p), p_col(p))
+        },
+    }
+}
+
+pub fn p_expect_any_word(mut p: Parser) -> str fails { Raised } {
+    let k = p_kind(p)
+    match k.clone() {
+        .Word(w) => {
+            p_bump(mut p)
+            w.clone()
+        },
+        _ => {
+            fail mkerr("E_PARSE", "expected a name, found ${show_kind(k)}", p_line(p), p_col(p))
+        },
+    }
+}
+
+pub fn p_expect_text(mut p: Parser, what: str) -> str fails { Raised } {
+    let k = p_kind(p)
+    match k.clone() {
+        .Text(t) => {
+            p_bump(mut p)
+            t.clone()
+        },
+        .RawText(t) => {
+            p_bump(mut p)
+            t.clone()
+        },
+        _ => {
+            fail mkerr("E_PARSE", "expected a string after '${what}', found ${show_kind(k)}", p_line(p), p_col(p))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+pub fn p_type_params(mut p: Parser) -> Vec<str> fails { Raised } {
+    let out: Vec<str> = Vec.new()
+    let _open = p_expect_sym(mut p, "<")?
+    let closing = false
+    while !closing {
+        let name = p_expect_any_word(mut p)?
+        out.push(name)
+        let k = p_kind(p)
+        if is_sym(k, ",") {
+            p_bump(mut p)
+        } else if is_sym(k, ">") {
+            p_bump(mut p)
+            closing = true
+        } else {
+            fail mkerr("E_PARSE", "expected ',' or '>' in type parameters, found ${show_kind(k)}", p_line(p), p_col(p))
+        }
+    }
+    out
+}
+
+pub fn p_type(mut p: Parser) -> TypeExpr fails { Raised } {
+    let t = tok_at(p, p.pos)
+    let line = t.line
+    let col = t.col
+    let k = t.kind.clone()
+    match k {
+        .Word(w) => {
+            if w == "fn" {
+                p_bump(mut p)
+                let _open = p_expect_sym(mut p, "(")?
+                let params: Vec<TypeExpr> = Vec.new()
+                let closing = false
+                while !closing {
+                    let kk = p_kind(p)
+                    if is_sym(kk, ")") {
+                        p_bump(mut p)
+                        closing = true
+                    } else {
+                        let t1 = p_type(mut p)?
+                        params.push(t1)
+                        let k2 = p_kind(p)
+                        if is_sym(k2, ",") {
+                            p_bump(mut p)
+                        } else if is_sym(k2, ")") {
+                            p_bump(mut p)
+                            closing = true
+                        } else {
+                            fail mkerr("E_PARSE", "expected ',' or ')' in function type, found ${show_kind(k2)}", p_line(p), p_col(p))
+                        }
+                    }
+                }
+                let ret: Option<TypeExpr> = .None
+                if is_sym(p_kind(p), "->") {
+                    p_bump(mut p)
+                    ret = .Some(p_type(mut p)?)
+                }
+                return TypeExpr.Fn { params: params, ret: ret, line: line, col: col }
+            }
+            p_bump(mut p)
+            let name = w.clone()
+            let dotted = false
+            while !dotted && is_sym(p_kind(p), ".") {
+                p_bump(mut p)
+                let seg = p_expect_any_word(mut p)?
+                name.push(".")
+                name.push(seg)
+            }
+            let args: Vec<TypeExpr> = Vec.new()
+            if is_sym(p_kind(p), "<") {
+                p_bump(mut p)
+                let closing = false
+                while !closing {
+                    let a = p_type(mut p)?
+                    args.push(a)
+                    let k2 = p_kind(p)
+                    if is_sym(k2, ",") {
+                        p_bump(mut p)
+                    } else if is_sym(k2, ">") {
+                        p_bump(mut p)
+                        closing = true
+                    } else {
+                        fail mkerr("E_PARSE", "expected ',' or '>' in type arguments, found ${show_kind(k2)}", p_line(p), p_col(p))
+                    }
+                }
+            }
+            TypeExpr.Named { name: name, args: args, line: line, col: col }
+        },
+        .Sym(s) => {
+            if s == "{" {
+                p_bump(mut p)
+                let fields: Vec<(str, TypeExpr)> = Vec.new()
+                p_skip_seps(mut p)
+                let closing = false
+                while !closing {
+                    let kk = p_kind(p)
+                    if is_sym(kk, "}") {
+                        p_bump(mut p)
+                        closing = true
+                    } else {
+                        let fname = p_expect_ident(mut p)?
+                        let _c = p_expect_sym(mut p, ":")?
+                        let fty = p_type(mut p)?
+                        fields.push((fname, fty))
+                        let k2 = p_kind(p)
+                        if is_sym(k2, ",") {
+                            p_bump(mut p)
+                            p_skip_seps(mut p)
+                        } else if is_sym(k2, "}") {
+                            p_bump(mut p)
+                            closing = true
+                        } else if p_is_sep(k2) {
+                            p_skip_seps(mut p)
+                        } else {
+                            fail mkerr("E_PARSE", "expected ',' or '}' in record type, found ${show_kind(k2)}", p_line(p), p_col(p))
+                        }
+                    }
+                }
+                return TypeExpr.Record { fields: fields, line: line, col: col }
+            }
+            fail mkerr("E_PARSE", "expected a type, found ${show_kind(TokKind.Sym(s.clone()))}", line, col)
+        },
+        other => {
+            fail mkerr("E_PARSE", "expected a type, found ${show_kind(other)}", line, col)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Functions, tools, workflows
+// ---------------------------------------------------------------------------
+
+pub fn p_params(mut p: Parser) -> Vec<Param> fails { Raised } {
+    let _open = p_expect_sym(mut p, "(")?
+    let params: Vec<Param> = Vec.new()
+    let closing = false
+    while !closing {
+        let k = p_kind(p)
+        if is_sym(k, ")") {
+            p_bump(mut p)
+            closing = true
+        } else {
+            if is_word(p_kind(p), "move") {
+                p_bump(mut p)
+            }
+            let line = p_line(p)
+            let col = p_col(p)
+            let name = p_expect_ident(mut p)?
+            let _c = p_expect_sym(mut p, ":")?
+            let ty = p_type(mut p)?
+            let default: Option<Expr> = .None
+            if is_sym(p_kind(p), "=") {
+                p_bump(mut p)
+                default = .Some(p_expr(mut p)?)
+            }
+            params.push(Param { name: name, ty: ty, default: default, line: line, col: col })
+            let k2 = p_kind(p)
+            if is_sym(k2, ",") {
+                p_bump(mut p)
+            } else if is_sym(k2, ")") {
+                p_bump(mut p)
+                closing = true
+            } else {
+                fail mkerr("E_PARSE", "expected ',' or ')' in parameter list, found ${show_kind(k2)}", p_line(p), p_col(p))
+            }
+        }
+    }
+    params
+}
+
+// One "uses" clause: dotted capability names, optional balanced argument list,
+// continuing over a newline only after a comma.
+pub fn p_uses_clause(mut p: Parser, mut h: FnHeader) fails { Raised } {
+    let more = true
+    while more {
+        let name = p_expect_any_word(mut p)?
+        let full = name.clone()
+        let dotted = false
+        while !dotted && is_sym(p_kind(p), ".") {
+            p_bump(mut p)
+            let seg = p_expect_any_word(mut p)?
+            full.push(".")
+            full.push(seg)
+        }
+        if is_sym(p_kind(p), "(") {
+            p_bump(mut p)
+            let depth: u64 = 1u64
+            while depth > 0u64 {
+                if p_at_end(p) {
+                    fail mkerr("E_PARSE", "unterminated '(' in uses clause", p_line(p), p_col(p))
+                }
+                let kk = p_kind(p)
+                if is_sym(kk, "(") {
+                    depth += 1u64
+                } else if is_sym(kk, ")") {
+                    depth -= 1u64
+                }
+                p_bump(mut p)
+            }
+        }
+        h.uses.push(full)
+        let k = p_kind(p)
+        if is_sym(k, ",") {
+            p_bump(mut p)
+            p_skip_nl(mut p)
+        } else {
+            more = false
+        }
+    }
+}
+
+pub fn tok_version_text(k: TokKind) -> str {
+    match k {
+        .Num(n) => "${n}",
+        .Float(s) => s.clone(),
+        .Word(w) => w.clone(),
+        .Sym(s) => s.clone(),
+        .Dur(d) => "${d}",
+        .Text(t) => t.clone(),
+        .RawText(t) => t.clone(),
+        .Nl => "",
+        .End => "",
+    }
+}
+
+pub fn p_version_clause(mut p: Parser) -> str {
+    let out = ""
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        match k.clone() {
+            .Nl => {
+                done = true
+            },
+            .End => {
+                done = true
+            },
+            .Sym(s) => {
+                if s == "{" {
+                    done = true
+                } else {
+                    out.push(s.clone())
+                    p_bump(mut p)
+                }
+            },
+            .Word(w) => {
+                out.push(w.clone())
+                p_bump(mut p)
+            },
+            other => {
+                out.push(tok_version_text(other))
+                p_bump(mut p)
+            },
+        }
+    }
+    out
+}
+
+pub fn p_clauses(mut p: Parser, mut h: FnHeader) fails { Raised } {
+    let done = false
+    while !done {
+        p_skip_nl(mut p)
+        let k = p_kind(p)
+        if is_sym(k.clone(), "{") {
+            done = true
+        } else if is_word(k.clone(), "uses") {
+            p_bump(mut p)
+            p_uses_clause(mut p, mut h)?
+        } else if is_word(k.clone(), "raises") {
+            p_bump(mut p)
+            if is_word(p_kind(p), "never") {
+                p_bump(mut p)
+                h.raises_never = true
+            } else {
+                h.raises = .Some(p_type(mut p)?)
+            }
+        } else if is_word(k.clone(), "requires") {
+            p_bump(mut p)
+            h.reqs.push(p_expr(mut p)?)
+        } else if is_word(k.clone(), "ensures") {
+            p_bump(mut p)
+            h.ens.push(p_expr(mut p)?)
+        } else if is_word(k.clone(), "purpose") {
+            p_bump(mut p)
+            h.purpose = p_expect_text(mut p, "purpose")?
+        } else if is_word(k.clone(), "version") {
+            p_bump(mut p)
+            h.version = p_version_clause(mut p)
+        } else {
+            fail mkerr("E_PARSE", "expected '{' or a clause, found ${show_kind(k)}", p_line(p), p_col(p))
+        }
+    }
+}
+
+pub fn p_fn_decl(mut p: Parser, kind: str, line: u64, col: u64) -> FnDecl fails { Raised } {
+    let name = p_expect_ident(mut p)?
+    let tparams: Vec<str> = Vec.new()
+    if is_sym(p_kind(p), "<") {
+        tparams = p_type_params(mut p)?
+    }
+    let params = p_params(mut p)?
+    let ret: Option<TypeExpr> = .None
+    let h = FnHeader {
+        uses: Vec.new(),
+        raises: .None,
+        raises_never: false,
+        reqs: Vec.new(),
+        ens: Vec.new(),
+        purpose: "",
+        version: "",
+    }
+    let header_done = false
+    while !header_done {
+        p_skip_nl(mut p)
+        let k = p_kind(p)
+        if is_sym(k.clone(), "->") {
+            p_bump(mut p)
+            ret = .Some(p_type(mut p)?)
+        } else if is_sym(k.clone(), "{") {
+            header_done = true
+        } else if is_word(k.clone(), "uses") || is_word(k.clone(), "raises") || is_word(k.clone(), "requires")
+            || is_word(k.clone(), "ensures") || is_word(k.clone(), "purpose") || is_word(k.clone(), "version") {
+            // Re-enter the shared clause parser; it stops at the next '{'.
+            p_clauses(mut p, mut h)?
+        } else {
+            fail mkerr("E_PARSE", "expected '{' or a clause, found ${show_kind(k)}", p_line(p), p_col(p))
+        }
+    }
+    let body = p_block(mut p)?
+    FnDecl {
+        name: name,
+        kind: kind.clone(),
+        type_params: tparams,
+        params: params,
+        ret: ret,
+        uses: h.uses,
+        raises: h.raises,
+        raises_never: h.raises_never,
+        reqs: h.reqs,
+        ens: h.ens,
+        purpose: h.purpose,
+        version: h.version,
+        body: body,
+        line: line,
+        col: col,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Records, enums, aliases, constants, tests
+// ---------------------------------------------------------------------------
+
+pub fn p_record_decl(mut p: Parser, line: u64, col: u64) -> RecordDecl fails { Raised } {
+    let name = p_expect_ident(mut p)?
+    let tparams: Vec<str> = Vec.new()
+    if is_sym(p_kind(p), "<") {
+        tparams = p_type_params(mut p)?
+    }
+    let _open = p_expect_sym(mut p, "{")?
+    let fields: Vec<FieldDecl> = Vec.new()
+    p_skip_seps(mut p)
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k, "}") {
+            p_bump(mut p)
+            done = true
+        } else if p_at_end(p) {
+            fail mkerr("E_PARSE", "unexpected end of input in record '${name}'", p_line(p), p_col(p))
+        } else {
+            let fline = p_line(p)
+            let fcol = p_col(p)
+            let fname = p_expect_ident(mut p)?
+            let _c = p_expect_sym(mut p, ":")?
+            let fty = p_type(mut p)?
+            let default: Option<Expr> = .None
+            if is_sym(p_kind(p), "=") {
+                p_bump(mut p)
+                default = .Some(p_expr(mut p)?)
+            }
+            fields.push(FieldDecl { name: fname, ty: fty, default: default, line: fline, col: fcol })
+            let k2 = p_kind(p)
+            if is_sym(k2, ",") {
+                p_bump(mut p)
+                p_skip_seps(mut p)
+            } else if is_sym(k2, "}") {
+                p_bump(mut p)
+                done = true
+            } else if p_is_sep(k2) {
+                p_skip_seps(mut p)
+            } else {
+                fail mkerr("E_PARSE", "expected ',', newline, or '}' in record, found ${show_kind(k2)}", p_line(p), p_col(p))
+            }
+        }
+    }
+    RecordDecl { name: name, type_params: tparams, fields: fields, line: line, col: col }
+}
+
+pub fn p_enum_decl(mut p: Parser, line: u64, col: u64) -> EnumDecl fails { Raised } {
+    let name = p_expect_ident(mut p)?
+    let tparams: Vec<str> = Vec.new()
+    if is_sym(p_kind(p), "<") {
+        tparams = p_type_params(mut p)?
+    }
+    let _open = p_expect_sym(mut p, "{")?
+    let cases: Vec<CaseDecl> = Vec.new()
+    p_skip_seps(mut p)
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k, "}") {
+            p_bump(mut p)
+            done = true
+        } else if p_at_end(p) {
+            fail mkerr("E_PARSE", "unexpected end of input in enum '${name}'", p_line(p), p_col(p))
+        } else {
+            let cline = p_line(p)
+            let ccol = p_col(p)
+            let cname = p_expect_ident(mut p)?
+            let positional: Vec<TypeExpr> = Vec.new()
+            let named: Vec<(str, TypeExpr)> = Vec.new()
+            let k1 = p_kind(p)
+            if is_sym(k1, "(") {
+                p_bump(mut p)
+                let closing = false
+                while !closing {
+                    let kk = p_kind(p)
+                    if is_sym(kk, ")") {
+                        p_bump(mut p)
+                        closing = true
+                    } else {
+                        // docs/05 section 5.3 writes Rejected(reason: text); the label is optional
+                        let kfirst = p_kind(p)
+                        let ksecond = p_kind2(p)
+                        let is_label = false
+                        match kfirst.clone() {
+                            .Word(_) => {
+                                if is_sym(ksecond.clone(), ":") {
+                                    is_label = true
+                                }
+                            },
+                            _ => {}
+                        }
+                        if is_label {
+                            p_bump(mut p)
+                            let _c = p_expect_sym(mut p, ":")?
+                        }
+                        let t1 = p_type(mut p)?
+                        positional.push(t1)
+                        let k2 = p_kind(p)
+                        if is_sym(k2, ",") {
+                            p_bump(mut p)
+                        } else if is_sym(k2, ")") {
+                            p_bump(mut p)
+                            closing = true
+                        } else {
+                            fail mkerr("E_PARSE", "expected ',' or ')' in enum case, found ${show_kind(k2)}", p_line(p), p_col(p))
+                        }
+                    }
+                }
+            } else if is_sym(k1, "{") {
+                p_bump(mut p)
+                p_skip_seps(mut p)
+                let closing = false
+                while !closing {
+                    let kk = p_kind(p)
+                    if is_sym(kk, "}") {
+                        p_bump(mut p)
+                        closing = true
+                    } else {
+                        let fname = p_expect_ident(mut p)?
+                        let _c = p_expect_sym(mut p, ":")?
+                        let fty = p_type(mut p)?
+                        named.push((fname, fty))
+                        let k2 = p_kind(p)
+                        if is_sym(k2, ",") {
+                            p_bump(mut p)
+                            p_skip_seps(mut p)
+                        } else if is_sym(k2, "}") {
+                            p_bump(mut p)
+                            closing = true
+                        } else if p_is_sep(k2) {
+                            p_skip_seps(mut p)
+                        } else {
+                            fail mkerr("E_PARSE", "expected ',' or '}' in enum case, found ${show_kind(k2)}", p_line(p), p_col(p))
+                        }
+                    }
+                }
+            }
+            cases.push(CaseDecl { name: cname, positional: positional, named: named, line: cline, col: ccol })
+            let k2 = p_kind(p)
+            if is_sym(k2, ",") {
+                p_bump(mut p)
+                p_skip_seps(mut p)
+            } else if is_sym(k2, "}") {
+                p_bump(mut p)
+                done = true
+            } else if p_is_sep(k2) {
+                p_skip_seps(mut p)
+            } else {
+                fail mkerr("E_PARSE", "expected ',', newline, or '}' in enum, found ${show_kind(k2)}", p_line(p), p_col(p))
+            }
+        }
+    }
+    EnumDecl { name: name, type_params: tparams, cases: cases, line: line, col: col }
+}
+
+pub fn p_alias_decl(mut p: Parser, line: u64, col: u64) -> AliasDecl fails { Raised } {
+    let name = p_expect_ident(mut p)?
+    let _eq = p_expect_sym(mut p, "=")?
+    let ty = p_type(mut p)?
+    AliasDecl { name: name, ty: ty, line: line, col: col }
+}
+
+pub fn p_const_decl(mut p: Parser, line: u64, col: u64) -> ConstDecl fails { Raised } {
+    let name = p_expect_ident(mut p)?
+    let _c = p_expect_sym(mut p, ":")?
+    let ty = p_type(mut p)?
+    let _eq = p_expect_sym(mut p, "=")?
+    let value = p_expr(mut p)?
+    ConstDecl { name: name, ty: ty, value: value, line: line, col: col }
+}
+
+pub fn p_test_decl(mut p: Parser, line: u64, col: u64) -> TestDecl fails { Raised } {
+    let target: Option<str> = .None
+    let k = p_kind(p)
+    match k.clone() {
+        .Word(w) => {
+            let k2 = p_kind2(p)
+            let is_str = match k2 {
+                .Text(_) => true,
+                .RawText(_) => true,
+                _ => false,
+            }
+            if !is_str {
+                fail mkerr("E_PARSE", "expected a test name string after 'test'", p_line(p), p_col(p))
+            }
+            p_bump(mut p)
+            target = .Some(w.clone())
+        },
+        _ => {}
+    }
+    let name = p_expect_text(mut p, "test")?
+    let body = p_block(mut p)?
+    TestDecl { target: target, name: name, body: body, line: line, col: col }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+pub fn p_block(mut p: Parser) -> Vec<Stmt> fails { Raised } {
+    let _open = p_expect_sym(mut p, "{")?
+    let stmts: Vec<Stmt> = Vec.new()
+    p_skip_seps(mut p)
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k.clone(), "}") {
+            p_bump(mut p)
+            done = true
+        } else if p_at_end(p) {
+            fail mkerr("E_PARSE", "unexpected end of input, expected '}'", p_line(p), p_col(p))
+        } else {
+            let st = p_stmt(mut p)?
+            stmts.push(st)
+            let k2 = p_kind(p)
+            if p_at_end(p) {
+                fail mkerr("E_PARSE", "unexpected end of input, expected '}'", p_line(p), p_col(p))
+            } else if is_sym(k2.clone(), "}") {
+                p_bump(mut p)
+                done = true
+            } else if p_is_sep(k2.clone()) {
+                p_skip_seps(mut p)
+            } else {
+                fail mkerr("E_PARSE", "expected a newline or ';' after statement, found ${show_kind(k2)}", p_line(p), p_col(p))
+            }
+        }
+    }
+    stmts
+}
+
+pub fn p_try_place(mut p: Parser) -> Option<Place> {
+    let t = tok_at(p, p.pos)
+    let k = t.kind.clone()
+    let first = match k {
+        .Word(w) => {
+            if is_keyword(w.clone()) {
+                return Option.None
+            }
+            w.clone()
+        },
+        _ => {
+            return Option.None
+        },
+    }
+    p_bump(mut p)
+    let place = Place.Name { name: first, line: t.line, col: t.col }
+    let done = false
+    while !done {
+        let kk = p_kind(p)
+        if is_sym(kk, ".") {
+            let k2 = p_kind2(p)
+            let fname = match k2 {
+                .Word(w) => {
+                    if is_keyword(w.clone()) {
+                        return Option.None
+                    }
+                    w.clone()
+                },
+                _ => {
+                    return Option.None
+                },
+            }
+            let ft = tok_at(p, p.pos + 1u64)
+            p_bump(mut p)
+            p_bump(mut p)
+            place = Place.Field { base: place, name: fname, line: ft.line, col: ft.col }
+        } else if is_sym(kk, "[") {
+            let kt = tok_at(p, p.pos)
+            p_bump(mut p)
+            let r: Result<Expr, Raised> = try p_expr(mut p)
+            match r {
+                .Ok(idx) => {
+                    let rc: Result<Tok, Raised> = try p_expect_sym(mut p, "]")
+                    match rc {
+                        .Ok(_) => {
+                            place = Place.Index { base: place, index: idx, line: kt.line, col: kt.col }
+                        },
+                        .Err(_) => {
+                            return Option.None
+                        },
+                    }
+                },
+                .Err(_) => {
+                    return Option.None
+                },
+            }
+        } else {
+            done = true
+        }
+    }
+    Option.Some(place)
+}
+
+pub fn p_is_assign_op(k: TokKind) -> bool {
+    is_sym(k.clone(), "=") || is_sym(k.clone(), "+=") || is_sym(k.clone(), "-=")
+}
+
+pub fn p_stmt(mut p: Parser) -> Stmt fails { Raised } {
+    let t = tok_at(p, p.pos)
+    let line = t.line
+    let col = t.col
+    let k = t.kind.clone()
+    if is_word(k.clone(), "let") {
+        p_bump(mut p)
+        let pat = p_pattern(mut p)?
+        let ty: Option<TypeExpr> = .None
+        if is_sym(p_kind(p), ":") {
+            p_bump(mut p)
+            ty = .Some(p_type(mut p)?)
+        }
+        let _eq = p_expect_sym(mut p, "=")?
+        let value = p_expr(mut p)?
+        return Stmt.Let { pat: pat, ty: ty, value: value, line: line, col: col }
+    }
+    if is_word(k.clone(), "verify") {
+        p_bump(mut p)
+        let cond = p_expr(mut p)?
+        let otherwise: VerifyElse = .NoneE
+        if is_word(p_kind(p), "else") {
+            p_bump(mut p)
+            if is_word(p_kind(p), "raise") {
+                p_bump(mut p)
+                let value = p_expr(mut p)?
+                otherwise = VerifyElse.RaiseE { value: value }
+            } else {
+                let body = p_block(mut p)?
+                otherwise = VerifyElse.BlockE { body: body }
+            }
+        }
+        return Stmt.Verify { cond: cond, otherwise: otherwise, line: line, col: col }
+    }
+    if is_word(k.clone(), "raise") {
+        p_bump(mut p)
+        let value = p_expr(mut p)?
+        return Stmt.Raise { value: value, line: line, col: col }
+    }
+    if is_word(k.clone(), "return") {
+        p_bump(mut p)
+        let k2 = p_kind(p)
+        let end = match k2.clone() {
+            .Nl => true,
+            .End => true,
+            .Sym(s) => s == ";" || s == "}",
+            _ => false,
+        }
+        if end {
+            return Stmt.Return { value: .None, line: line, col: col }
+        }
+        let value = p_expr(mut p)?
+        return Stmt.Return { value: .Some(value), line: line, col: col }
+    }
+    if is_word(k.clone(), "for") {
+        p_bump(mut p)
+        let pat = p_pattern(mut p)?
+        if !is_word(p_kind(p), "in") {
+            let kk = p_kind(p)
+            fail mkerr("E_PARSE", "expected 'in' in for loop, found ${show_kind(kk)}", p_line(p), p_col(p))
+        }
+        p_bump(mut p)
+        let old = p.no_record
+        p.no_record = true
+        let iter = p_expr(mut p)?
+        p.no_record = old
+        let body = p_block(mut p)?
+        return Stmt.For { pat: pat, iter: iter, body: body, line: line, col: col }
+    }
+    if is_word(k.clone(), "while") {
+        p_bump(mut p)
+        let old = p.no_record
+        p.no_record = true
+        let cond = p_expr(mut p)?
+        p.no_record = old
+        let body = p_block(mut p)?
+        return Stmt.While { cond: cond, body: body, line: line, col: col }
+    }
+    if is_word(k.clone(), "break") {
+        p_bump(mut p)
+        return Stmt.Break { line: line, col: col }
+    }
+    if is_word(k.clone(), "continue") {
+        p_bump(mut p)
+        return Stmt.Continue { line: line, col: col }
+    }
+    // Assignment if the tokens form a place followed by =, +=, or -=.
+    let saved = p.pos
+    let place = p_try_place(mut p)
+    let at_op = p_is_assign_op(p_kind(p))
+    match place {
+        .Some(pl) => {
+            if at_op {
+                let op = sym_of(p_bump(mut p).kind.clone())
+                let value = p_expr(mut p)?
+                return Stmt.Assign { target: pl, op: op, value: value, line: line, col: col }
+            }
+        },
+        .None => {}
+    }
+    p.pos = saved
+    let e = p_expr(mut p)?
+    Stmt.ExprStmt { expr: e, line: line, col: col }
+}
+
+// ---------------------------------------------------------------------------
+// Patterns
+// ---------------------------------------------------------------------------
+
+pub fn p_pattern_fields(mut p: Parser) -> Vec<(str, Pattern)> fails { Raised } {
+    let _open = p_expect_sym(mut p, "{")?
+    let fields: Vec<(str, Pattern)> = Vec.new()
+    p_skip_seps(mut p)
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k, "}") {
+            p_bump(mut p)
+            done = true
+        } else if p_at_end(p) {
+            fail mkerr("E_PARSE", "unexpected end of input in record pattern", p_line(p), p_col(p))
+        } else {
+            let fname = p_expect_ident(mut p)?
+            let pat: Pattern = Pattern.Wild { line: 0u64, col: 0u64 }
+            if is_sym(p_kind(p), ":") {
+                p_bump(mut p)
+                pat = p_pattern(mut p)?
+            } else {
+                let ft = tok_at(p, p.pos)
+                pat = Pattern.Ident { name: fname.clone(), line: ft.line, col: ft.col }
+            }
+            fields.push((fname, pat))
+            let k2 = p_kind(p)
+            if is_sym(k2, ",") {
+                p_bump(mut p)
+                p_skip_seps(mut p)
+            } else if is_sym(k2, "}") {
+                p_bump(mut p)
+                done = true
+            } else if p_is_sep(k2) {
+                p_skip_seps(mut p)
+            } else {
+                fail mkerr("E_PARSE", "expected ',', newline, or '}' in pattern, found ${show_kind(k2)}", p_line(p), p_col(p))
+            }
+        }
+    }
+    fields
+}
+
+pub fn decode_plain(raw: str, line: u64, col: u64) -> str fails { Raised } {
+    let out = ""
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 92u8 {
+            if i + 1u64 >= n {
+                fail mkerr("E_LEX", "unterminated escape sequence in string", line, col)
+            }
+            let e = raw.byte(i + 1u64)
+            if e == 110u8 {
+                out.push("\n")
+            } else if e == 116u8 {
+                out.push("\t")
+            } else if e == 114u8 {
+                out.push("\r")
+            } else if e == 92u8 {
+                out.push("\\")
+            } else if e == 34u8 {
+                out.push("\"")
+            } else if e == 36u8 {
+                out.push("$")
+            } else if e == 123u8 {
+                out.push("{")
+            } else if e == 125u8 {
+                out.push("}")
+            } else if e == 48u8 {
+                out.push("\u{0}")
+            } else {
+                fail mkerr("E_LEX", "unknown escape sequence in string", line, col)
+            }
+            i += 2u64
+        } else {
+            out.push(raw[i..i + 1u64].clone())
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn p_pattern(mut p: Parser) -> Pattern fails { Raised } {
+    let t = tok_at(p, p.pos)
+    let line = t.line
+    let col = t.col
+    let k = t.kind.clone()
+    match k {
+        .Word(w) => {
+            if w == "_" {
+                p_bump(mut p)
+                return Pattern.Wild { line: line, col: col }
+            }
+            if w == "none" {
+                p_bump(mut p)
+                return Pattern.NoneP { line: line, col: col }
+            }
+            if w == "true" {
+                p_bump(mut p)
+                return Pattern.Lit { lit: Lit.Bool(true), line: line, col: col }
+            }
+            if w == "false" {
+                p_bump(mut p)
+                return Pattern.Lit { lit: Lit.Bool(false), line: line, col: col }
+            }
+            if w == "some" && is_sym(p_kind2(p), "(") {
+                p_bump(mut p)
+                p_bump(mut p)
+                let inner = p_pattern(mut p)?
+                let _c = p_expect_sym(mut p, ")")?
+                return Pattern.SomeP { inner: inner, line: line, col: col }
+            }
+            if w == "ok" && is_sym(p_kind2(p), "(") {
+                p_bump(mut p)
+                p_bump(mut p)
+                let inner = p_pattern(mut p)?
+                let _c = p_expect_sym(mut p, ")")?
+                return Pattern.OkP { inner: inner, line: line, col: col }
+            }
+            if w == "err" && is_sym(p_kind2(p), "(") {
+                p_bump(mut p)
+                p_bump(mut p)
+                let inner = p_pattern(mut p)?
+                let _c = p_expect_sym(mut p, ")")?
+                return Pattern.ErrP { inner: inner, line: line, col: col }
+            }
+            if is_keyword(w.clone()) {
+                fail mkerr("E_PARSE", "unexpected keyword '${w}' in pattern", line, col)
+            }
+            p_bump(mut p)
+            let nk = p_kind(p)
+            if is_sym(nk.clone(), "(") {
+                p_bump(mut p)
+                let args: Vec<Pattern> = Vec.new()
+                if is_sym(p_kind(p), ")") {
+                    p_bump(mut p)
+                } else {
+                    let closing = false
+                    while !closing {
+                        let a = p_pattern(mut p)?
+                        args.push(a)
+                        let k2 = p_kind(p)
+                        if is_sym(k2, ",") {
+                            p_bump(mut p)
+                        } else if is_sym(k2, ")") {
+                            p_bump(mut p)
+                            closing = true
+                        } else {
+                            fail mkerr("E_PARSE", "expected ',' or ')' in pattern, found ${show_kind(k2)}", p_line(p), p_col(p))
+                        }
+                    }
+                }
+                return Pattern.Ctor { name: w, args: args, fields: Vec.new(), line: line, col: col }
+            }
+            if is_sym(nk.clone(), "{") && starts_upper(w.clone()) {
+                let fields = p_pattern_fields(mut p)?
+                return Pattern.RecordP { name: w, fields: fields, line: line, col: col }
+            }
+            if starts_upper(w.clone()) {
+                return Pattern.Ctor { name: w, args: Vec.new(), fields: Vec.new(), line: line, col: col }
+            }
+            Pattern.Ident { name: w, line: line, col: col }
+        },
+        .Num(n) => {
+            p_bump(mut p)
+            Pattern.Lit { lit: Lit.Int(n), line: line, col: col }
+        },
+        .Float(s) => {
+            p_bump(mut p)
+            let v = float_text(s.clone(), line, col)?
+            Pattern.Lit { lit: Lit.Float(v), line: line, col: col }
+        },
+        .Dur(d) => {
+            p_bump(mut p)
+            Pattern.Lit { lit: Lit.Dur(d), line: line, col: col }
+        },
+        .Text(raw) => {
+            p_bump(mut p)
+            let s = decode_plain(raw.clone(), line, col)?
+            Pattern.Lit { lit: Lit.Text(s), line: line, col: col }
+        },
+        .RawText(s) => {
+            p_bump(mut p)
+            Pattern.Lit { lit: Lit.Text(s), line: line, col: col }
+        },
+        .Sym(s) => {
+            if s == "-" {
+                p_bump(mut p)
+                let k2 = p_kind(p)
+                match k2.clone() {
+                    .Num(n) => {
+                        p_bump(mut p)
+                        return Pattern.Lit { lit: Lit.Int(0i64 - n), line: line, col: col }
+                    },
+                    .Float(fs) => {
+                        p_bump(mut p)
+                        let v = float_text(fs.clone(), line, col)?
+                        return Pattern.Lit { lit: Lit.Float(0.0 - v), line: line, col: col }
+                    },
+                    other => {
+                        fail mkerr("E_PARSE", "expected a number after '-' in pattern, found ${show_kind(other)}", p_line(p), p_col(p))
+                    },
+                }
+            }
+            if s == "{" {
+                let fields = p_pattern_fields(mut p)?
+                return Pattern.RecordP { name: "", fields: fields, line: line, col: col }
+            }
+            fail mkerr("E_PARSE", "expected a pattern, found ${show_kind(TokKind.Sym(s.clone()))}", line, col)
+        },
+        other => {
+            fail mkerr("E_PARSE", "expected a pattern, found ${show_kind(other)}", line, col)
+        },
+    }
+}
+
+pub fn p_test_pattern(mut p: Parser) -> TestPattern fails { Raised } {
+    let t = tok_at(p, p.pos)
+    let line = t.line
+    let col = t.col
+    let k = t.kind.clone()
+    match k {
+        .Word(w) => {
+            if w == "_" {
+                p_bump(mut p)
+                return TestPattern.Wild
+            }
+            if w == "none" {
+                p_bump(mut p)
+                return TestPattern.NoneT
+            }
+            if w == "true" {
+                p_bump(mut p)
+                return TestPattern.Lit(Lit.Bool(true))
+            }
+            if w == "false" {
+                p_bump(mut p)
+                return TestPattern.Lit(Lit.Bool(false))
+            }
+            if w == "some" && is_sym(p_kind2(p), "(") {
+                p_bump(mut p)
+                p_bump(mut p)
+                let inner = p_test_pattern(mut p)?
+                let _c = p_expect_sym(mut p, ")")?
+                return TestPattern.SomeT(inner)
+            }
+            if w == "ok" && is_sym(p_kind2(p), "(") {
+                p_bump(mut p)
+                p_bump(mut p)
+                let inner = p_test_pattern(mut p)?
+                let _c = p_expect_sym(mut p, ")")?
+                return TestPattern.OkT(inner)
+            }
+            if w == "err" && is_sym(p_kind2(p), "(") {
+                p_bump(mut p)
+                p_bump(mut p)
+                let inner = p_test_pattern(mut p)?
+                let _c = p_expect_sym(mut p, ")")?
+                return TestPattern.ErrT(inner)
+            }
+            if is_keyword(w.clone()) {
+                fail mkerr("E_PARSE", "unexpected keyword '${w}' in pattern", line, col)
+            }
+            p_bump(mut p)
+            if is_sym(p_kind(p), "(") {
+                p_bump(mut p)
+                let args: Vec<TestPattern> = Vec.new()
+                if is_sym(p_kind(p), ")") {
+                    p_bump(mut p)
+                } else {
+                    let closing = false
+                    while !closing {
+                        let a = p_test_pattern(mut p)?
+                        args.push(a)
+                        let k2 = p_kind(p)
+                        if is_sym(k2, ",") {
+                            p_bump(mut p)
+                        } else if is_sym(k2, ")") {
+                            p_bump(mut p)
+                            closing = true
+                        } else {
+                            fail mkerr("E_PARSE", "expected ',' or ')' in pattern, found ${show_kind(k2)}", p_line(p), p_col(p))
+                        }
+                    }
+                }
+                return TestPattern.CtorT { name: w, args: args }
+            }
+            TestPattern.IdentT(w)
+        },
+        .Num(n) => {
+            p_bump(mut p)
+            TestPattern.Lit(Lit.Int(n))
+        },
+        .Float(s) => {
+            p_bump(mut p)
+            let v = float_text(s.clone(), line, col)?
+            TestPattern.Lit(Lit.Float(v))
+        },
+        .Dur(d) => {
+            p_bump(mut p)
+            TestPattern.Lit(Lit.Dur(d))
+        },
+        .Text(raw) => {
+            p_bump(mut p)
+            let s = decode_plain(raw.clone(), line, col)?
+            TestPattern.Lit(Lit.Text(s))
+        },
+        .RawText(s) => {
+            p_bump(mut p)
+            TestPattern.Lit(Lit.Text(s))
+        },
+        .Sym(s) => {
+            if s == "-" {
+                p_bump(mut p)
+                let k2 = p_kind(p)
+                match k2.clone() {
+                    .Num(n) => {
+                        p_bump(mut p)
+                        return TestPattern.Lit(Lit.Int(0i64 - n))
+                    },
+                    .Float(fs) => {
+                        p_bump(mut p)
+                        let v = float_text(fs.clone(), line, col)?
+                        return TestPattern.Lit(Lit.Float(0.0 - v))
+                    },
+                    other => {
+                        fail mkerr("E_PARSE", "expected a number after '-' in pattern, found ${show_kind(other)}", p_line(p), p_col(p))
+                    },
+                }
+            }
+            if s == "(" {
+                p_bump(mut p)
+                let alts: Vec<TestPattern> = Vec.new()
+                let first = p_test_pattern(mut p)?
+                alts.push(first)
+                let more = true
+                while more {
+                    if is_sym(p_kind(p), "|") {
+                        p_bump(mut p)
+                        let nxt = p_test_pattern(mut p)?
+                        alts.push(nxt)
+                    } else {
+                        more = false
+                    }
+                }
+                let _c = p_expect_sym(mut p, ")")?
+                return TestPattern.OrT(alts)
+            }
+            fail mkerr("E_PARSE", "expected a pattern, found ${show_kind(TokKind.Sym(s.clone()))}", line, col)
+        },
+        other => {
+            fail mkerr("E_PARSE", "expected a pattern, found ${show_kind(other)}", line, col)
+        },
+    }
+}
