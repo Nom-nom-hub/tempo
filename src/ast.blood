@@ -201,7 +201,16 @@ pub struct TestDecl {
     pub col: u64
 }
 
+pub struct ImportDecl {
+    pub path: str
+    pub alias: str
+    pub line: u64
+    pub col: u64
+}
+
 pub struct Program {
+    pub module_name: str
+    pub imports: Vec<ImportDecl>
     pub fns: Vec<FnDecl>
     pub records: Vec<RecordDecl>
     pub enums: Vec<EnumDecl>
