@@ -93,7 +93,7 @@ pub fn bind_fn_env(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec
                         got = true
                     }
                 },
-                .None => {},
+                .None => {}
             }
             j = j + 1u64
         }
@@ -106,7 +106,7 @@ pub fn bind_fn_env(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec
                     },
                     .None => {
                         scanning = false
-                    },
+                    }
                 }
             }
             if pos < arg_names.len() {
@@ -159,7 +159,7 @@ pub fn call_fn(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Val
             .Err(er) => {
                 merge_out(mut acc, er.out.clone())
                 fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
-            },
+            }
         }
         merge_out(mut acc, rev.out.clone())
         acc.steps = acc.steps + rev.steps
@@ -193,7 +193,7 @@ pub fn call_fn(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Val
                 }
             }
             fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
-        },
+        }
     }
     merge_out(mut acc, be.out.clone())
     acc.steps = acc.steps + be.steps
@@ -208,7 +208,7 @@ pub fn call_fn(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Val
             .Err(er) => {
                 merge_out(mut acc, er.out.clone())
                 fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
-            },
+            }
         }
         merge_out(mut acc, eev.out.clone())
         acc.steps = acc.steps + eev.steps
@@ -233,7 +233,7 @@ pub fn eval_tool(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<V
             let fail_v = to_failure(er.value)
             let report = make_report(false, true, 1u64, dur, .None)
             Evaluated { val: Value.Err { error: fail_v, report: report }, out: er.out, steps: 1u64, flow: .None }
-        },
+        }
     }
 }
 
@@ -249,7 +249,7 @@ pub fn tool_inner(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<
             .Err(er) => {
                 merge_out(mut acc, er.out.clone())
                 fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
-            },
+            }
         }
         merge_out(mut acc, rev.out.clone())
         acc.steps = acc.steps + rev.steps
@@ -269,7 +269,7 @@ pub fn tool_inner(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<
         .Err(er) => {
             merge_out(mut acc, er.out.clone())
             fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
-        },
+        }
     }
     merge_out(mut acc, be.out.clone())
     let be_steps = be.steps
@@ -285,7 +285,7 @@ pub fn tool_inner(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<
             .Err(er) => {
                 merge_out(mut acc, er.out.clone())
                 fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
-            },
+            }
         }
         merge_out(mut acc, eev.out.clone())
         acc.steps = acc.steps + eev.steps
@@ -323,7 +323,7 @@ pub fn eval_par_arm(ev: Ev, e: Expr, env: Env) -> Evaluated needs { std.tasks.Ta
             let f = to_failure(er.value)
             let report = make_report(false, true, 1u64, 0i64, .None)
             Evaluated { val: Value.Err { error: f, report: report }, out: er.out, steps: 1u64, flow: .None }
-        },
+        }
     }
 }
 
@@ -355,7 +355,7 @@ pub fn eval_parallel(ev: Ev, limit: Option<Expr>, arms: Vec<(str, Expr)>, mut en
                 other => {
                     let s = show(other)
                     fail throw_fail("Internal", "parallel limit must be int, got ${s}", line, col)
-                },
+                }
             }
             if k < 1i64 {
                 fail Throw { value: mk_fail("Usage", "parallel limit must be at least 1", false), line: line, col: col, out: acc.out.clone() }
@@ -407,14 +407,14 @@ pub fn eval_all(ev: Ev, arms: Vec<(str, Expr)>, mut env: Env, line: u64, col: u6
         match rv {
             .Ok { value, .. } => {
                 fields.push((arms[i].0.clone(), value))
-            },
+            }
             .Err { error, .. } => {
                 if !failed {
                     failed = true
                     failure = error
                 }
-            },
-            _ => {},
+            }
+            _ => {}
         }
         i = i + 1u64
     }
@@ -487,7 +487,7 @@ pub fn timeout_body_wrap(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs {
             let f = to_failure(er.value)
             let report = make_report(false, true, 1u64, 0i64, .None)
             Evaluated { val: Value.Err { error: f, report: report }, out: Vec.new(), steps: 1u64, flow: .None }
-        },
+        }
     }
 }
 
@@ -504,7 +504,7 @@ pub fn eval_timeout(ev: Ev, dur: Expr, body: Vec<Stmt>, mut env: Env, line: u64,
         other => {
             let s = show(other)
             fail throw_fail("Internal", "timeout expects a duration, got ${s}", line, col)
-        },
+        }
     }
     if ns <= 0i64 {
         let t1 = std.tasks.fiber_now()
@@ -524,7 +524,7 @@ pub fn eval_timeout(ev: Ev, dur: Expr, body: Vec<Stmt>, mut env: Env, line: u64,
             let dur_ns = (t1 - t0).to_i64()
             let report = make_report(false, false, acc.steps, dur_ns, .Some("timeout"))
             Evaluated { val: Value.Err { error: mk_fail("Timeout", "", false), report: report }, out: Vec.new(), steps: 1u64, flow: .None }
-        },
+        }
     }
     merge_out(mut acc, te.out)
     acc.steps = acc.steps + te.steps
@@ -549,7 +549,7 @@ pub fn eval_sequence(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std
             let f = to_failure(er.value)
             let report = make_report(false, true, 1u64, 0i64, .None)
             Evaluated { val: Value.Err { error: f, report: report }, out: er.out, steps: 1u64, flow: .None }
-        },
+        }
     }
 }
 
@@ -560,7 +560,7 @@ pub fn fail_kind_of(v: Value) -> str {
         _ => {
             let s = "Internal"
             s
-        },
+        }
     }
 }
 
@@ -589,7 +589,7 @@ pub fn eval_verified(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std
                 other => {
                     let report = make_report(true, true, steps, dur, .None)
                     Evaluated { val: Value.Ok { value: other, report: report }, out: be.out, steps: steps, flow: .None }
-                },
+                }
             }
         },
         .Err(er) => {
@@ -603,7 +603,7 @@ pub fn eval_verified(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std
             }
             let report = make_report(false, verified, 1u64, dur, fs)
             Evaluated { val: Value.Err { error: f, report: report }, out: er.out, steps: 1u64, flow: .None }
-        },
+        }
     }
 }
 
@@ -635,7 +635,7 @@ pub fn run_program(program: Program) -> RunReport needs { std.tasks.Tasks } {
             },
             .Err(er) => {
                 return RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col }
-            },
+            }
         }
         i = i + 1u64
     }
@@ -664,8 +664,8 @@ pub struct TestReport {
 }
 
 pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks } {
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec::new() }
-    let env = Env { vars: Vec::new() }
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new() }
+    let env = Env { vars: Vec.new() }
     let i = 0u64
     while i < program.consts.len() {
         let c = program.consts[i].clone()
@@ -678,7 +678,7 @@ pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks } {
             .Err(er) => {
                 let empty: Vec<TestOutcome> = Vec.new()
                 return TestReport { ok: false, total: 0u64, passed: 0u64, failed: 0u64, outcomes: empty, error: "constant '${c.name}' failed: ${fail_text(er.value)}" }
-            },
+            }
         }
         i = i + 1u64
     }
@@ -707,7 +707,7 @@ pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks } {
             .Err(er) => {
                 failed = failed + 1u64
                 outcomes.push(TestOutcome { name: td.name.clone(), target: target, ok: false, error: fail_text(er.value), steps: 1u64 })
-            },
+            }
         }
         t = t + 1u64
     }
