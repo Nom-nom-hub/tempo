@@ -1,0 +1,83 @@
+name: winprobe
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26 (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '0.0.26'
+          $dir = Join-Path $env:RUNNER_TEMP 'blood-dl'
+          $tc = Join-Path $env:RUNNER_TEMP 'blood-toolchain'
+          New-Item -ItemType Directory -Force -Path $dir, $tc | Out-Null
+          $asset = "blood-$ver-windows-x86_64.zip"
+          $url = "https://github.com/anomalyco/blood/releases/download/v$ver/$asset"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$ver/SHA256SUMS.txt" -OutFile (Join-Path $dir 'SHA256SUMS.txt')
+          Invoke-WebRequest -Uri $url -OutFile (Join-Path $dir $asset)
+          Expand-Archive -Path (Join-Path $dir $asset) -DestinationPath $tc -Force
+          $bin = Join-Path $tc 'bin'
+          Write-Output $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if (Test-Path 'C:\Program Files\LLVM\bin') {
+            Write-Output 'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          Write-Output 'BLOOD_CC=clang' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build native binary
+        shell: bash
+        run: |
+          set +e
+          cd src
+          blood build -o "$RUNNER_TEMP/tempo-bin" > "$RUNNER_TEMP/build.log" 2>&1
+          raw=$?
+          tail -3 "$RUNNER_TEMP/build.log"
+          echo "build_raw=$raw"
+
+      - name: Set up Windows native test environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $git = 'C:\Program Files\Git'
+          $bash = Join-Path $git 'bin\bash.exe'
+          $msysTmp = (& $bash -lc 'cygpath -w /tmp').Trim()
+          if (-not (Test-Path $msysTmp)) { throw "MSYS temp directory missing: $msysTmp" }
+          Write-Output "MSYS /tmp is $msysTmp"
+          foreach ($drive in @('C','D')) {
+            if (Test-Path "${drive}:\") {
+              $links = @(
+                @{ Path = "${drive}:\tmp"; Target = $msysTmp },
+                @{ Path = "${drive}:\bin"; Target = (Join-Path $git 'usr\bin') },
+                @{ Path = "${drive}:\usr"; Target = (Join-Path $git 'usr') }
+              )
+              foreach ($l in $links) {
+                if (-not (Test-Path $l.Path)) {
+                  New-Item -ItemType Junction -Path $l.Path -Target $l.Target | Out-Null
+                  Write-Output "junction $($l.Path) -> $($l.Target)"
+                }
+              }
+            }
+          }
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'tempo-bin.exe') (Join-Path $msysTmp 'tempo-bin.exe') -Force
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'tempo-bin.exe') (Join-Path $msysTmp 'tempo-bin') -Force
+          Get-ChildItem $msysTmp -Filter 'tempo-bin*' | Format-Table Name, Length
+
+      - name: Native test suite
+        shell: bash
+        run: |
+          set +e
+          cd src
+          blood test --engine native > "$RUNNER_TEMP/native.log" 2>&1
+          raw=$?
+          summary=$(grep -E '^listed=' "$RUNNER_TEMP/native.log" | tail -1)
+          echo "native_raw_exit=$raw"
+          echo "$summary"
+          awk '/^tempo\./ {name=$0} /fail cases|timeout cases|skip cases/ {print "MARK: " name " :: " $0}' "$RUNNER_TEMP/native.log" | head -120
+          echo "---TAIL---"
+          tail -150 "$RUNNER_TEMP/native.log"
