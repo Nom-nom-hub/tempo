@@ -142,7 +142,7 @@ test "m3 caps: attenuation only narrows" {
     assert t_allowed(cap_check(narrow.clone(), uses.clone(), "fs.read".clone(), "docs/public/a.md".clone()))
     assert t_denied(cap_check(narrow.clone(), uses.clone(), "fs.read".clone(), "docs/private/a.md".clone()))
     // a uses row asking for more than the grant gets nothing extra
-    let wide: Vec<str> = ["fs.read(\"**\").clone(), "process.spawn(\"rm\")".clone()]
+    let wide: Vec<str> = ["fs.read(\"**\")".clone(), "process.spawn(\"rm\")".clone()]
     let n2 = cap_narrow(grants.clone(), wide.clone())
     assert !ev_name_in(n2.clone(), "process.spawn(\"rm\")".clone())
     // disjoint filters intersect to nothing
