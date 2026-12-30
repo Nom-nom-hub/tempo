@@ -1,0 +1,172 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26 and Clang (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER=0.0.26
+          mkdir -p "$RUNNER_TEMP/blood-dl" "$RUNNER_TEMP/blood-toolchain"
+          cd "$RUNNER_TEMP/blood-dl"
+          curl -fsSL -o SHA256SUMS.txt "https://github.com/anomalyco/blood/releases/download/v$VER/SHA256SUMS.txt"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            ASSET="blood-$VER-macos-arm64.tar.gz"
+          else
+            ASSET="blood-$VER-linux-x86_64.tar.gz"
+          fi
+          curl -fsSL -o "$ASSET" "https://github.com/anomalyco/blood/releases/download/v$VER/$ASSET"
+          grep " $ASSET\$" SHA256SUMS.txt > sums.txt
+          if command -v sha256sum >/dev/null 2>&1; then sha256sum -c sums.txt; else shasum -a 256 -c sums.txt; fi
+          tar -xzf "$ASSET" -C "$RUNNER_TEMP/blood-toolchain"
+          if [ -f "$RUNNER_TEMP/blood-toolchain/bin/blood" ]; then
+            chmod +x "$RUNNER_TEMP/blood-toolchain/bin/blood"
+            echo "$RUNNER_TEMP/blood-toolchain/bin" >> "$GITHUB_PATH"
+          else
+            chmod +x "$RUNNER_TEMP/blood-toolchain/blood"
+            echo "$RUNNER_TEMP/blood-toolchain" >> "$GITHUB_PATH"
+          fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang lld
+          fi
+
+      - name: Install Blood 0.0.26 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '0.0.26'
+          $dir = Join-Path $env:RUNNER_TEMP 'blood-dl'
+          $tc = Join-Path $env:RUNNER_TEMP 'blood-toolchain'
+          New-Item -ItemType Directory -Force -Path $dir, $tc | Out-Null
+          $asset = "blood-$ver-windows-x86_64.zip"
+          $url = "https://github.com/anomalyco/blood/releases/download/v$ver/$asset"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$ver/SHA256SUMS.txt" -OutFile (Join-Path $dir 'SHA256SUMS.txt')
+          Invoke-WebRequest -Uri $url -OutFile (Join-Path $dir $asset)
+          $line = Select-String -Path (Join-Path $dir 'SHA256SUMS.txt') -Pattern $asset | Select-Object -First 1
+          $want = ($line.Line -split '\s+')[0].ToLower()
+          $got = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $dir $asset)).Hash.ToLower()
+          if ($want -ne $got) { throw 'Blood archive SHA-256 mismatch' }
+          Expand-Archive -Path (Join-Path $dir $asset) -DestinationPath $tc -Force
+          $bin = Join-Path $tc 'bin'
+          if (-not (Test-Path (Join-Path $bin 'blood.exe'))) { throw 'blood.exe missing from archive bin directory' }
+          Write-Output $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if (Test-Path 'C:\Program Files\LLVM\bin') {
+            Write-Output 'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          Write-Output 'BLOOD_CC=clang' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Toolchain info
+        shell: bash
+        run: |
+          set +e
+          uname -sm || true
+          blood --version
+          clang --version | head -3
+          echo "BLOOD_CC=${BLOOD_CC:-}"
+
+      - name: blood check
+        shell: bash
+        run: |
+          set +e
+          cd src
+          blood check > "$RUNNER_TEMP/check.log" 2>&1
+          rc=$?
+          echo "rc=$rc"
+          tail -40 "$RUNNER_TEMP/check.log"
+          if [ "$rc" = "0" ]; then echo "rc=0" > "$RUNNER_TEMP/check.rc"; else echo "rc=1" > "$RUNNER_TEMP/check.rc"; fi
+
+      - name: VM test suite
+        shell: bash
+        run: |
+          set +e
+          cd src
+          blood test --engine vm > "$RUNNER_TEMP/vm.log" 2>&1
+          raw=$?
+          summary=$(grep -E '^listed=' "$RUNNER_TEMP/vm.log" | tail -1)
+          echo "raw_exit=$raw"
+          echo "$summary"
+          tail -25 "$RUNNER_TEMP/vm.log"
+          ok=0
+          case "$summary" in
+            *"failed=0 skipped=0"*) ok=1;;
+          esac
+          executed=$(echo "$summary" | sed -n 's/.*executed=\([0-9]*\).*/\1/p')
+          passed=$(echo "$summary" | sed -n 's/.*passed=\([0-9]*\).*/\1/p')
+          if [ -z "$executed" ] || [ "$executed" != "$passed" ]; then ok=0; fi
+          if [ "$ok" = "1" ]; then echo "rc=0" > "$RUNNER_TEMP/vm.rc"; else echo "rc=1" > "$RUNNER_TEMP/vm.rc"; fi
+
+      - name: Build native binary
+        shell: bash
+        run: |
+          set +e
+          cd src
+          blood build -o "$RUNNER_TEMP/tempo-bin" > "$RUNNER_TEMP/build.log" 2>&1
+          raw=$?
+          echo "raw_exit=$raw"
+          tail -30 "$RUNNER_TEMP/build.log"
+          rc=1
+          if [ "$raw" = "0" ]; then
+            if [ -f "$RUNNER_TEMP/tempo-bin" ]; then
+              cp "$RUNNER_TEMP/tempo-bin" /tmp/tempo-bin && chmod +x /tmp/tempo-bin && rc=0
+              /tmp/tempo-bin version || rc=1
+            elif [ -f "$RUNNER_TEMP/tempo-bin.exe" ]; then
+              cp "$RUNNER_TEMP/tempo-bin.exe" /tmp/tempo-bin
+              rc=0
+            fi
+          fi
+          ls -l "$RUNNER_TEMP"/tempo-bin* 2>/dev/null || true
+          echo "rc=$rc" > "$RUNNER_TEMP/build.rc"
+
+      - name: Native test suite
+        shell: bash
+        run: |
+          set +e
+          cd src
+          blood test --engine native > "$RUNNER_TEMP/native.log" 2>&1
+          raw=$?
+          summary=$(grep -E '^listed=' "$RUNNER_TEMP/native.log" | tail -1)
+          echo "raw_exit=$raw"
+          echo "$summary"
+          grep -E 'fail cases' "$RUNNER_TEMP/native.log" | head -20
+          tail -30 "$RUNNER_TEMP/native.log"
+          ok=0
+          case "$summary" in
+            *"failed=0 skipped=0"*) ok=1;;
+          esac
+          executed=$(echo "$summary" | sed -n 's/.*executed=\([0-9]*\).*/\1/p')
+          passed=$(echo "$summary" | sed -n 's/.*passed=\([0-9]*\).*/\1/p')
+          if [ -z "$executed" ] || [ "$executed" != "$passed" ]; then ok=0; fi
+          if [ "$ok" = "1" ]; then echo "rc=0" > "$RUNNER_TEMP/native.rc"; else echo "rc=1" > "$RUNNER_TEMP/native.rc"; fi
+
+      - name: Summary
+        shell: bash
+        run: |
+          set +e
+          fail=0
+          for n in check vm build native; do
+            if [ -f "$RUNNER_TEMP/$n.rc" ]; then
+              r=$(cat "$RUNNER_TEMP/$n.rc")
+              echo "$n: $r"
+              if [ "$r" != "rc=0" ]; then fail=1; fi
+            else
+              echo "$n: missing"
+              fail=1
+            fi
+          done
+          exit $fail
