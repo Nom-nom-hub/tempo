@@ -1,0 +1,262 @@
+namespace tempo
+
+// M2 package tests: tempo.pkg manifest, lock, fingerprints, pkg add.
+
+priv fn m2p_manifest_a() -> str {
+    r#"Package {
+    name: "shop"
+    version: "0.1.0"
+    entry: "src/main.tempo"
+    dependencies: []
+    enabled_tools: []
+    grants: []
+}
+"#
+}
+
+priv fn m2p_manifest_dep() -> str {
+    r#"Package {
+    name: "shop"
+    version: "0.1.0"
+    entry: "src/main.tempo"
+    dependencies: [
+        { name: "shared", source: "path:../shared", version: "0.1.0" },
+    ]
+    enabled_tools: ["format_total"]
+    grants: ["fs.read(\"docs/**\")"]
+}
+"#
+}
+
+priv fn m2p_dep_files() -> Vec<(str, Vec<(str, str)>)> {
+    let fs: Vec<(str, str)> = [
+        ("calc.tempo", "fn double(x: int) -> int { x * 2 }\n"),
+        ("util.tempo", "const BASE: int = 10\n"),
+    ]
+    let all: Vec<(str, Vec<(str, str)>)> = [("shared", fs)]
+    all
+}
+
+test "pkg: manifest parse and render round-trip" {
+    match pkg_parse_manifest(m2p_manifest_dep()) {
+        .Ok(m) => {
+            assert m.name == "shop"
+            assert m.version == "0.1.0"
+            assert m.entry == "src/main.tempo"
+            assert m.deps.len() == 1u64
+            assert m.deps[0u64].name == "shared"
+            assert m.deps[0u64].source == "path:../shared"
+            assert m.enabled_tools.len() == 1u64
+            assert m.grants.len() == 1u64
+            assert m.grants[0u64] == "fs.read(\"docs/**\")"
+            let rendered = pkg_render_manifest(m.clone())
+            match pkg_parse_manifest(rendered) {
+                .Ok(m2) => {
+                    assert m2.name == m.name
+                    assert m2.version == m.version
+                    assert m2.entry == m.entry
+                    assert m2.deps.len() == 1u64
+                    assert m2.deps[0u64].source == "path:../shared"
+                    assert m2.enabled_tools[0u64] == "format_total"
+                    assert m2.grants[0u64] == "fs.read(\"docs/**\")"
+                },
+                .Err(e) => {
+                    let _ = e
+                    assert false
+                },
+            }
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "pkg: defaults for optional manifest fields" {
+    let src = "Package {\n    name: \"tiny\"\n    version: \"0.1.0\"\n    entry: \"main.tempo\"\n}\n"
+    let r = pkg_parse_manifest(src)
+    match r {
+        .Ok(m) => {
+            assert m.deps.len() == 0u64
+            assert m.enabled_tools.len() == 0u64
+            assert m.grants.len() == 0u64
+            assert pkg_render_manifest(m.clone()).contains("dependencies: [\n    ]")
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "pkg: bad manifests fail with E_PKG" {
+    let missing = "Package {\n    name: \"x\"\n    version: \"1\"\n}\n"
+    match pkg_parse_manifest(missing) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.code == "E_PKG"
+            assert e.message.contains("missing field 'entry'")
+        },
+    }
+    let badver = "Package {\n    name: \"x\"\n    version: \"1\"\n    entry: \"main.txt\"\n}\n"
+    match pkg_parse_manifest(badver) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_PKG" && e.message.contains(".tempo"),
+    }
+    let badsrc = "Package {\n    name: \"x\"\n    version: \"1\"\n    entry: \"main.tempo\"\n    dependencies: [{ name: \"d\", source: \"http://x\", version: \"1\" }]\n}\n"
+    match pkg_parse_manifest(badsrc) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_PKG" && e.message.contains("path: or github:"),
+    }
+    let syntax = "Package {\n    name: \n"
+    match pkg_parse_manifest(syntax) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_PKG",
+    }
+    let extra = "Package {\n    name: \"x\"\n    version: \"1\"\n    entry: \"main.tempo\"\n    nope: \"y\"\n}\n"
+    match pkg_parse_manifest(extra) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_PKG" && e.message.contains("unknown field 'nope'"),
+    }
+    let dup = "Package {\n    name: \"x\"\n    version: \"1\"\n    entry: \"main.tempo\"\n    dependencies: [\n        { name: \"d\", source: \"path:a\", version: \"1\" },\n        { name: \"d\", source: \"path:b\", version: \"1\" },\n    ]\n}\n"
+    match pkg_parse_manifest(dup) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_PKG" && e.message.contains("more than once"),
+    }
+}
+
+test "pkg: fingerprint is deterministic and sensitive" {
+    let a = pkg_hash_hex("hello")
+    let b = pkg_hash_hex("hello")
+    let c = pkg_hash_hex("hello!")
+    assert a == b
+    assert a != c
+    assert a.len() == 8u64
+    let f1: Vec<(str, str)> = [("a.tempo", "fn a() -> int { 1 }\n")]
+    let f2: Vec<(str, str)> = [("a.tempo", "fn a() -> int { 2 }\n")]
+    let f3: Vec<(str, str)> = [("a.tempo", "fn a() -> int { 1 }\n"), ("b.tempo", "fn b() -> int { 1 }\n")]
+    let h1 = pkg_dep_fingerprint(f1.clone())
+    let h2 = pkg_dep_fingerprint(f2)
+    let h3 = pkg_dep_fingerprint(f3)
+    assert h1 == pkg_dep_fingerprint(f1)
+    assert h1 != h2
+    assert h1 != h3
+}
+
+test "pkg: lock make and verify round-trip" {
+    let src = m2p_manifest_dep()
+    match pkg_parse_manifest(src) {
+        .Ok(m) => {
+            let lock = pkg_make_lock(m.clone(), m2p_dep_files())
+            assert lock.starts_with("tempo.lock v1\n")
+            assert lock.contains("package shop 0.1.0 src/main.tempo\n")
+            assert lock.contains("dep shared path:../shared 0.1.0 ")
+            match pkg_verify_lock(m.clone(), lock, m2p_dep_files()) {
+                .Ok(_) => {},
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "pkg: tampered lock or source fails with E_LOCK" {
+    match pkg_parse_manifest(m2p_manifest_dep()) {
+        .Ok(m) => {
+            let good = pkg_make_lock(m.clone(), m2p_dep_files())
+            let bad_fp = good.replace("dep shared path:../shared 0.1.0 ", "dep shared path:../shared 0.1.0 deadbeef")
+            match pkg_verify_lock(m.clone(), bad_fp, m2p_dep_files()) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.code == "E_LOCK"
+                    assert e.message.contains("fingerprint mismatch for dependency 'shared'")
+                },
+            }
+            let fs: Vec<(str, str)> = [("calc.tempo", "fn double(x: int) -> int { x * 3 }\n")]
+            let changed: Vec<(str, Vec<(str, str)>)> = [("shared", fs)]
+            match pkg_verify_lock(m.clone(), good.clone(), changed) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.code == "E_LOCK"
+                    assert e.message.contains("fingerprint mismatch for dependency 'shared'")
+                },
+            }
+            let no_files: Vec<(str, Vec<(str, str)>)> = Vec.new()
+            match pkg_verify_lock(m.clone(), good.clone(), no_files) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.code == "E_LOCK" && e.message.contains("no source files found"),
+            }
+            let bad_pkg = good.replace("package shop 0.1.0", "package shop 0.2.0")
+            match pkg_verify_lock(m.clone(), bad_pkg, m2p_dep_files()) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.code == "E_LOCK" && e.message.contains("package line does not match"),
+            }
+            let bad_source = good.replace("path:../shared", "path:../other")
+            match pkg_verify_lock(m.clone(), bad_source, m2p_dep_files()) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.code == "E_LOCK" && e.message.contains("source mismatch"),
+            }
+            let bad_ver = good.replace("dep shared path:../shared 0.1.0", "dep shared path:../shared 0.2.0")
+            match pkg_verify_lock(m.clone(), bad_ver, m2p_dep_files()) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.code == "E_LOCK" && e.message.contains("version mismatch"),
+            }
+            let no_dep = "tempo.lock v1\npackage shop 0.1.0 src/main.tempo\n"
+            match pkg_verify_lock(m.clone(), no_dep, m2p_dep_files()) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.code == "E_LOCK" && e.message.contains("missing dependency 'shared'"),
+            }
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "pkg: bad lock syntax and extra dependencies fail with E_LOCK" {
+    match pkg_parse_lock("nope\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_LOCK" && e.message.contains("bad header"),
+    }
+    match pkg_parse_lock("tempo.lock v1\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_LOCK" && e.message.contains("missing package line"),
+    }
+    match pkg_parse_lock("tempo.lock v1\npackage shop 0.1.0 src/main.tempo\nwat x\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_LOCK" && e.message.contains("unknown line"),
+    }
+    match pkg_parse_lock("tempo.lock v1\npackage shop 0.1.0 src/main.tempo\ndep a path:x 1.0\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_LOCK" && e.message.contains("dep line needs"),
+    }
+    match pkg_parse_manifest(m2p_manifest_a()) {
+        .Ok(m) => {
+            let lock = "tempo.lock v1\npackage shop 0.1.0 src/main.tempo\ndep ghost path:x 1.0 abcdef12\n"
+            match pkg_verify_lock(m.clone(), lock, Vec.new()) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.code == "E_LOCK" && e.message.contains("dependency 'ghost' is not in tempo.pkg"),
+            }
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "pkg: add writes a new dependency into the manifest" {
+    let src = m2p_manifest_a()
+    match pkg_add(src, "shared", "path:../shared", "0.1.0") {
+        .Ok(out) => {
+            assert out.contains("name: \"shared\"")
+            assert out.contains("source: \"path:../shared\"")
+            match pkg_parse_manifest(out.clone()) {
+                .Ok(m) => {
+                    assert m.deps.len() == 1u64
+                    assert m.deps[0u64].name == "shared"
+                },
+                .Err(_) => assert false,
+            }
+            match pkg_add(out.clone(), "shared", "path:../shared", "0.1.0") {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.code == "E_PKG" && e.message.contains("already exists"),
+            }
+            match pkg_add(out.clone(), "bad", "ftp://x", "1.0.0") {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.code == "E_PKG" && e.message.contains("path: or github:"),
+            }
+        },
+        .Err(_) => assert false,
+    }
+}

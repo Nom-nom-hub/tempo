@@ -1,0 +1,5 @@
+# Checker reject fixture: E_DAG. parallel arms a and b depend on each other.
+let p = parallel {
+    a: b + 1,
+    b: a + 1,
+}

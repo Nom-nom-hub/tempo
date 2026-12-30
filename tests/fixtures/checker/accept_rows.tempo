@@ -1,0 +1,20 @@
+# Checker accept fixture: narrowing uses rows and a covered raises row.
+fn inner() -> int uses fs.read("docs/a.md") {
+    1
+}
+
+fn outer() -> int uses fs.read("docs/**") {
+    inner()
+}
+
+fn risky() -> int raises Unavailable {
+    raise Unavailable("offline")
+}
+
+fn caller() -> int raises Unavailable {
+    risky()
+}
+
+fn handled() -> int {
+    risky() ?? 0
+}

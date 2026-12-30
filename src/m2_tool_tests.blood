@@ -1,0 +1,553 @@
+namespace tempo
+
+// M2 tests: tool JSON Schema generation and the declared-state tool registry.
+// Run with: cd src && blood test --engine vm
+
+priv fn reg_test_read_issue_src() -> str {
+    r#"record Owner {
+    team: text
+    contact: text
+    since: duration = 0s
+}
+
+enum Priority {
+    Low
+    High
+    Critical(reason: text)
+}
+
+tool read_issue(repo: text, number: int, state: text = "open", note: maybe<text>, labels: list<text> = []) -> Owner
+    version 1.4.0
+    purpose "Read one issue."
+    uses clock.now
+    raises ToolError
+    requires number > 0
+    ensures result.team != ""
+{
+    Owner { team: repo, contact: "x" }
+}
+"#
+}
+
+priv fn reg_test_label_issue_src() -> str {
+    r#"enum Priority {
+    Low
+    High
+    Critical(reason: text)
+}
+
+record Note {
+    body: text
+    weight: float = 1.5
+    urgent: bool = false
+}
+
+tool label_issue(kind: Priority, note: Note, rank: uint = 1, tag: text = "say \"hi\"") -> Priority
+    version 2.0.0
+    purpose "Label an issue."
+    uses clock.now
+    raises never
+{
+    kind
+}
+"#
+}
+
+priv fn reg_test_prog(src: str) -> Result<Program, Raised> {
+    parse(src)
+}
+
+priv fn reg_test_err_code(r: Result<str, Raised>) -> str {
+    match r {
+        .Ok(_) => "ok".clone(),
+        .Err(e) => e.code.clone(),
+    }
+}
+
+priv fn reg_test_err(r: Result<str, Raised>) -> str {
+    match r {
+        .Ok(_) => "ok".clone(),
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn reg_test_reg_err(r: Result<Registry, Raised>) -> str {
+    match r {
+        .Ok(_) => "ok".clone(),
+        .Err(e) => "${e.code}: ${e.message}",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema snapshots
+// ---------------------------------------------------------------------------
+
+test "m2 tool: schema snapshot for read_issue" {
+    let prog = reg_test_prog(reg_test_read_issue_src())?
+    let j = tool_schema_json(prog.clone(), "read_issue")?
+    assert j == tool_test_read_issue_json()
+    let i = tool_schema_input(prog.clone(), "read_issue")?
+    assert i == tool_test_read_issue_input()
+    let o = tool_schema_output(prog.clone(), "read_issue")?
+    assert o == tool_test_read_issue_output()
+    let names = tool_names(prog.clone())
+    assert names.len() == 1u64
+    assert names[0u64] == "read_issue"
+    let all = tool_schemas_all(prog.clone())?
+    assert all.len() == 1u64
+    assert all[0u64].0 == "read_issue"
+    assert all[0u64].1 == j
+}
+
+test "m2 tool: schema snapshot for label_issue with enums, defaults, and escaping" {
+    let prog = reg_test_prog(reg_test_label_issue_src())?
+    let j = tool_schema_json(prog.clone(), "label_issue")?
+    assert j == tool_test_label_issue_json()
+    let i = tool_schema_input(prog.clone(), "label_issue")?
+    assert i == tool_test_label_issue_input()
+    let o = tool_schema_output(prog.clone(), "label_issue")?
+    assert o == tool_test_label_issue_output()
+}
+
+test "m2 tool: default raises label is Failure and raises never stays never" {
+    let src = "tool plain(x: int) -> int version 1.0.0 { x }\n"
+    let prog = reg_test_prog(src)?
+    let j = tool_schema_json(prog, "plain")?
+    assert j.contains("\"raises\": \"Failure\"")
+    assert j.contains("\"version\": \"1.0.0\"")
+    assert j.contains("\"purpose\": \"\"")
+}
+
+test "m2 tool: JSON string escaping" {
+    let q = "a\"b"
+    assert tool_json_str(q) == "\"a\\\"b\""
+    let tab = "x\ty"
+    assert tool_json_str(tab) == "\"x\\ty\""
+    let nl = "x\ny"
+    assert tool_json_str(nl) == "\"x\\ny\""
+    let bs = "a\\b"
+    assert tool_json_str(bs) == "\"a\\\\b\""
+}
+
+// ---------------------------------------------------------------------------
+// Schema errors
+// ---------------------------------------------------------------------------
+
+test "m2 tool: Outcome in input or output is rejected with E_TOOL" {
+    let src_in = "tool bad(x: Outcome<int, Failure>) -> int { 1 }\n"
+    let src_out = "tool bad() -> Outcome<int, Failure> { 1 }\n"
+    let p1 = reg_test_prog(src_in)?
+    let p2 = reg_test_prog(src_out)?
+    let e1 = reg_test_err(tool_schema_json(p1, "bad"))
+    let e2 = reg_test_err(tool_schema_json(p2, "bad"))
+    assert reg_test_err_code(tool_schema_json(reg_test_prog(src_in)?, "bad")) == "E_TOOL"
+    assert reg_test_err_code(tool_schema_json(reg_test_prog(src_out)?, "bad")) == "E_TOOL"
+    assert e1.contains("Outcome")
+    assert e2.contains("Outcome")
+}
+
+test "m2 tool: disallowed, unknown, generic, and recursive types are rejected" {
+    let fn_ty = "tool bad(f: fn(int) -> int) -> int { 1 }\n"
+    let unknown = "tool bad(x: Nope) -> int { 1 }\n"
+    let tool_ty = "tool bad(x: Tool<int, int>) -> int { 1 }\n"
+    let any_ty = "tool bad() -> any { 1 }\n"
+    let generic = "record page<T> { items: list<T> }\ntool bad(x: page<int>) -> int { 1 }\n"
+    let recursive = "record Node { next: maybe<Node> }\ntool bad(n: Node) -> int { 1 }\n"
+    let list_bad = "tool bad(x: list<int, text>) -> int { 1 }\n"
+    assert reg_test_err_code(tool_schema_json(reg_test_prog(fn_ty)?, "bad")) == "E_TOOL"
+    assert reg_test_err_code(tool_schema_json(reg_test_prog(unknown)?, "bad")) == "E_TOOL"
+    assert reg_test_err_code(tool_schema_json(reg_test_prog(tool_ty)?, "bad")) == "E_TOOL"
+    assert reg_test_err_code(tool_schema_json(reg_test_prog(any_ty)?, "bad")) == "E_TOOL"
+    assert reg_test_err_code(tool_schema_json(reg_test_prog(generic)?, "bad")) == "E_TOOL"
+    assert reg_test_err_code(tool_schema_json(reg_test_prog(recursive)?, "bad")) == "E_TOOL"
+    assert reg_test_err_code(tool_schema_json(reg_test_prog(list_bad)?, "bad")) == "E_TOOL"
+    assert reg_test_err(tool_schema_json(reg_test_prog(unknown)?, "bad")).contains("unknown type 'Nope'")
+    assert reg_test_err(tool_schema_json(reg_test_prog(generic)?, "bad")).contains("generic record")
+    assert reg_test_err(tool_schema_json(reg_test_prog(recursive)?, "bad")).contains("recursive")
+    assert reg_test_err(tool_schema_json(reg_test_prog(list_bad)?, "bad")).contains("takes 1 type argument")
+}
+
+test "m2 tool: unknown tool fails with E_TOOL" {
+    let prog = reg_test_prog(reg_test_read_issue_src())?
+    assert reg_test_err_code(tool_schema_json(prog.clone(), "missing")) == "E_TOOL"
+    assert reg_test_err(tool_schema_json(prog.clone(), "missing")).contains("unknown tool 'missing'")
+    assert reg_test_err_code(tool_schema_input(prog.clone(), "missing")) == "E_TOOL"
+    assert reg_test_err_code(tool_schema_output(prog, "missing")) == "E_TOOL"
+    let empty = reg_test_prog("fn f() -> int { 1 }\n")?
+    assert tool_names(empty.clone()).len() == 0u64
+    assert reg_test_err_code(tool_schema_json(empty, "f")) == "E_TOOL"
+}
+
+// ---------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------
+
+priv fn reg_test_registry_src() -> str {
+    r#"tool alpha(x: int) -> int
+    version 1.0.0
+    purpose "First tool."
+{
+    x
+}
+
+tool beta() -> text
+    version 2.1.0
+    purpose "Second tool."
+{
+    "b"
+}
+
+tool alpha(x: int) -> int
+    version 1.1.0
+    purpose "First tool again."
+{
+    x
+}
+
+test alpha "checks alpha" {
+    verify true else raise "unused"
+}
+
+test "plain test" {
+    verify true else raise "unused"
+}
+
+test beta "beta test" {
+    verify true else raise "unused"
+}
+"#
+}
+
+test "m2 registry: tools are registered as declared with tests attached" {
+    let prog = reg_test_prog(reg_test_registry_src())?
+    let reg = build_registry(prog)?
+    assert reg.entries.len() == 3u64
+    assert reg_declared_count(reg.clone()) == 3u64
+    let found = reg_find(reg.clone(), "")
+    assert found.len() == 3u64
+    let by_purpose = reg_find(reg.clone(), "Second")
+    assert by_purpose.len() == 1u64
+    assert by_purpose[0u64].name == "beta"
+    match reg_inspect(reg.clone(), "alpha") {
+        .Some(e) => {
+            assert e.version == "1.0.0"
+            assert reg_state_name(e.state) == "declared"
+            assert e.tests.len() == 1u64
+            assert e.tests[0u64] == "checks alpha"
+            assert e.fingerprint.len() == 16u64
+            assert e.raises == "Failure"
+            assert e.input_schema.contains("\"x\"")
+        },
+        .None => assert false,
+    }
+    match reg_inspect(reg.clone(), "missing") {
+        .Some(_) => assert false,
+        .None => {}
+    }
+    let versions = reg_versions(reg.clone(), "alpha")
+    assert versions.len() == 2u64
+    assert versions[0u64].version == "1.0.0"
+    assert versions[1u64].version == "1.1.0"
+    match reg_inspect(reg.clone(), "beta") {
+        .Some(e) => {
+            assert e.tests.len() == 1u64
+            assert e.tests[0u64] == "beta test"
+        },
+        .None => assert false,
+    }
+    assert reg_state_name(RegState.Active) == "active"
+    assert reg_state_name(RegState.Candidate) == "candidate"
+    let js = reg_registry_json(reg)
+    assert js.contains("\"state\": \"declared\"")
+    assert js.contains("\"name\": \"beta\"")
+}
+
+test "m2 registry: fingerprint is stable and content sensitive" {
+    assert reg_fnv1a_hex("hello") == "a430d84680aabd0b"
+    assert reg_fnv1a_hex("") == "cbf29ce484222325"
+    let p1 = reg_test_prog(reg_test_read_issue_src())?
+    let p2 = reg_test_prog(reg_test_read_issue_src())?
+    let fp1 = reg_fingerprint(p1.clone(), "read_issue")?
+    let fp2 = reg_fingerprint(p2, "read_issue")?
+    assert fp1 == fp2
+    assert fp1.len() == 16u64
+    let base = reg_test_read_issue_src()
+    let changed_purpose = base.replace("Read one issue.", "Read two issues.")
+    let changed_version = base.replace("version 1.4.0", "version 1.4.1")
+    let changed_ensures = base.replace("result.team != \"\"", "result.team != \"x\"")
+    let changed_requires = base.replace("number > 0", "number > 1")
+    let fp_purpose = reg_fingerprint(reg_test_prog(changed_purpose)?, "read_issue")?
+    let fp_version = reg_fingerprint(reg_test_prog(changed_version)?, "read_issue")?
+    let fp_ensures = reg_fingerprint(reg_test_prog(changed_ensures)?, "read_issue")?
+    let fp_requires = reg_fingerprint(reg_test_prog(changed_requires)?, "read_issue")?
+    assert fp_purpose != fp1
+    assert fp_version != fp1
+    assert fp_ensures != fp1
+    assert fp_requires != fp1
+    assert reg_test_err_code(reg_fingerprint(p1, "missing")) == "E_TOOL"
+}
+
+test "m2 registry: same name and version with different content is a conflict" {
+    let conflict_src = "tool dup(x: int) -> int\n    version 1.0.0\n    purpose \"A\"\n{\n    x\n}\ntool dup(x: int) -> int\n    version 1.0.0\n    purpose \"B\"\n{\n    x\n}\n"
+    let msg = reg_test_reg_err(build_registry(reg_test_prog(conflict_src)?))
+    assert msg.contains("E_TOOL")
+    assert msg.contains("conflicting fingerprints")
+    let versions_src = "tool dup(x: int) -> int\n    version 1.0.0\n    purpose \"A\"\n{\n    x\n}\ntool dup(x: int) -> int\n    version 2.0.0\n    purpose \"B\"\n{\n    x\n}\n"
+    let reg = build_registry(reg_test_prog(versions_src)?)?
+    assert reg.entries.len() == 2u64
+    assert reg_find(reg, "dup").len() == 2u64
+}
+
+// ---------------------------------------------------------------------------
+// Schema snapshot strings
+// ---------------------------------------------------------------------------
+
+priv fn tool_test_read_issue_json() -> str {
+    r#"{
+  "name": "read_issue",
+  "version": "1.4.0",
+  "purpose": "Read one issue.",
+  "input": {
+    "type": "object",
+    "properties": {
+      "repo": {"type": "string"},
+      "number": {"type": "integer"},
+      "state": {"type": "string", "default": "open"},
+      "note": {
+        "oneOf": [
+          {"type": "string"},
+          {"type": "null"}
+        ]
+      },
+      "labels": {
+        "type": "array",
+        "items": {"type": "string"}
+      }
+    },
+    "required": ["repo", "number"]
+  },
+  "output": {
+    "type": "object",
+    "properties": {
+      "team": {"type": "string"},
+      "contact": {"type": "string"},
+      "since": {"type": "string", "format": "duration"}
+    },
+    "required": ["team", "contact"]
+  },
+  "uses": ["clock.now"],
+  "raises": "ToolError"
+}"#
+}
+
+priv fn tool_test_read_issue_input() -> str {
+    r#"{
+  "type": "object",
+  "properties": {
+    "repo": {"type": "string"},
+    "number": {"type": "integer"},
+    "state": {"type": "string", "default": "open"},
+    "note": {
+      "oneOf": [
+        {"type": "string"},
+        {"type": "null"}
+      ]
+    },
+    "labels": {
+      "type": "array",
+      "items": {"type": "string"}
+    }
+  },
+  "required": ["repo", "number"]
+}"#
+}
+
+priv fn tool_test_read_issue_output() -> str {
+    r#"{
+  "type": "object",
+  "properties": {
+    "team": {"type": "string"},
+    "contact": {"type": "string"},
+    "since": {"type": "string", "format": "duration"}
+  },
+  "required": ["team", "contact"]
+}"#
+}
+
+priv fn tool_test_label_issue_json() -> str {
+    r#"{
+  "name": "label_issue",
+  "version": "2.0.0",
+  "purpose": "Label an issue.",
+  "input": {
+    "type": "object",
+    "properties": {
+      "kind": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "case": {"const": "Low"}
+            },
+            "required": ["case"]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "case": {"const": "High"}
+            },
+            "required": ["case"]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "case": {"const": "Critical"},
+              "arg0": {"type": "string"}
+            },
+            "required": ["case", "arg0"]
+          }
+        ]
+      },
+      "note": {
+        "type": "object",
+        "properties": {
+          "body": {"type": "string"},
+          "weight": {"type": "number", "default": 1.5},
+          "urgent": {"type": "boolean", "default": false}
+        },
+        "required": ["body"]
+      },
+      "rank": {"type": "integer", "minimum": 0, "default": 1},
+      "tag": {"type": "string", "default": "say \"hi\""}
+    },
+    "required": ["kind", "note"]
+  },
+  "output": {
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": {
+          "case": {"const": "Low"}
+        },
+        "required": ["case"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "case": {"const": "High"}
+        },
+        "required": ["case"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "case": {"const": "Critical"},
+          "arg0": {"type": "string"}
+        },
+        "required": ["case", "arg0"]
+      }
+    ]
+  },
+  "uses": ["clock.now"],
+  "raises": "never"
+}"#
+}
+
+priv fn tool_test_label_issue_input() -> str {
+    r#"{
+  "type": "object",
+  "properties": {
+    "kind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "case": {"const": "Low"}
+          },
+          "required": ["case"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "case": {"const": "High"}
+          },
+          "required": ["case"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "case": {"const": "Critical"},
+            "arg0": {"type": "string"}
+          },
+          "required": ["case", "arg0"]
+        }
+      ]
+    },
+    "note": {
+      "type": "object",
+      "properties": {
+        "body": {"type": "string"},
+        "weight": {"type": "number", "default": 1.5},
+        "urgent": {"type": "boolean", "default": false}
+      },
+      "required": ["body"]
+    },
+    "rank": {"type": "integer", "minimum": 0, "default": 1},
+    "tag": {"type": "string", "default": "say \"hi\""}
+  },
+  "required": ["kind", "note"]
+}"#
+}
+
+priv fn tool_test_label_issue_output() -> str {
+    r#"{
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "case": {"const": "Low"}
+      },
+      "required": ["case"]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "case": {"const": "High"}
+      },
+      "required": ["case"]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "case": {"const": "Critical"},
+        "arg0": {"type": "string"}
+      },
+      "required": ["case", "arg0"]
+    }
+  ]
+}"#
+}
+
+test "m2 tool: alias, map, bytes, and anonymous record schemas" {
+    let src = r#"type Labels = map<text, int>
+record Inner { note: text, count: int = 2 }
+record Box { data: bytes, meta: Inner }
+tool inspect_box(box: Box, labels: Labels, extra: { flag: bool }) -> unit
+    version 1.0.0
+    purpose "Inspect a box."
+{
+    ()
+}
+"#
+    let prog = reg_test_prog(src)?
+    let j = tool_schema_json(prog, "inspect_box")?
+    assert j.contains("\"data\": {\"type\": \"string\", \"format\": \"byte\"}")
+    assert j.contains("\"additionalProperties\": {\"type\": \"integer\"}")
+    assert j.contains("\"note\": {\"type\": \"string\"}")
+    assert j.contains("\"count\": {\"type\": \"integer\", \"default\": 2}")
+    assert j.contains("\"flag\": {\"type\": \"boolean\"}")
+    assert j.contains("\"output\": {\"type\": \"null\"}")
+    assert j.contains("\"required\": [\"box\", \"labels\", \"extra\"]")
+    let o = tool_schema_output(prog, "inspect_box")?
+    assert o == "{\"type\": \"null\"}"
+}

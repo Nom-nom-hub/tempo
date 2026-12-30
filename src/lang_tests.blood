@@ -60,8 +60,6 @@ test "lexer: numbers, durations, strings, comments" {
 
 test "parser: rejects M2+ declarations and bad syntax" {
     let codes = ""
-    codes = "${codes}${ec_code("module a.b\n")},"
-    codes = "${codes}${ec_code("import a.b\n")},"
     codes = "${codes}${ec_code("agent a\n    purpose \"x\"\n{\n}\n")},"
     codes = "${codes}${ec_code("memory m\n    kind kv of int keyed by text\n")},"
     codes = "${codes}${ec_code("session memory s\n    scope run\n")},"
@@ -71,7 +69,7 @@ test "parser: rejects M2+ declarations and bad syntax" {
     codes = "${codes}${ec_code("print(\"abc)\n")},"
     codes = "${codes}${ec_code("fn f( {\n")},"
     codes = "${codes}${ec_code("let x = \n")}"
-    let expected = "E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_LEX,E_LEX,E_PARSE,E_PARSE"
+    let expected = "E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_LEX,E_LEX,E_PARSE,E_PARSE"
     assert codes == expected
 }
 
@@ -164,7 +162,7 @@ test "checker: error codes for bad programs" {
     codes = "${codes}${ec_code("break\n")},"
     codes = "${codes}${ec_code("fn f() -> int {\n    verify true else {\n        let y = 1\n    }\n    1\n}\n")},"
     codes = "${codes}${ec_code("let o: Outcome<int, MyError> = ok(1)\n")}"
-    let expected = "E_TYPE,E_NAME,E_ARITY,E_NAME,E_TYPE,E_TYPE,E_TYPE,E_UNSUPPORTED,E_UNSUPPORTED,E_UNSUPPORTED,E_NAME,E_TYPE,E_TYPE,E_TYPE,E_TYPE"
+    let expected = "E_TYPE,E_NAME,E_ARITY,E_NAME,E_TYPE,E_TYPE,E_TYPE,ok,E_UNSUPPORTED,E_UNSUPPORTED,E_NAME,E_TYPE,E_TYPE,E_TYPE,E_TYPE"
     assert codes == expected
 }
 

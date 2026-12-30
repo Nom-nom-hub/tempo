@@ -197,14 +197,25 @@ tempo/
   scripts/         only where a platform requires it (install packaging)
 ```
 
-M1 layout: `src/` is one Blood package `tempo` with `base.blood` (lexer),
-`ast.blood`, `parser*.blood`, `checker*.blood`, `eval*.blood`, `cli.blood`
-(pure command functions plus a thin `std.sys` shell and `main`), and
-`*_tests.blood`. The `cmd/tempo/...` split above is the target layout from
-M3 on. M1 verbs are `run`, `check`, `test`, `version`, and `help`; `tempo
-new`, `--json`, `--report`, `--seed`, and `tempo doctor` are deferred. M1
-diagnostics are plain text `path:line:col: error[CODE]: message` (see
-`docs/03-grammar.md` §3.5).
+M2 layout: `src/` is one Blood package `tempo` with `base.blood` (lexer),
+`ast.blood`, `parser*.blood`, `modules.blood` (module linker), `pkg.blood`
+(manifest, lock, fingerprints), `pkg_cmd.blood` (package commands),
+`checker*.blood`, `eval*.blood`, `tool_schema.blood`, `registry.blood`,
+`bench_lib.blood`, `cli.blood` (pure command functions plus a thin `std.sys`
+shell and `main`), and `*_tests.blood` / `m2_*_tests.blood`. The
+`cmd/tempo/...` split above is the target layout from M3 on. M2 verbs are
+`run`, `check`, `test`, `tool schema`, `pkg add`, `pkg fetch`, `pkg lock`,
+`version`, and `help`; `tempo new`, `--json`, `--report`, `--seed`, and
+`tempo doctor` are deferred. Diagnostics are plain text
+`path:line:col: error[CODE]: message`.
+
+M2 package behavior: `tempo check/run/test <dir>` on a directory with
+`tempo.pkg` reads the manifest, resolves `path:` dependencies, verifies
+`tempo.lock`, links modules, and runs the checker with the manifest grants.
+`github:` dependencies parse and lock but cannot be fetched in M2; the CLI
+reports a clear `E_PKG` message. `tempo pkg add/fetch/lock` operate in the
+current package directory using `std.sys.write_text`. The package fixture in
+`tests/fixtures/pkg/` (also `examples/package/`) is the runnable M2 package.
 
 ## 11.9 Testing strategy (every component)
 

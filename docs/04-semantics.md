@@ -316,3 +316,48 @@ deadline exit.
   is exact (`2500ms` for `2s + 500ms`, `30d` for 30 days); floats print with
   a decimal part (`3.0`); empty maps print `map { }` and empty anonymous
   records print `{ }`.
+
+## 4.14 M2 implementation notes
+
+- **`uses` rows.** A callee's capability atoms must be covered by the
+  caller's row. A filter narrows: `fs.read("docs/**")` covers
+  `fs.read("docs/a.md")`, not the reverse; a bare atom covers every filter.
+  Missing coverage fails with `E_CAP` naming the caller, the callee, and the
+  missing capability. M1 built-ins (`print`, `sleep`, `len`, methods) need no
+  row, so M1 programs and examples keep working.
+- **`raises` rows.** At a call to a declared function, tool, or workflow with
+  a `raises` clause, the caller's row must cover the callee's error. `raises
+  Failure` covers built-in error kinds; a declared error enum or record
+  matches by name; `raises never` covers nothing. Missing coverage fails with
+  `E_RAISE`. Calls handled by `??` or by `is err(...)`/`when` need no row; a
+  `?` needs the enclosing `raises` row or an `Outcome<U, E>` return type that
+  covers the error. `raise` statements are not checked against rows in M2,
+  and top-level statements and tests do not need `raises` rows for direct
+  fallible calls.
+- **Package grants.** `tempo.pkg` grants are the entry authority. When the
+  CLI checks a package (`tempo check`, `run`, `test`, `tool schema`), every
+  declared function, tool, or workflow with a non-empty `uses` row must be
+  covered by a grant, or checking fails with `E_CAP` before any code runs.
+  Top-level statements get the package grants as their row. A standalone
+  single file has no manifest, so `tempo check file.tempo` does row checks
+  only.
+- **Parallel/all arm dataflow.** The evaluator implements the dependency
+  graph the checker validates. If an arm mentions a sibling arm name, the
+  arms run sequentially in deterministic topological order; a dependent arm
+  receives the dependency's success value (`Outcome` unwrapped), and a failed
+  dependency skips the dependent arm and gives it the same failure. Without
+  arm dependencies the M1 concurrent path and its timing behavior are
+  unchanged. Cycles fail the check with `E_DAG`.
+- **Tool tests with stub capabilities.** A `test tool "..."` block gets the
+  target tool's `uses` row as stub authority (plus package grants) and runs
+  through the normal tool pipeline. `tempo test` prints `[stubs: ...]` on
+  tool-test lines. `with` layers remain unsupported in M2.
+- **Custom error values.** Declared error enums and records work as `Outcome`
+  error values through `?`, `??`, `when`, `is err(...)`, `.report`, and
+  printing.
+- **Exit codes.** M2 keeps 0 success, 1 unhandled failure or failing test, 2
+  usage, parse, check, lock, or package error. Codes 3 and 4 from section
+  4.12 remain M3.
+- **New diagnostics.** `E_CAP`, `E_RAISE`, `E_CONSTRAINT`, `E_OUTCOME`,
+  `E_REF`, `E_DAG` (checker); `E_MODULE` (module linking); `E_PKG`, `E_LOCK`
+  (manifest and lock); `E_TOOL` (schemas and registry).

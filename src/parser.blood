@@ -379,7 +379,8 @@ pub fn p_params(mut p: Parser) -> Vec<Param> fails { Raised } {
 }
 
 // One "uses" clause: dotted capability names, optional balanced argument list,
-// continuing over a newline only after a comma.
+// continuing over a newline only after a comma. Filter arguments are kept in
+// the recorded text, for example fs.read("docs/**").
 pub fn p_uses_clause(mut p: Parser, mut h: FnHeader) fails { Raised } {
     let more = true
     while more {
@@ -394,19 +395,48 @@ pub fn p_uses_clause(mut p: Parser, mut h: FnHeader) fails { Raised } {
         }
         if is_sym(p_kind(p), "(") {
             p_bump(mut p)
+            full.push("(")
             let depth: u64 = 1u64
             while depth > 0u64 {
                 if p_at_end(p) {
                     fail mkerr("E_PARSE", "unterminated '(' in uses clause", p_line(p), p_col(p))
                 }
                 let kk = p_kind(p)
-                if is_sym(kk, "(") {
+                if is_sym(kk.clone(), "(") {
                     depth += 1u64
-                } else if is_sym(kk, ")") {
+                    full.push("(")
+                } else if is_sym(kk.clone(), ")") {
                     depth -= 1u64
+                    if depth > 0u64 {
+                        full.push(")")
+                    }
+                } else if is_sym(kk.clone(), ",") {
+                    full.push(", ")
+                } else if p_is_sep(kk.clone()) {
+                    full.push(" ")
+                } else {
+                    match kk.clone() {
+                        .Text(raw) => {
+                            full.push("\"")
+                            full.push(raw)
+                            full.push("\"")
+                        },
+                        .RawText(raw) => {
+                            full.push("r#\"")
+                            full.push(raw)
+                            full.push("\"#")
+                        },
+                        .Float(s) => {
+                            full.push(s)
+                        },
+                        other => {
+                            full.push(tok_version_text(other))
+                        },
+                    }
                 }
                 p_bump(mut p)
             }
+            full.push(")")
         }
         h.uses.push(full)
         let k = p_kind(p)

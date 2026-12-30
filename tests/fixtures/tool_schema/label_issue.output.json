@@ -1,0 +1,26 @@
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "case": {"const": "Low"}
+      },
+      "required": ["case"]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "case": {"const": "High"}
+      },
+      "required": ["case"]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "case": {"const": "Critical"},
+        "arg0": {"type": "string"}
+      },
+      "required": ["case", "arg0"]
+    }
+  ]
+}

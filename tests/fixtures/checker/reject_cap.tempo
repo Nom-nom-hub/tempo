@@ -1,0 +1,8 @@
+# Checker reject fixture: E_CAP. Pure outer calls inner which uses fs.
+fn inner() -> int uses fs.read("docs/**") {
+    1
+}
+
+fn outer() -> int {
+    inner()
+}

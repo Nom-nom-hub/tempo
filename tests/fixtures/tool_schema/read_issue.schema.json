@@ -1,0 +1,35 @@
+{
+  "name": "read_issue",
+  "version": "1.4.0",
+  "purpose": "Read one issue.",
+  "input": {
+    "type": "object",
+    "properties": {
+      "repo": {"type": "string"},
+      "number": {"type": "integer"},
+      "state": {"type": "string", "default": "open"},
+      "note": {
+        "oneOf": [
+          {"type": "string"},
+          {"type": "null"}
+        ]
+      },
+      "labels": {
+        "type": "array",
+        "items": {"type": "string"}
+      }
+    },
+    "required": ["repo", "number"]
+  },
+  "output": {
+    "type": "object",
+    "properties": {
+      "team": {"type": "string"},
+      "contact": {"type": "string"},
+      "since": {"type": "string", "format": "duration"}
+    },
+    "required": ["team", "contact"]
+  },
+  "uses": ["clock.now"],
+  "raises": "ToolError"
+}

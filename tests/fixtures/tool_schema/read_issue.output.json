@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "properties": {
+    "team": {"type": "string"},
+    "contact": {"type": "string"},
+    "since": {"type": "string", "format": "duration"}
+  },
+  "required": ["team", "contact"]
+}

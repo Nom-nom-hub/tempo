@@ -1,0 +1,10 @@
+# Checker accept fixture: forward data-flow references in parallel and all.
+let p = parallel(limit: 2) {
+    b: a + 1,
+    a: 1,
+}
+
+let r = all {
+    a: 2,
+    b: a * 3,
+}

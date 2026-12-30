@@ -4,17 +4,21 @@ A scripting language engineered for AI agents: native primitives for parallel
 work, tools, agent coordination, persistent memory, verified results, and
 capability-scoped system access. Implemented in [Blood](https://github.com/anomalyco/blood).
 
-Status: **M1 walking skeleton** (first usable Tempo). The Blood package in
-`src/` contains the M1 grammar, type checker, evaluator, and the `tempo` CLI
-(`run`, `check`, `test`, `version`, `help`). M0 research, specs, the proof
-slice, and the original syntax samples are still in `docs/` and `proof/`.
+Status: **M2 types, modules, packages, and tools as declarations**. The Blood
+package in `src/` contains the M1 grammar/checker/evaluator plus the M2
+static checker, module linker, package manifest/lock, tool JSON Schema,
+declared-state registry, and the `tempo` CLI (`run`, `check`, `test`, `tool
+schema`, `pkg add/fetch/lock`, `version`, `help`). M0 research, specs, the
+proof slice, and the original syntax samples are still in `docs/` and
+`proof/`.
 
 ## Layout
 
 | Path | What it is |
 | --- | --- |
-| `src/` | Blood package `tempo`: lexer, parser, checker, evaluator, CLI, tests |
-| `examples/` | Five runnable M1 programs: `tool`, `parallel`, `agent`, `memory`, `verify` |
+| `src/` | Blood package `tempo`: lexer, parser, checker, evaluator, modules, packages, tools, CLI, tests |
+| `examples/` | Five runnable M1 programs (`tool`, `parallel`, `agent`, `memory`, `verify`) and `package/` (M2 package) |
+| `tests/` | Fixtures for checker accept/reject cases, packages, and tool schema snapshots |
 | `docs/` | 13 spec documents (grammar, semantics, types, parallel, tools, agents, memory, security, runtime, platform, roadmap) |
 | `docs/samples/` | The five original stage 1 syntax samples, unchanged (target design for M2+) |
 | `proof/` | Stage 1 proof slice with its own 14 tests (still green) |
@@ -27,14 +31,18 @@ Requires Blood 0.0.26 or newer (`blood --version`).
 ```sh
 cd src
 blood check                  # type, ownership, effect, and service checks
-blood test --engine vm       # 29 tests, deterministic scheduler, virtual time
+blood test --engine vm       # 93 tests, deterministic scheduler, virtual time
 ```
 
 The VM test run needs no Clang. It covers the lexer, parser errors, checker
-accept/reject cases, evaluator semantics, tool contracts, `verified` reports,
-`parallel`/`all`/`race`/`timeout`/`sequence` with virtual time, the test
-runner, the CLI pure functions, and all five examples (checked, run, and
-compared with their documented output).
+accept/reject cases (including M2 generics, constraints, rows, grants,
+parallel DAGs, and reference checks), evaluator semantics, tool contracts,
+`verified` reports, `parallel`/`all`/`race`/`timeout`/`sequence` with virtual
+time, modules and package linking, manifest and lock integrity, tool JSON
+Schema snapshots, the declared-state registry, tool tests with stub
+capabilities, the test runner, the CLI pure functions, the M2 package
+commands, and all five M1 examples (checked, run, and compared with their
+documented output).
 
 ### Run the CLI
 
@@ -57,11 +65,19 @@ CLI verbs:
 
 | Command | Meaning |
 | --- | --- |
-| `tempo run <file>` | Parse, check, and run a program; prints program output |
-| `tempo check <file>` | Parse and type-check a file |
-| `tempo test <path>` | Run `test` blocks in a file, or in every `*.tempo` file under a directory |
+| `tempo run <file|dir>` | Parse, check, and run a program or package; prints program output |
+| `tempo check <file|dir>` | Parse and type-check a file or package |
+| `tempo test <file|dir>` | Run `test` blocks in a file, a directory of `*.tempo` files, or a package |
+| `tempo tool schema <file|dir> <tool>` | Print the JSON Schema for a tool declaration |
+| `tempo pkg add <name> <source> [version]` | Add a dependency to `tempo.pkg` and refresh `tempo.lock` for path dependencies |
+| `tempo pkg fetch` | Check package dependencies and verify `tempo.lock` |
+| `tempo pkg lock` | Write `tempo.lock` for the package in the current directory |
 | `tempo version` | Print `tempo 0.1.0` |
 | `tempo help` | Print usage |
+
+`tempo pkg add/fetch/lock` run in the package directory (the one with
+`tempo.pkg`). `path:` dependencies are supported in M2; `github:` sources
+parse and lock but fetching them fails with a clear `E_PKG` message.
 
 Exit codes: 0 success, 1 unhandled failure or failing test, 2 usage, parse, or
 check error. Diagnostics are plain text:
@@ -70,6 +86,29 @@ check error. Diagnostics are plain text:
 > Native build/run was not checked in this sandbox: Clang 16+ is not
 > installed. `blood check` and `blood test --engine vm` pass; the native
 > `tempo.main` entry compiles under `blood check` only.
+
+### M2 package quickstart
+
+`examples/package/` (same files as `tests/fixtures/pkg/`) is a typed,
+multi-file package: `tempo.pkg` with a `path:` dependency and one grant
+(`fs.read("docs/**")`), `tempo.lock`, `src/main.tempo` importing
+`shared.calc` and declaring `tool format_total`, and `deps/shared/`. With a
+native build:
+
+```sh
+cd src
+blood run tempo.main -- check ../examples/package
+blood run tempo.main -- run ../examples/package       # 42 USD, true
+blood run tempo.main -- test ../examples/package      # 2 passed, [stubs: fs.read("docs/**")]
+blood run tempo.main -- tool schema ../examples/package format_total
+```
+
+Remove the `grants` entry from `tempo.pkg` to see the capability check fail
+before running with `error[E_CAP]`; change a file under `deps/shared/` to see
+`error[E_LOCK]`. Both cases, plus package check/run/test/schema, lock
+tampering, `pkg add/fetch/lock`, and the tool registry, are exercised on the
+VM engine in `src/m2_cli_tests.blood` and the other `src/m2_*_tests.blood`
+files. Fixtures and commands are described in `tests/README.md`.
 
 ## Examples
 
@@ -83,6 +122,7 @@ Each file states its exact output in its header; `blood test --engine vm` in
 | `examples/agent.tempo` | M1 form of the coordinator: two investigations with `parallel`, `when ok/err` | `reports: 2` and one line per report |
 | `examples/memory.tempo` | M1 form of the owner directory: `map`, durations, TTL expiry | stored keys, live owner, expired entry `none`, keys after `delete` |
 | `examples/verify.tempo` | `verified` block, `.report.verified`/`.failed_step`, refused tool call | `merged: true`, `verified: true`, `refused: err(PreconditionFailed)`, `refused verified: false` |
+| `examples/package/` | M2 package: multi-file modules, path dependency, lock, declared tool with JSON Schema, grants, tool tests with stub capabilities | `42 USD`, `true`, `2 passed, 0 failed, 2 total` |
 
 `examples/agent.tempo`, `examples/memory.tempo`, and `examples/verify.tempo`
 are written in M1 form: agent declarations, memory declarations, and `revise`
@@ -124,6 +164,34 @@ let winner = race {
 } ?? fallback_owner
 ```
 
+## What M2 adds
+
+- **Static checker:** generic functions, tools, workflows, records, enums,
+  and aliases with type-argument inference and explicit arguments; built-in
+  constraints `Orderable`, `Textual`, `Equatable`, `Hashable` checked at
+  instantiation; custom error enums and records in `Outcome`; `uses` rows
+  with filter narrowing and `raises` row checking; package grant enforcement
+  (`E_CAP` before a program runs); tool-test stub rows; parallel/`all`
+  dependency graph validation and deterministic dataflow evaluation;
+  memory/agent reference checks (`E_REF`).
+- **Modules and imports:** `module a.b`, `import a.b as c`; pure linker in
+  `src/modules.blood` merges files (and dependency modules) into one checked
+  program. Missing modules, cycles, and unknown members fail with `E_MODULE`.
+- **Packages:** `tempo.pkg` manifest (name, version, entry, dependencies,
+  enabled tools, grants), `tempo.lock` with dependency fingerprints
+  (`E_LOCK` on mismatch or missing lock), `tempo pkg add`, `tempo pkg fetch`,
+  and `tempo pkg lock` with `path:` dependencies.
+- **Tools:** JSON Schema generation from `tool` declarations
+  (`tempo tool schema`, `E_TOOL` for invalid schemas), the declared-state
+  registry with fingerprints and conflicting-version refusal, and
+  `test tool "..."` tests that run with stub capabilities.
+- **Benchmarks:** `src/bench_lib.blood` generates a corpus and
+  `src/m2_bench_tests.blood` measures parse and check throughput. Measured
+  numbers and method are in `docs/13-roadmap.md` under M2.
+- **Diagnostics:** new codes `E_CAP`, `E_RAISE`, `E_CONSTRAINT`, `E_OUTCOME`,
+  `E_REF`, `E_DAG`, `E_MODULE`, `E_PKG`, `E_LOCK`, `E_TOOL`, each with a
+  failure test.
+
 ## What M1 covers
 
 - **Grammar:** functions, tools, workflows, records (defaults), enums (unit,
@@ -141,22 +209,26 @@ let winner = race {
   duration and `failed_step`, structured failures (`Kind(message)`),
   `parallel`/`all`/`race`/`timeout`/`sequence` via `std.tasks` with a
   deterministic VM path.
-- **Tests:** `src/lang_tests.blood` and `src/cli_tests.blood` (29 tests).
+- **Tests:** `src/lang_tests.blood` and `src/cli_tests.blood` (M1) plus
+  `src/m2_*_tests.blood` (M2); 93 tests in total on the VM engine.
 
-## Not in M1
+## Not in M2
 
-Deferred to later milestones (rejected with `E_UNSUPPORTED` where parsed):
-modules and imports; packages; generics; `spawn`/`await`/`cancel`/`with`;
-`agent`, `memory`, `session`, `revise`, `task` declarations; static
-`uses`/`raises` rows and capability enforcement; tool registry and worker
-isolation; real `std.sys`-backed CLI runs (compiled, not linked here);
-`tempo new`, `--json`, `--report`, `--seed`, `tempo doctor`.
+Deferred to later milestones: `github:` dependency fetch; `fn(...)` and
+`Tool<In, Out>` types, `Task`, `Channel`, `Stream`, `any`; `spawn`, `cancel`,
+`await`, `with`; `agent`, `memory`, `session`, `revise`, `task`
+declarations (memory/agent references fail with `E_REF`); row checking of
+`raise` statements; persistent registry, active tool versions, and worker
+isolation (M4); bytecode VM and scheduler (M3); native binary build here (no
+Clang); `tempo new`, `--json`, `--report`, `--seed`, `tempo doctor`.
 
 M1 report fields `trace`, `checks`, and `capabilities_used` are empty lists;
 `all` waits for every arm before raising the first declared failure (no
-fail-fast cancellation); tools run inline; `text.len()` counts bytes. The full
-list of doc gaps found while implementing is in `docs/03-grammar.md` §3.5 and
-`docs/04-semantics.md` §4.13.
+fail-fast cancellation); tools run inline; `text.len()` counts bytes.
+`uint` and `bytes` are still carried as `int` and `text`. The full list of
+doc gaps and M2 simplifications is in `docs/03-grammar.md` §3.5-3.6,
+`docs/04-semantics.md` §4.13-4.14, `docs/05-types.md` §5.10-5.11, and
+`docs/07-tools.md` §7.7.
 
 ## Try the proof
 
@@ -177,11 +249,11 @@ engine. See `proof/README.md` for what it covers.
 | --- | --- |
 | `docs/01-research-blood.md` | What Blood can and cannot do, verified; toolchain here; Windows path |
 | `docs/02-identity.md` | Name, principles, developer experience, relationship to Blood |
-| `docs/03-grammar.md` | Full EBNF, lexical rules, proof subset, M1 notes and doc gaps (§3.5) |
-| `docs/04-semantics.md` | Evaluation, errors, `Outcome`/`maybe`, `verify`/`verified`, `sequence`, M1 notes (§4.13) |
-| `docs/05-types.md` | Static types, inference, contracts, effect clauses, M1 checker status (§5.10) |
+| `docs/03-grammar.md` | Full EBNF, lexical rules, proof subset, M1/M2 notes and doc gaps (§3.5, §3.6) |
+| `docs/04-semantics.md` | Evaluation, errors, `Outcome`/`maybe`, `verify`/`verified`, `sequence`, M1/M2 notes (§4.13, §4.14) |
+| `docs/05-types.md` | Static types, inference, contracts, effect clauses, M1/M2 checker status (§5.10, §5.11) |
 | `docs/06-parallel.md` | `parallel`, `sequence`, `race`, `await`, `all`, `timeout`, cancellation, budgets |
-| `docs/07-tools.md` | Tools as values: registry, validation, versions, tests, permissions |
+| `docs/07-tools.md` | Tools as values: registry, validation, versions, tests, permissions, M2 notes (§7.7) |
 | `docs/08-agents.md` | Agents, tasks, delegation, messages, lifecycle, result aggregation |
 | `docs/09-memory.md` | Memory kinds, namespaces, TTL, access policy, storage backends |
 | `docs/10-security.md` | Capability model, untrusted code, isolation, audit |
@@ -193,7 +265,7 @@ engine. See `proof/README.md` for what it covers.
 
 - **M0 (done):** research, specs, samples, proof slice.
 - **M1 (done):** walking skeleton: grammar, type checker, evaluator, `tempo run/check/test`.
-- **M2:** types, contracts, modules, packages, stdlib v0.
+- **M2 (done):** types, generics, rows/grants, modules, packages, declared tools and schema, benchmarks.
 - **M3:** native runtime: parallel scheduler, budgets, cancellation, isolation.
 - **M4:** tools and registry. **M5:** agents. **M6:** memory. **M7:** security hardening. **M8:** evolution and benchmarks.
 

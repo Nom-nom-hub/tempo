@@ -1,0 +1,1014 @@
+namespace tempo
+
+// Part of the M2 checker (split from src/checker_walk.blood for upload size).
+
+pub fn check_expr(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, e: Expr) -> Ty fails { Raised } {
+    match e {
+        .UnitLit { .. } => Ty.Unit,
+        .BoolLit { .. } => Ty.Bool,
+        .IntLit { .. } => Ty.Int,
+        .FloatLit { .. } => Ty.Float,
+        .DurLit { .. } => Ty.Dur,
+        .TextLit { .. } => Ty.Text,
+        .NoneLit { .. } => Ty.Maybe(Ty.Any),
+        .Interp { parts, .. } => {
+            let i = 0u64
+            while i < parts.len() {
+                let pt = check_expr(mut s, ctx.clone(), fr.clone(), mut reqs, parts[i].clone())?
+                match pt.clone() {
+                    .Param(pn) => chk_req_note(mut reqs, pn, "Textual", "text interpolation".clone()),
+                    _ => {}
+                }
+                i = i + 1u64
+            }
+            Ty.Text
+        },
+        .Ident { name, line, col } => ident_type(ctx, s, name, line, col)?,
+        .ListLit { items, line, col } => {
+            let res = Ty.Any
+            let have = false
+            let i = 0u64
+            while i < items.len() {
+                let t = check_expr(mut s, ctx, fr.clone(), mut reqs, items[i].clone())?
+                if !have {
+                    res = t
+                    have = true
+                } else {
+                    res = unify_or(res, t, "list items", line, col)?
+                }
+                i = i + 1u64
+            }
+            Ty.List(res)
+        },
+        .RecordLit { name, fields, line, col } => check_record_lit(mut s, ctx, fr, mut reqs, name, fields, line, col)?,
+        .Unary { op, expr, line, col } => {
+            let t = check_expr(mut s, ctx, fr, mut reqs, expr)?
+            if op == "not" {
+                if compat(t.clone(), Ty.Bool) {
+                    return Ty.Bool
+                }
+                let ts = ty_str(t)
+                fail cerr("E_TYPE", "'not' expects bool, got ${ts}", line, col)
+            }
+            if op == "-" {
+                match t.clone() {
+                    .Int => return Ty.Int,
+                    .Float => return Ty.Float,
+                    .Dur => return Ty.Dur,
+                    .Any => return Ty.Any,
+                    _ => {}
+                }
+                let ts = ty_str(t)
+                fail cerr("E_TYPE", "'-' expects int, float, or duration, got ${ts}", line, col)
+            }
+            fail cerr("E_TYPE", "unknown unary operator '${op}'", line, col)
+        },
+        .Binary { op, left, right, line, col } => {
+            let lt = check_expr(mut s, ctx.clone(), fr.clone(), mut reqs, left)?
+            let rt = check_expr(mut s, ctx.clone(), fr.clone(), mut reqs, right)?
+            let lp = match lt.clone() {
+                .Param(n) => n,
+                _ => "".clone(),
+            }
+            let rp = match rt.clone() {
+                .Param(n) => n,
+                _ => "".clone(),
+            }
+            if op == "<" || op == "<=" || op == ">" || op == ">=" {
+                if lp != "" || rp != "" {
+                    if (lp != "" && rp == "") || (lp == "" && rp != "") {
+                        let ls = ty_str(lt)
+                        let rs = ty_str(rt)
+                        fail cerr("E_TYPE", "cannot compare ${ls} and ${rs} with '${op}'", line, col)
+                    }
+                    if lp != "" {
+                        chk_req_note(mut reqs, lp, "Orderable", "'${op}'".clone())
+                    }
+                    if rp != "" {
+                        chk_req_note(mut reqs, rp, "Orderable", "'${op}'".clone())
+                    }
+                    return Ty.Bool
+                }
+            }
+            if op == "==" || op == "!=" {
+                if lp != "" || rp != "" {
+                    if (lp != "" && rp == "") || (lp == "" && rp != "") {
+                        let ls = ty_str(lt)
+                        let rs = ty_str(rt)
+                        fail cerr("E_TYPE", "cannot compare ${ls} and ${rs}", line, col)
+                    }
+                    if lp != "" {
+                        chk_req_note(mut reqs, lp, "Equatable", "'${op}'".clone())
+                    }
+                    if rp != "" {
+                        chk_req_note(mut reqs, rp, "Equatable", "'${op}'".clone())
+                    }
+                    return Ty.Bool
+                }
+            }
+            check_binary(op, lt, rt, line, col)?
+        },
+        .Fallback { left, right, line, col } => {
+            let ctx_h = chk_ctx_handled(ctx.clone())
+            let lt = check_expr(mut s, ctx_h, fr.clone(), mut reqs, left)?
+            let rt = check_expr(mut s, ctx, fr, mut reqs, right)?
+            match lt.clone() {
+                .Outcome(t, _) => {
+                    if compat(rt.clone(), t.clone()) {
+                        return t
+                    }
+                    let ls = ty_str(lt)
+                    let rs = ty_str(rt)
+                    let ts = ty_str(t)
+                    fail cerr("E_TYPE", "'??' on ${ls} needs ${ts}, got ${rs}", line, col)
+                },
+                .Maybe(t) => {
+                    if compat(rt.clone(), t.clone()) {
+                        return t
+                    }
+                    if compat(rt.clone(), Ty.Maybe(t.clone())) {
+                        return Ty.Maybe(t)
+                    }
+                    let ls = ty_str(lt)
+                    let rs = ty_str(rt)
+                    let ts = ty_str(t)
+                    fail cerr("E_TYPE", "'??' on ${ls} needs ${ts} or ${ls}, got ${rs}", line, col)
+                },
+                other => {
+                    if compat(rt.clone(), other.clone()) {
+                        return other
+                    }
+                    let ls = ty_str(other)
+                    let rs = ty_str(rt)
+                    fail cerr("E_TYPE", "'??' on ${ls} needs a fallback of type ${ls}, got ${rs}", line, col)
+                },
+            }
+        },
+        .Is { value, pattern, line, col } => {
+            let ctx_h = chk_ctx_handled(ctx.clone())
+            let vt = check_expr(mut s, ctx_h, fr, mut reqs, value)?
+            let is_out = match vt.clone() {
+                .Outcome(_, _) => true,
+                _ => false,
+            }
+            let out_pat = match pattern.clone() {
+                .OkT(_) => true,
+                .ErrT(_) => true,
+                _ => false,
+            }
+            if out_pat && !is_out {
+                // `f() is err(Kind)` tests a raised failure without propagating it.
+                check_test_pattern(ctx, Ty.Outcome(Ty.Any, Ty.Fail), pattern, line, col)?
+            } else {
+                check_test_pattern(ctx, vt, pattern, line, col)?
+            }
+            Ty.Bool
+        },
+        .Try { expr, line, col } => {
+            let inner_e = expr.clone()
+            let ctx_h = chk_ctx_handled(ctx.clone())
+            let t = check_expr(mut s, ctx_h, fr.clone(), mut reqs, inner_e.clone())?
+            match t.clone() {
+                .Outcome(ok, e) => {
+                    chk_try_cover(ctx.clone(), fr.clone(), ChkRaises.ErrR(e.clone()), line, col)?
+                    ok
+                },
+                .Maybe(inner) => inner,
+                .Any => Ty.Any,
+                other => {
+                    let cr = chk_call_raises_of_expr(ctx.clone(), inner_e.clone())?
+                    match cr.clone() {
+                        .NoneR => {
+                            let ts = ty_str(other)
+                            fail cerr("E_OUTCOME", "dead error handling: '?' on value of type ${ts} (no failure can reach it)", line, col)
+                        },
+                        _ => {
+                            chk_try_cover(ctx.clone(), fr.clone(), cr.clone(), line, col)?
+                            other
+                        },
+                    }
+                },
+            }
+        },
+        .Call { callee, type_args, args, line, col } => check_call(mut s, ctx, fr, mut reqs, callee, type_args, args, line, col)?,
+        .Field { base, name, line, col } => {
+            let bt = check_expr(mut s, ctx, fr, mut reqs, base)?
+            field_type(ctx, bt, name, line, col)?
+        },
+        .Index { base, index, line, col } => {
+            let bt = check_expr(mut s, ctx, fr.clone(), mut reqs, base)?
+            let it = check_expr(mut s, ctx, fr, mut reqs, index)?
+            match bt.clone() {
+                .List(t) => {
+                    if compat(it.clone(), Ty.Int) {
+                        t
+                    } else {
+                        let is_ = ty_str(it)
+                        fail cerr("E_TYPE", "list index must be int, got ${is_}", line, col)
+                    }
+                },
+                .Map(k, v) => {
+                    if compat(it.clone(), k.clone()) {
+                        Ty.Maybe(v)
+                    } else {
+                        let is_ = ty_str(it)
+                        let ks = ty_str(k)
+                        fail cerr("E_TYPE", "map index must be ${ks}, got ${is_}", line, col)
+                    }
+                },
+                .Any => Ty.Any,
+                other => {
+                    let bs = ty_str(other)
+                    fail cerr("E_TYPE", "cannot index ${bs}", line, col)
+                },
+            }
+        },
+        .If { cond, yes, no, line, col } => {
+            let ct = check_expr(mut s, ctx, fr.clone(), mut reqs, cond)?
+            if !compat(ct.clone(), Ty.Bool) {
+                let ts = ty_str(ct)
+                fail cerr("E_TYPE", "if condition must be bool, got ${ts}", line, col)
+            }
+            let yty = {
+                let inner = Scope { vars: s.vars.clone() }
+                check_block(mut inner, ctx, fr.clone(), mut reqs, yes.clone())?
+            }
+            match no {
+                .Some(eb) => {
+                    let nty = match eb {
+                        .Block(b) => {
+                            let inner2 = Scope { vars: s.vars.clone() }
+                            check_block(mut inner2, ctx, fr.clone(), mut reqs, b)?
+                        },
+                        .If(e2) => {
+                            let inner3 = Scope { vars: s.vars.clone() }
+                            check_expr(mut inner3, ctx, fr, mut reqs, e2)?
+                        },
+                    }
+                    unify_or(yty, nty, "branches of if", line, col)?
+                },
+                .None => {
+                    let ok = stmts_exit(yes) || match yty.clone() {
+                        .Unit => true,
+                        .Any => true,
+                        _ => false,
+                    }
+                    if !ok {
+                        let ys = ty_str(yty)
+                        fail cerr("E_TYPE", "if without else must have type unit, got ${ys}", line, col)
+                    }
+                    Ty.Unit
+                },
+            }
+        },
+        .When { subject, arms, line, col } => {
+            let st = check_expr(mut s, ctx, fr.clone(), mut reqs, subject)?
+            let res = Ty.Unit
+            let have = false
+            let i = 0u64
+            while i < arms.len() {
+                let a = arms[i].clone()
+                let inner = Scope { vars: s.vars.clone() }
+                bind_pattern(mut inner, ctx, a.pat.clone(), st.clone())?
+                match a.guard.clone() {
+                    .Some(g) => {
+                        let inner_g = Scope { vars: inner.vars.clone() }
+                        let gt = check_expr(mut inner_g, ctx, fr.clone(), mut reqs, g)?
+                        if !compat(gt.clone(), Ty.Bool) {
+                            let ts = ty_str(gt)
+                            fail cerr("E_TYPE", "when guard must be bool, got ${ts}", a.line, a.col)
+                        }
+                    },
+                    .None => {}
+                }
+                let inner_b = Scope { vars: inner.vars.clone() }
+                let at = check_expr(mut inner_b, ctx, fr.clone(), mut reqs, a.body)?
+                if !have {
+                    res = at
+                    have = true
+                } else {
+                    res = unify_or(res, at, "arms of when", a.line, a.col)?
+                }
+                i = i + 1u64
+            }
+            if !when_exhaustive(ctx.clone(), st.clone(), arms) {
+                let ts = ty_str(st)
+                fail cerr("E_TYPE", "when expression on ${ts} does not cover every case; add a matching arm or _", line, col)
+            }
+            res
+        },
+        .Parallel { limit, arms, line, col } => {
+            match limit {
+                .Some(l) => {
+                    let lt = check_expr(mut s, ctx.clone(), fr.clone(), mut reqs, l)?
+                    if !compat(lt.clone(), Ty.Int) {
+                        let ts = ty_str(lt)
+                        fail cerr("E_TYPE", "parallel limit must be int, got ${ts}", line, col)
+                    }
+                },
+                .None => {}
+            }
+            chk_check_parallel(mut s, ctx, fr, mut reqs, arms, true, line, col)?
+        },
+        .All { arms, line, col } => {
+            chk_check_parallel(mut s, ctx, fr, mut reqs, arms, false, line, col)?
+        },
+        .Race { arms, line, col } => {
+            if arms.len() == 0u64 {
+                fail cerr("E_PARSE", "race needs at least one arm", line, col)
+            }
+            let res = Ty.Any
+            let have = false
+            let i = 0u64
+            while i < arms.len() {
+                let arm = arms[i].clone()
+                let inner = Scope { vars: s.vars.clone() }
+                let at = check_expr(mut inner, ctx, fr.clone(), mut reqs, arm.1)?
+                let suc = match at.clone() {
+                    .Outcome(t, _) => t,
+                    other => other,
+                }
+                if !have {
+                    res = suc
+                    have = true
+                } else {
+                    res = unify_or(res, suc, "arms of race", line, col)?
+                }
+                i = i + 1u64
+            }
+            Ty.Outcome(res, Ty.Fail)
+        },
+        .Sequence { body, line, col } => {
+            let inner = Scope { vars: s.vars.clone() }
+            let t = check_block(mut inner, ctx, fr, mut reqs, body)?
+            match t.clone() {
+                .Outcome(t2, e) => Ty.Outcome(t2, e),
+                other => Ty.Outcome(other, Ty.Fail),
+            }
+        },
+        .Timeout { dur, body, line, col } => {
+            let dt = check_expr(mut s, ctx, fr.clone(), mut reqs, dur)?
+            if !compat(dt.clone(), Ty.Dur) {
+                let ts = ty_str(dt)
+                fail cerr("E_TYPE", "timeout expects a duration, got ${ts}", line, col)
+            }
+            let inner = Scope { vars: s.vars.clone() }
+            let t = check_block(mut inner, ctx, fr, mut reqs, body)?
+            match t.clone() {
+                .Outcome(t2, e) => Ty.Outcome(t2, e),
+                other => Ty.Outcome(other, Ty.Fail),
+            }
+        },
+        .Verified { body, .. } => {
+            let inner = Scope { vars: s.vars.clone() }
+            let t = check_block(mut inner, ctx, fr, mut reqs, body)?
+            match t.clone() {
+                .Outcome(t2, e) => Ty.Outcome(t2, e),
+                other => Ty.Outcome(other, Ty.Fail),
+            }
+        },
+        .Spawn { line, col, .. } => {
+            fail cerr("E_UNSUPPORTED", "'spawn' is not supported in M1", line, col)
+        },
+        .Cancel { line, col, .. } => {
+            fail cerr("E_UNSUPPORTED", "'cancel' is not supported in M1", line, col)
+        },
+        .Await { line, col, .. } => {
+            fail cerr("E_UNSUPPORTED", "'await' is not supported in M1", line, col)
+        },
+        .With { line, col, .. } => {
+            fail cerr("E_UNSUPPORTED", "'with' layers are not supported in M1", line, col)
+        },
+        .Block { body, .. } => {
+            let inner = Scope { vars: s.vars.clone() }
+            check_block(mut inner, ctx, fr, mut reqs, body)?
+        },
+    }
+}
+
+pub fn check_block(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, stmts: Vec<Stmt>) -> Ty fails { Raised } {
+    let res = Ty.Unit
+    let i = 0u64
+    while i < stmts.len() {
+        res = check_stmt(mut s, ctx, fr.clone(), mut reqs, stmts[i].clone())?
+        i = i + 1u64
+    }
+    res
+}
+
+pub fn place_ty(s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, place: Place) -> Ty fails { Raised } {
+    match place {
+        .Name { name, line, col } => {
+            match scope_get(s, name.clone()) {
+                .Some(t) => t,
+                .None => {
+                    match ctx_const(ctx.clone(), name.clone()) {
+                        .Some(_) => fail cerr("E_TYPE", "cannot assign to constant '${name}'", line, col),
+                        .None => fail cerr("E_NAME", "unknown name '${name}'", line, col),
+                    }
+                },
+            }
+        },
+        .Field { base, name, line, col } => {
+            let bt = place_ty(s, ctx, fr, mut reqs, base)?
+            field_type(ctx, bt, name, line, col)?
+        },
+        .Index { base, index, line, col } => {
+            let bt = place_ty(s, ctx, fr.clone(), mut reqs, base)?
+            let s2 = Scope { vars: s.vars.clone() }
+            let it = check_expr(mut s2, ctx, fr, mut reqs, index)?
+            match bt {
+                .List(t) => {
+                    if compat(it.clone(), Ty.Int) {
+                        t
+                    } else {
+                        let is_ = ty_str(it)
+                        fail cerr("E_TYPE", "list index must be int, got ${is_}", line, col)
+                    }
+                },
+                .Map(k, v) => {
+                    if compat(it.clone(), k.clone()) {
+                        Ty.Maybe(v)
+                    } else {
+                        let is_ = ty_str(it)
+                        let ks = ty_str(k)
+                        fail cerr("E_TYPE", "map index must be ${ks}, got ${is_}", line, col)
+                    }
+                },
+                .Any => Ty.Any,
+                other => {
+                    let bs = ty_str(other)
+                    fail cerr("E_TYPE", "cannot index ${bs}", line, col)
+                },
+            }
+        },
+    }
+}
+
+pub fn check_stmt(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, st: Stmt) -> Ty fails { Raised } {
+    match st {
+        .Let { pat, ty, value, line, col } => {
+            let vt = check_expr(mut s, ctx, fr, mut reqs, value)?
+            let bind_ty: Ty = match ty {
+                .Some(te) => {
+                    let ann = resolve_type(ctx.clone(), te, 0u64)?
+                    if !compat(vt.clone(), ann.clone()) {
+                        let got = ty_str(vt)
+                        let want = ty_str(ann)
+                        fail cerr("E_TYPE", "let expects ${want}, got ${got}", line, col)
+                    }
+                    ann
+                },
+                .None => vt,
+            }
+            bind_pattern(mut s, ctx, pat, bind_ty)?
+            Ty.Unit
+        },
+        .Assign { target, op, value, line, col } => {
+            let tt = place_ty(s.clone(), ctx.clone(), fr.clone(), mut reqs, target)?
+            let vt = check_expr(mut s, ctx, fr, mut reqs, value)?
+            if op == "=" {
+                if !compat(vt.clone(), tt.clone()) {
+                    let got = ty_str(vt)
+                    let want = ty_str(tt)
+                    fail cerr("E_TYPE", "assignment expects ${want}, got ${got}", line, col)
+                }
+            } else {
+                let bop = if op == "+=" { "+" } else { "-" }
+                let res = check_binary(bop.clone(), tt.clone(), vt, line, col)?
+                if !compat(res.clone(), tt.clone()) {
+                    let got = ty_str(res)
+                    let want = ty_str(tt)
+                    fail cerr("E_TYPE", "'${op}' gives ${got}, not ${want}", line, col)
+                }
+            }
+            Ty.Unit
+        },
+        .Return { value, line, col } => {
+            if !fr.has_ret {
+                fail cerr("E_TYPE", "return outside of a function", line, col)
+            }
+            match value {
+                .Some(e) => {
+                    let vt = check_expr(mut s, ctx, fr.clone(), mut reqs, e)?
+                    if !compat(vt.clone(), fr.ret.clone()) {
+                        let got = ty_str(vt)
+                        let want = ty_str(fr.ret)
+                        fail cerr("E_TYPE", "return expects ${want}, got ${got}", line, col)
+                    }
+                    vt
+                },
+                .None => {
+                    if !compat(Ty.Unit, fr.ret.clone()) {
+                        let want = ty_str(fr.ret)
+                        fail cerr("E_TYPE", "return without a value in a function that returns ${want}", line, col)
+                    }
+                    Ty.Unit
+                },
+            }
+        },
+        .Raise { value, line, col } => {
+            let vt = check_expr(mut s, ctx, fr, mut reqs, value)?
+            check_raise_ty(vt, line, col)?
+            Ty.Any
+        },
+        .Verify { cond, otherwise, line, col } => {
+            let ct = check_expr(mut s, ctx, fr.clone(), mut reqs, cond)?
+            if !compat(ct.clone(), Ty.Bool) {
+                let ts = ty_str(ct)
+                fail cerr("E_TYPE", "verify condition must be bool, got ${ts}", line, col)
+            }
+            match otherwise {
+                .NoneE => {}
+                .RaiseE { value } => {
+                    let vt = check_expr(mut s, ctx, fr, mut reqs, value)?;
+                    check_raise_ty(vt, line, col)?;
+                },
+                .BlockE { body } => {
+                    let inner = Scope { vars: s.vars.clone() }
+                    let _bt = check_block(mut inner, ctx, fr, mut reqs, body.clone())?
+                    if !ends_with_raise_or_return(body) {
+                        fail cerr("E_TYPE", "verify ... else block must end with raise or return", line, col)
+                    }
+                },
+            }
+            Ty.Unit
+        },
+        .For { pat, iter, body, line, col } => {
+            let it = check_expr(mut s, ctx, fr.clone(), mut reqs, iter)?
+            let elem: Ty = match it.clone() {
+                .List(t) => t,
+                .Any => Ty.Any,
+                other => {
+                    let ts = ty_str(other)
+                    fail cerr("E_TYPE", "for loop needs a list, got ${ts}", line, col)
+                },
+            }
+            let inner = Scope { vars: s.vars.clone() }
+            bind_pattern(mut inner, ctx, pat, elem)?
+            let inner_b = Scope { vars: inner.vars.clone() }
+            let fr2 = Frame { ret: fr.ret.clone(), has_ret: fr.has_ret, loops: fr.loops + 1u64 }
+            let _bt = check_block(mut inner_b, ctx, fr2, mut reqs, body)?
+            Ty.Unit
+        },
+        .While { cond, body, line, col } => {
+            let ct = check_expr(mut s, ctx, fr.clone(), mut reqs, cond)?
+            if !compat(ct.clone(), Ty.Bool) {
+                let ts = ty_str(ct)
+                fail cerr("E_TYPE", "while condition must be bool, got ${ts}", line, col)
+            }
+            let inner = Scope { vars: s.vars.clone() }
+            let fr2 = Frame { ret: fr.ret.clone(), has_ret: fr.has_ret, loops: fr.loops + 1u64 }
+            let _bt = check_block(mut inner, ctx, fr2, mut reqs, body)?
+            Ty.Unit
+        },
+        .Break { line, col } => {
+            if fr.loops == 0u64 {
+                fail cerr("E_TYPE", "break outside of a loop", line, col)
+            }
+            Ty.Any
+        },
+        .Continue { line, col } => {
+            if fr.loops == 0u64 {
+                fail cerr("E_TYPE", "continue outside of a loop", line, col)
+            }
+            Ty.Any
+        },
+        .ExprStmt { expr, .. } => check_expr(mut s, ctx, fr, mut reqs, expr)?,
+    }
+}
+
+pub fn check_value_name(ctx: Ctx, name: str, what: str, line: u64, col: u64) -> () fails { Raised } {
+    if is_builtin_fn_name(name.clone()) {
+        fail cerr("E_NAME", "${what} '${name}' clashes with a built-in function", line, col)
+    }
+    if is_error_kind(name.clone()) {
+        fail cerr("E_NAME", "${what} '${name}' clashes with a built-in error kind", line, col)
+    }
+    if is_builtin_type_name(name.clone()) {
+        fail cerr("E_NAME", "${what} '${name}' clashes with a built-in type", line, col)
+    }
+    match ctx_record(ctx.clone(), name.clone()) {
+        .Some(_) => fail cerr("E_NAME", "${what} '${name}' clashes with a record", line, col),
+        .None => {}
+    }
+    match ctx_enum(ctx.clone(), name.clone()) {
+        .Some(_) => fail cerr("E_NAME", "${what} '${name}' clashes with an enum", line, col),
+        .None => {}
+    }
+    match ctx_alias(ctx.clone(), name.clone()) {
+        .Some(_) => fail cerr("E_NAME", "${what} '${name}' clashes with a type alias", line, col),
+        .None => {}
+    }
+    match find_case(ctx.clone(), name.clone()) {
+        .Some(_) => fail cerr("E_NAME", "${what} '${name}' clashes with an enum case", line, col),
+        .None => {}
+    }
+}
+
+pub fn check_fn(ctx: Ctx, d: FnDecl) -> Vec<(str, str, str)> fails { Raised } {
+    chk_uses_valid(d.kind.clone(), d.uses.clone(), d.line, d.col)?
+    chk_grants_check(ctx.clone(), d.clone())?
+    let i = 0u64
+    while i < d.type_params.len() {
+        let j = i + 1u64
+        while j < d.type_params.len() {
+            if d.type_params[i] == d.type_params[j] {
+                fail cerr("E_NAME", "type parameter '${d.type_params[i]}' is declared twice on ${d.kind} '${d.name}'", d.line, d.col)
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let ctx_f = chk_ctx_for_fn(ctx.clone(), d.clone())?
+    let ret = match d.ret.clone() {
+        .Some(te) => resolve_type(ctx_f.clone(), te, 0u64)?,
+        .None => Ty.Unit,
+    }
+    if d.kind == "tool" {
+        let ti = 0u64
+        while ti < d.params.len() {
+            let pt = resolve_type(ctx_f.clone(), d.params[ti].ty.clone(), 0u64)?
+            if chk_contains_outcome(ctx_f.clone(), pt, 0u64) {
+                fail cerr("E_OUTCOME", "tool '${d.name}' cannot take an Outcome as input or output; use T and declare raises E", d.params[ti].line, d.params[ti].col)
+            }
+            ti = ti + 1u64
+        }
+        if chk_contains_outcome(ctx_f.clone(), ret.clone(), 0u64) {
+            fail cerr("E_OUTCOME", "tool '${d.name}' cannot return an Outcome; use T and declare raises E", d.line, d.col)
+        }
+    }
+    let no_ret = Frame { ret: Ty.Unit, has_ret: false, loops: 0u64 }
+    let pscope = Scope { vars: Vec.new() }
+    let preqs = ReqLog { reqs: Vec.new() }
+    let i = 0u64
+    while i < d.params.len() {
+        let p = d.params[i].clone()
+        let pt = resolve_type(ctx_f.clone(), p.ty.clone(), 0u64)?
+        let dup = false
+        let k = 0u64
+        while k < pscope.vars.len() {
+            if pscope.vars[k].0 == p.name {
+                dup = true
+            }
+            k = k + 1u64
+        }
+        if dup {
+            fail cerr("E_NAME", "duplicate parameter '${p.name}' in ${d.kind} '${d.name}'", p.line, p.col)
+        }
+        match p.default.clone() {
+            .Some(de) => {
+                let ds = Scope { vars: pscope.vars.clone() }
+                let ds_m = Scope { vars: ds.vars.clone() }
+                let dt = check_expr(mut ds_m, ctx_f.clone(), no_ret.clone(), mut preqs, de)?
+                if !compat(dt.clone(), pt.clone()) {
+                    let got = ty_str(dt)
+                    let want = ty_str(pt)
+                    fail cerr("E_TYPE", "default for '${p.name}' of '${d.name}' expects ${want}, got ${got}", p.line, p.col)
+                }
+            },
+            .None => {}
+        }
+        pscope.vars.push((p.name.clone(), pt.clone()))
+        i = i + 1u64
+    }
+    // requires
+    let i = 0u64
+    while i < d.reqs.len() {
+        let re = d.reqs[i].clone()
+        let rs = Scope { vars: pscope.vars.clone() }
+        let rt = check_expr(mut rs, ctx_f.clone(), no_ret.clone(), mut preqs, re)?
+        if !compat(rt.clone(), Ty.Bool) {
+            let got = ty_str(rt)
+            fail cerr("E_TYPE", "requires clause of '${d.name}' must be bool, got ${got}", d.line, d.col)
+        }
+        i = i + 1u64
+    }
+    // ensures
+    let i = 0u64
+    while i < d.ens.len() {
+        let ee = d.ens[i].clone()
+        let es = Scope { vars: pscope.vars.clone() }
+        es.vars.push(("result".clone(), ret.clone()))
+        let et = check_expr(mut es, ctx_f.clone(), no_ret.clone(), mut preqs, ee)?
+        if !compat(et.clone(), Ty.Bool) {
+            let got = ty_str(et)
+            fail cerr("E_TYPE", "ensures clause of '${d.name}' must be bool, got ${got}", d.line, d.col)
+        }
+        i = i + 1u64
+    }
+    let bs = Scope { vars: pscope.vars.clone() }
+    let body_fr = Frame { ret: ret.clone(), has_ret: true, loops: 0u64 }
+    let bt = check_block(mut bs, ctx_f, body_fr, mut preqs, d.body.clone())?
+    if !compat(bt.clone(), ret.clone()) {
+        let got = ty_str(bt)
+        let want = ty_str(ret)
+        fail cerr("E_TYPE", "${d.kind} '${d.name}' body has type ${got}, expected ${want}", d.line, d.col)
+    }
+    preqs.reqs.clone()
+}
+
+pub fn check_program(program: Program) -> Program fails { Raised } {
+    check_program_with(program, CheckOpts { grants: Vec.new(), enforce_grants: false })?
+}
+
+pub fn check_with(program: Program, opts: CheckOpts) -> Result<Program, Raised> {
+    try check_program_with(program, opts)
+}
+
+pub fn check_program_with(program: Program, opts: CheckOpts) -> Program fails { Raised } {
+    let fns = program.fns.clone()
+    let records = program.records.clone()
+    let enums = program.enums.clone()
+    let aliases = program.aliases.clone()
+    let const_decls = program.consts.clone()
+    chk_uses_valid("package grants".clone(), opts.grants.clone(), 1u64, 1u64)?
+    // 1. type declaration names and inner uniqueness
+    let i = 0u64
+    while i < records.len() {
+        let r = records[i].clone()
+        if is_builtin_type_name(r.name.clone()) {
+            fail cerr("E_NAME", "record '${r.name}' clashes with a built-in type", r.line, r.col)
+        }
+        let tp = 0u64
+        while tp < r.type_params.len() {
+            let tq = tp + 1u64
+            while tq < r.type_params.len() {
+                if r.type_params[tp] == r.type_params[tq] {
+                    fail cerr("E_NAME", "type parameter '${r.type_params[tp]}' is declared twice on record '${r.name}'", r.line, r.col)
+                }
+                tq = tq + 1u64
+            }
+            tp = tp + 1u64
+        }
+        let j = 0u64
+        while j < i {
+            if records[j].name == r.name {
+                fail cerr("E_NAME", "type '${r.name}' is declared more than once", r.line, r.col)
+            }
+            j = j + 1u64
+        }
+        let j = 0u64
+        while j < enums.len() {
+            if enums[j].name == r.name {
+                fail cerr("E_NAME", "type '${r.name}' is declared more than once", r.line, r.col)
+            }
+            j = j + 1u64
+        }
+        let j = 0u64
+        while j < aliases.len() {
+            if aliases[j].name == r.name {
+                fail cerr("E_NAME", "type '${r.name}' is declared more than once", r.line, r.col)
+            }
+            j = j + 1u64
+        }
+        let fseen: Vec<str> = Vec.new()
+        let j = 0u64
+        while j < r.fields.len() {
+            let f = r.fields[j].clone()
+            let dup = false
+            let k = 0u64
+            while k < fseen.len() {
+                if fseen[k] == f.name {
+                    dup = true
+                }
+                k = k + 1u64
+            }
+            if dup {
+                fail cerr("E_NAME", "field '${f.name}' appears twice in record '${r.name}'", f.line, f.col)
+            }
+            fseen.push(f.name.clone())
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < enums.len() {
+        let en = enums[i].clone()
+        if is_builtin_type_name(en.name.clone()) {
+            fail cerr("E_NAME", "enum '${en.name}' clashes with a built-in type", en.line, en.col)
+        }
+        let tp = 0u64
+        while tp < en.type_params.len() {
+            let tq = tp + 1u64
+            while tq < en.type_params.len() {
+                if en.type_params[tp] == en.type_params[tq] {
+                    fail cerr("E_NAME", "type parameter '${en.type_params[tp]}' is declared twice on enum '${en.name}'", en.line, en.col)
+                }
+                tq = tq + 1u64
+            }
+            tp = tp + 1u64
+        }
+        let j = 0u64
+        while j < i {
+            if enums[j].name == en.name {
+                fail cerr("E_NAME", "type '${en.name}' is declared more than once", en.line, en.col)
+            }
+            j = j + 1u64
+        }
+        if en.cases.len() == 0u64 {
+            fail cerr("E_TYPE", "enum '${en.name}' needs at least one case", en.line, en.col)
+        }
+        let cseen: Vec<str> = Vec.new()
+        let j = 0u64
+        while j < en.cases.len() {
+            let c = en.cases[j].clone()
+            if is_error_kind(c.name.clone()) {
+                fail cerr("E_NAME", "enum case '${c.name}' clashes with a built-in error kind", c.line, c.col)
+            }
+            let dup = false
+            let k = 0u64
+            while k < cseen.len() {
+                if cseen[k] == c.name {
+                    dup = true
+                }
+                k = k + 1u64
+            }
+            if dup {
+                fail cerr("E_NAME", "case '${c.name}' appears twice in enum '${en.name}'", c.line, c.col)
+            }
+            cseen.push(c.name.clone())
+            let a2 = 0u64
+            while a2 < i {
+                let other = enums[a2].clone()
+                let b2 = 0u64
+                while b2 < other.cases.len() {
+                    if other.cases[b2].name == c.name {
+                        fail cerr("E_NAME", "case '${c.name}' appears in both '${other.name}' and '${en.name}'", c.line, c.col)
+                    }
+                    b2 = b2 + 1u64
+                }
+                a2 = a2 + 1u64
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < aliases.len() {
+        let al = aliases[i].clone()
+        if is_builtin_type_name(al.name.clone()) {
+            fail cerr("E_NAME", "type alias '${al.name}' clashes with a built-in type", al.line, al.col)
+        }
+        let j = 0u64
+        while j < i {
+            if aliases[j].name == al.name {
+                fail cerr("E_NAME", "type '${al.name}' is declared more than once", al.line, al.col)
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let ctx0 = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), Vec.new(), opts.grants.clone(), opts.enforce_grants, Vec.new())
+    // 2. function names (duplicates)
+    let i = 0u64
+    while i < fns.len() {
+        let d = fns[i].clone()
+        check_value_name(ctx0.clone(), d.name.clone(), "function".clone(), d.line, d.col)?
+        let j = 0u64
+        while j < i {
+            if fns[j].name == d.name {
+                fail cerr("E_NAME", "${d.kind} '${d.name}' is declared more than once", d.line, d.col)
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    // 3. constants: names and declared types
+    let const_types: Vec<(str, Ty)> = Vec.new()
+    let i = 0u64
+    while i < const_decls.len() {
+        let c = const_decls[i].clone()
+        check_value_name(ctx0.clone(), c.name.clone(), "constant".clone(), c.line, c.col)?
+        match ctx_has_fn(ctx0.clone(), c.name.clone()) {
+            true => fail cerr("E_NAME", "constant '${c.name}' clashes with a function", c.line, c.col),
+            false => {}
+        }
+        let j = 0u64
+        while j < i {
+            if const_decls[j].name == c.name {
+                fail cerr("E_NAME", "constant '${c.name}' is declared more than once", c.line, c.col)
+            }
+            j = j + 1u64
+        }
+        let t = resolve_type(ctx0.clone(), c.ty.clone(), 0u64)?
+        const_types.push((c.name.clone(), t))
+        i = i + 1u64
+    }
+    let ctx = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), const_types.clone(), opts.grants.clone(), opts.enforce_grants, Vec.new())
+    let no_ret = Frame { ret: Ty.Unit, has_ret: false, loops: 0u64 }
+    // 4. record field defaults (generic record fields may mention type parameters)
+    let i = 0u64
+    while i < records.len() {
+        let r = records[i].clone()
+        let ctx_r = chk_ctx_tparams(ctx.clone(), r.type_params.clone())
+        let j = 0u64
+        while j < r.fields.len() {
+            let f = r.fields[j].clone()
+            let ft = resolve_type(ctx_r.clone(), f.ty.clone(), 0u64)?
+            match f.default.clone() {
+                .Some(de) => {
+                    let ds = Scope { vars: Vec.new() }
+                    let dreqs = ReqLog { reqs: Vec.new() }
+                    let dt = check_expr(mut ds, ctx_r.clone(), no_ret.clone(), mut dreqs, de)?
+                    if !compat(dt.clone(), ft.clone()) {
+                        let got = ty_str(dt)
+                        let want = ty_str(ft)
+                        fail cerr("E_TYPE", "default for field '${f.name}' of '${r.name}' expects ${want}, got ${got}", f.line, f.col)
+                    }
+                },
+                .None => {}
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    // 5. constant values (a constant sees only constants declared before it)
+    let so_far: Vec<(str, Ty)> = Vec.new()
+    let i = 0u64
+    while i < const_decls.len() {
+        let c = const_decls[i].clone()
+        let ct = const_types[i].1.clone()
+        let ctx_c = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), so_far.clone(), opts.grants.clone(), opts.enforce_grants, Vec.new())
+        let cs = Scope { vars: Vec.new() }
+        let creqs = ReqLog { reqs: Vec.new() }
+        let vt = check_expr(mut cs, ctx_c, no_ret.clone(), mut creqs, c.value.clone())?
+        if !compat(vt.clone(), ct.clone()) {
+            let got = ty_str(vt)
+            let want = ty_str(ct)
+            fail cerr("E_TYPE", "constant '${c.name}' expects ${want}, got ${got}", c.line, c.col)
+        }
+        so_far.push(const_types[i].clone())
+        i = i + 1u64
+    }
+    // 5.5 generic pre-pass: collect built-in constraint requirements.
+    let gen_reqs: Vec<ChkGenReq> = Vec.new()
+    let gi = 0u64
+    while gi < fns.len() {
+        let d = fns[gi].clone()
+        if d.type_params.len() > 0u64 {
+            let ctx_g = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), const_types.clone(), opts.grants.clone(), opts.enforce_grants, gen_reqs.clone())
+            let rq = check_fn(ctx_g, d.clone())?
+            gen_reqs.push(ChkGenReq { name: d.name.clone(), tparams: d.type_params.clone(), reqs: rq })
+        }
+        gi = gi + 1u64
+    }
+    let ctx2 = chk_mk_ctx(fns.clone(), records.clone(), enums.clone(), aliases.clone(), const_types.clone(), opts.grants.clone(), opts.enforce_grants, gen_reqs.clone())
+    // 6. function, tool, and workflow bodies
+    let i = 0u64
+    while i < fns.len() {
+        let _rq = check_fn(ctx2.clone(), fns[i].clone())?
+        i = i + 1u64
+    }
+    // 7. top-level statements (row = package grants when grants are enforced)
+    let ctx_top = chk_ctx_top(ctx2.clone())
+    let ts = Scope { vars: Vec.new() }
+    let treqs = ReqLog { reqs: Vec.new() }
+    let _top = check_block(mut ts, ctx_top, no_ret.clone(), mut treqs, program.stmts.clone())?
+    // 8. tests (tool tests run with the target tool's uses as stub capabilities)
+    let tests = program.tests.clone()
+    let i = 0u64
+    while i < tests.len() {
+        let t = tests[i].clone()
+        let row: Vec<str> = Vec.new()
+        if opts.enforce_grants {
+            let g = opts.grants.clone()
+            let x = 0u64
+            while x < g.len() {
+                row.push(g[x].clone())
+                x = x + 1u64
+            }
+        }
+        match t.target.clone() {
+            .Some(tn) => {
+                match ctx_fn(ctx2.clone(), tn.clone()) {
+                    .Some(d) => {
+                        if d.kind == "tool" {
+                            let u = 0u64
+                            while u < d.uses.len() {
+                                let cap = d.uses[u].clone()
+                                if !chk_row_covers(row.clone(), cap.clone()) {
+                                    row.push(cap)
+                                }
+                                u = u + 1u64
+                            }
+                        }
+                    },
+                    .None => fail cerr("E_NAME", "test target '${tn}' is not a declared function, tool, or workflow", t.line, t.col),
+                }
+            },
+            .None => {}
+        }
+        let tctx = chk_ctx_for_test(ctx2.clone(), t.name.clone(), row)
+        let inner = Scope { vars: Vec.new() }
+        let treqs2 = ReqLog { reqs: Vec.new() }
+        let _bt = check_block(mut inner, tctx, no_ret.clone(), mut treqs2, t.body.clone())?
+        i = i + 1u64
+    }
+    program.clone()
+}
+
+pub fn check(program: Program) -> Result<Program, Raised> {
+    try check_program(program)
+}
+

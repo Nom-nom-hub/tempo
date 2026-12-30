@@ -1,0 +1,10 @@
+Package {
+    name: "checkout"
+    version: "0.1.0"
+    entry: "src/main.tempo"
+    dependencies: [
+        { name: "shared", source: "path:deps/shared", version: "0.1.0" },
+    ]
+    enabled_tools: ["format_total"]
+    grants: ["fs.read(\"docs/**\")"]
+}

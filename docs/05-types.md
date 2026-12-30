@@ -221,3 +221,49 @@ Simplifications and gaps in M1 (also listed in `docs/03-grammar.md` §3.5):
 - Tests are checked in a fresh scope: constants are visible, top-level `let`
   bindings are not. A test target identifier must name a declared function,
   tool, or workflow.
+
+## 5.11 M2 checker status
+
+The M2 checker (`src/checker*.blood`) adds:
+
+- **Generics.** Generic functions, tools, workflows, records, enums, and
+  aliases accept type parameters. Call sites infer type arguments from value
+  arguments; explicit type arguments (`empty<int>()`) work. Generic record
+  literals infer type arguments from field values (`page { ... }`). Field
+  access, constructors, patterns, and `when` substitute type parameters.
+- **Built-in constraints.** Inside a generic body, operations on a type
+  parameter record the constraint they need: `<`, `>`, `<=`, `>=` need
+  `Orderable`; `==`, `!=` need `Equatable`; text interpolation, `to_text`,
+  and `str` need `Textual`; map keys need `Hashable`. Instantiation checks
+  the concrete type and reports the missing constraint with `E_CONSTRAINT` at
+  the call site. Satisfaction is simple: `text` satisfies all four; `int`,
+  `uint`, `float`, and `duration` are Orderable and Equatable; `bool` is
+  Equatable; unit enums are Orderable, Equatable, and Hashable; records are
+  Equatable when all fields are.
+- **`Outcome` rules.** `Outcome<T, E>` accepts `E` = `Failure`, a built-in
+  error kind, or a declared error enum or record that contains only value
+  fields (bool, int, uint, float, duration, bytes, text, and enums, records,
+  maybe, or lists made only of those). Other error types fail with
+  `E_OUTCOME`. `Outcome` anywhere in a tool parameter or return type fails
+  with `E_OUTCOME`. `?` on a value that is not an `Outcome` or `maybe` is
+  dead error handling and fails with `E_OUTCOME`. In a function returning
+  `Outcome<U, E>`, `?` on `Outcome<T, E2>` is accepted when `E2` is `Failure`
+  or compatible with `E`.
+- **Rows and grants.** `uses`/`raises` row checking, package grant
+  enforcement, and tool-test stub rows, as described in docs/04-semantics.md
+  §4.14.
+- **Parallel dependency graph.** Sibling arm names are data-flow
+  dependencies. Cycles (including self-references) fail with `E_DAG`;
+  dependency arm names are bound in the dependent arm to the dependency's
+  success type (`Outcome<T, E>` unwrapped to `T`).
+- **Memory and agent reference checks.** Memory and agent declarations
+  arrive with their runtimes (M3/M5), so M2 rejects every such reference:
+  `memory.*` in a `uses` row or call, `Memory<...>`, `Agent<...>`, and
+  `<agent>.start(...)` fail with `E_REF` naming the unknown memory or agent.
+
+Still open in M2 (also see docs/03-grammar.md §3.6): `fn(...)` and
+`Tool<In, Out>` types, `Task<T>`, `Channel<T>`, `Stream<T>`, `any`, `spawn`,
+`cancel`, `await`, `with`, row checking of `raise` statements, refinement
+types, and user-defined constraints are not implemented. `uint` and `bytes`
+are still carried as `int` and `text`. Named records and enums are nominal;
+anonymous records are structural.

@@ -1,0 +1,35 @@
+import shared.calc as calc
+
+## Format an order total as text.
+tool format_total(amount: int, currency: text = "USD") -> text
+    version 1.0.0
+    purpose "Format an order total as text."
+    uses fs.read("docs/**")
+    raises ToolError
+    requires amount >= 0
+    ensures result != ""
+{
+    let doubled = calc.double(amount)
+    "${doubled} ${currency}"
+}
+
+let total = format_total(21)
+print(total ?? "unexpected")
+print(total.report.verified)
+
+test format_total "formats a total with the default currency" {
+    let answer = format_total(21)
+    when answer {
+        ok(text) => {
+            verify text == "42 USD" else raise "wrong total: ${text}"
+        },
+        err(reason) => {
+            raise "unexpected failure: ${reason.message}"
+        },
+    }
+}
+
+test format_total "rejects a negative amount" {
+    let answer = format_total(-1)
+    verify answer is err(PreconditionFailed) else raise "negative totals must be rejected"
+}

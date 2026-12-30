@@ -1,0 +1,573 @@
+namespace tempo
+
+// Tempo M2 packages: tempo.pkg manifest, tempo.lock, dependency fingerprints.
+// All functions are pure and run on the Blood VM test engine.
+
+pub struct PkgDep {
+    pub name: str
+    pub source: str
+    pub version: str
+}
+
+pub struct PkgManifest {
+    pub name: str
+    pub version: str
+    pub entry: str
+    pub deps: Vec<PkgDep>
+    pub enabled_tools: Vec<str>
+    pub grants: Vec<str>
+}
+
+pub struct PkgLockDep {
+    pub name: str
+    pub source: str
+    pub version: str
+    pub fingerprint: str
+}
+
+pub struct PkgLock {
+    pub pkg_name: str
+    pub pkg_version: str
+    pub entry: str
+    pub deps: Vec<PkgLockDep>
+}
+
+pub fn pkg_err(message: str, line: u64, col: u64) -> Raised {
+    Raised { code: "E_PKG".clone(), message: message.clone(), line: line, col: col }
+}
+
+pub fn pkg_lock_err(message: str, line: u64, col: u64) -> Raised {
+    Raised { code: "E_LOCK".clone(), message: message.clone(), line: line, col: col }
+}
+
+pub fn pkg_quote(s: str) -> str {
+    let out = "\""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 {
+            out = "${out}\\\\"
+        } else if b == 34u8 {
+            out = "${out}\\\""
+        } else if b == 10u8 {
+            out = "${out}\\n"
+        } else if b == 9u8 {
+            out = "${out}\\t"
+        } else if b == 13u8 {
+            out = "${out}\\r"
+        } else if b == 36u8 {
+            out = "${out}\\$"
+        } else {
+            out = "${out}${s[i..i + 1u64]}"
+        }
+        i = i + 1u64
+    }
+    "${out}\""
+}
+
+pub fn pkg_render_text_list(xs: Vec<str>) -> str {
+    if xs.len() == 0u64 {
+        return "[]".clone()
+    }
+    let out = "["
+    let i = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(pkg_quote(xs[i].clone()))
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+pub fn pkg_render_manifest(m: PkgManifest) -> str {
+    let out = "Package {\n"
+    out = "${out}    name: ${pkg_quote(m.name.clone())}\n"
+    out = "${out}    version: ${pkg_quote(m.version.clone())}\n"
+    out = "${out}    entry: ${pkg_quote(m.entry.clone())}\n"
+    out = "${out}    dependencies: [\n"
+    let i = 0u64
+    while i < m.deps.len() {
+        let d = m.deps[i].clone()
+        out = "${out}        { name: ${pkg_quote(d.name.clone())}, source: ${pkg_quote(d.source.clone())}, version: ${pkg_quote(d.version.clone())} },\n"
+        i = i + 1u64
+    }
+    out = "${out}    ]\n"
+    out = "${out}    enabled_tools: ${pkg_render_text_list(m.enabled_tools.clone())}\n"
+    out = "${out}    grants: ${pkg_render_text_list(m.grants.clone())}\n"
+    "${out}}\n"
+}
+
+pub fn pkg_field(fields: Vec<(str, Expr)>, name: str) -> Option<Expr> {
+    let out: Option<Expr> = .None
+    let i = 0u64
+    while i < fields.len() {
+        if fields[i].0 == name {
+            out = .Some(fields[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn pkg_need_field(fields: Vec<(str, Expr)>, name: str, what: str, line: u64, col: u64) -> Expr fails { Raised } {
+    match pkg_field(fields, name.clone()) {
+        .Some(e) => e,
+        .None => fail pkg_err("tempo.pkg: ${what} is missing field '${name}'", line, col),
+    }
+}
+
+pub fn pkg_as_text(e: Expr, what: str, line: u64, col: u64) -> str fails { Raised } {
+    let eo = e.clone()
+    match eo {
+        .TextLit { value, .. } => value.clone(),
+        _ => fail pkg_err("tempo.pkg: '${what}' must be a text literal", line, col),
+    }
+}
+
+pub fn pkg_as_text_list(e: Expr, what: str, line: u64, col: u64) -> Vec<str> fails { Raised } {
+    let eo = e.clone()
+    match eo {
+        .ListLit { items, .. } => {
+            let out: Vec<str> = Vec.new()
+            let i = 0u64
+            while i < items.len() {
+                out.push(pkg_as_text(items[i].clone(), what.clone(), line, col)?)
+                i = i + 1u64
+            }
+            out
+        },
+        _ => fail pkg_err("tempo.pkg: '${what}' must be a list of text literals", line, col),
+    }
+}
+
+pub fn pkg_dep_from_expr(e: Expr, line: u64, col: u64) -> PkgDep fails { Raised } {
+    let eo = e.clone()
+    match eo {
+        .RecordLit { name, fields, line: fl, col: fc } => {
+            let _ = line
+            let _ = col
+            if name != "" && name != "Dependency" {
+                fail pkg_err("tempo.pkg: dependency entries must be anonymous records", fl, fc)
+            }
+            let i = 0u64
+            while i < fields.len() {
+                let fnm = fields[i].0.clone()
+                if fnm != "name" && fnm != "source" && fnm != "version" {
+                    fail pkg_err("tempo.pkg: unknown dependency field '${fnm}'", fl, fc)
+                }
+                i = i + 1u64
+            }
+            let nm = pkg_as_text(pkg_need_field(fields.clone(), "name", "dependency", fl, fc)?, "dependency name", fl, fc)?
+            let src = pkg_as_text(pkg_need_field(fields.clone(), "source", "dependency", fl, fc)?, "dependency source", fl, fc)?
+            let ver = pkg_as_text(pkg_need_field(fields.clone(), "version", "dependency", fl, fc)?, "dependency version", fl, fc)?
+            PkgDep { name: nm, source: src, version: ver }
+        },
+        _ => fail pkg_err("tempo.pkg: 'dependencies' must be a list of records", line, col),
+    }
+}
+
+pub fn pkg_validate_manifest(m: PkgManifest) -> () fails { Raised } {
+    if m.name.trim() == "" {
+        fail pkg_err("tempo.pkg: package name must not be empty", 1u64, 1u64)
+    }
+    if m.version.trim() == "" {
+        fail pkg_err("tempo.pkg: package version must not be empty", 1u64, 1u64)
+    }
+    if m.entry.trim() == "" {
+        fail pkg_err("tempo.pkg: entry must not be empty", 1u64, 1u64)
+    }
+    if !m.entry.ends_with(".tempo") {
+        fail pkg_err("tempo.pkg: entry '${m.entry}' must end with .tempo", 1u64, 1u64)
+    }
+    let seen: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < m.deps.len() {
+        let d = m.deps[i].clone()
+        if d.name.trim() == "" {
+            fail pkg_err("tempo.pkg: dependency name must not be empty", 1u64, 1u64)
+        }
+        if d.version.trim() == "" {
+            fail pkg_err("tempo.pkg: dependency '${d.name}' needs a version", 1u64, 1u64)
+        }
+        if !d.source.starts_with("path:") && !d.source.starts_with("github:") {
+            fail pkg_err("tempo.pkg: dependency '${d.name}' source must start with path: or github:", 1u64, 1u64)
+        }
+        let j = 0u64
+        while j < seen.len() {
+            if seen[j] == d.name {
+                fail pkg_err("tempo.pkg: dependency '${d.name}' is declared more than once", 1u64, 1u64)
+            }
+            j = j + 1u64
+        }
+        seen.push(d.name.clone())
+        i = i + 1u64
+    }
+}
+
+pub fn pkg_parse_manifest(src: str) -> Result<PkgManifest, Raised> {
+    try pkg_parse_manifest_inner(src)
+}
+
+pub fn pkg_parse_manifest_inner(src: str) -> PkgManifest fails { Raised } {
+    let prog = match parse(src.clone()) {
+        .Ok(p) => p,
+        .Err(e) => fail pkg_err("tempo.pkg: ${e.message}", e.line, e.col),
+    }
+    if prog.fns.len() > 0u64 || prog.records.len() > 0u64 || prog.enums.len() > 0u64
+        || prog.aliases.len() > 0u64 || prog.consts.len() > 0u64 || prog.tests.len() > 0u64
+        || prog.imports.len() > 0u64 || prog.stmts.len() != 1u64 {
+        fail pkg_err("tempo.pkg must hold exactly one Package { ... } record", 1u64, 1u64)
+    }
+    let st = prog.stmts[0u64].clone()
+    match st {
+        .ExprStmt { expr, line, col } => {
+            match expr.clone() {
+                .RecordLit { name, fields, line: rl, col: rc } => {
+                    if name != "Package" {
+                        fail pkg_err("tempo.pkg must be a Package { ... } record", line, col)
+                    }
+                    let i = 0u64
+                    while i < fields.len() {
+                        let fnm = fields[i].0.clone()
+                        if fnm != "name" && fnm != "version" && fnm != "entry" && fnm != "dependencies"
+                            && fnm != "enabled_tools" && fnm != "grants" {
+                            fail pkg_err("tempo.pkg: unknown field '${fnm}'", rl, rc)
+                        }
+                        i = i + 1u64
+                    }
+                    let nm = pkg_as_text(pkg_need_field(fields.clone(), "name", "Package", rl, rc)?, "name", rl, rc)?
+                    let ver = pkg_as_text(pkg_need_field(fields.clone(), "version", "Package", rl, rc)?, "version", rl, rc)?
+                    let entry = pkg_as_text(pkg_need_field(fields.clone(), "entry", "Package", rl, rc)?, "entry", rl, rc)?
+                    let deps: Vec<PkgDep> = Vec.new()
+                    match pkg_field(fields.clone(), "dependencies".clone()) {
+                        .Some(de) => {
+                            match de.clone() {
+                                .ListLit { items, line: dl, col: dc } => {
+                                    let j = 0u64
+                                    while j < items.len() {
+                                        deps.push(pkg_dep_from_expr(items[j].clone(), dl, dc)?)
+                                        j = j + 1u64
+                                    }
+                                },
+                                _ => fail pkg_err("tempo.pkg: 'dependencies' must be a list of records", rl, rc),
+                            }
+                        },
+                        .None => {}
+                    }
+                    let tools: Vec<str> = Vec.new()
+                    match pkg_field(fields.clone(), "enabled_tools".clone()) {
+                        .Some(te) => {
+                            tools = pkg_as_text_list(te, "enabled_tools", rl, rc)?
+                        },
+                        .None => {}
+                    }
+                    let grants: Vec<str> = Vec.new()
+                    match pkg_field(fields.clone(), "grants".clone()) {
+                        .Some(ge) => {
+                            grants = pkg_as_text_list(ge, "grants", rl, rc)?
+                        },
+                        .None => {}
+                    }
+                    let m = PkgManifest {
+                        name: nm,
+                        version: ver,
+                        entry: entry,
+                        deps: deps,
+                        enabled_tools: tools,
+                        grants: grants,
+                    }
+                    pkg_validate_manifest(m.clone())?
+                    m
+                },
+                _ => fail pkg_err("tempo.pkg must be a Package { ... } record", line, col),
+            }
+        },
+        _ => fail pkg_err("tempo.pkg must be a Package { ... } record", 1u64, 1u64),
+    }
+}
+
+pub fn pkg_hash_hex(text: str) -> str {
+    let h: i64 = 5381i64
+    let m: i64 = 4294967296i64
+    let i = 0u64
+    while i < text.len() {
+        let b: i64 = text.byte(i).to_i64()
+        h = (h * 131i64 + b) % m
+        i = i + 1u64
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: i64 = 28i64
+    while shift >= 0i64 {
+        let p: i64 = 1i64
+        let k: i64 = 0i64
+        while k < shift {
+            p = p * 2i64
+            k = k + 1i64
+        }
+        let nib: i64 = (h / p) % 16i64
+        let idx: u64 = nib.to_u64()
+        out.push(digits[idx..idx + 1u64].clone())
+        shift = shift - 4i64
+    }
+    out
+}
+
+pub fn pkg_dep_fingerprint(files: Vec<(str, str)>) -> str {
+    let xs: Vec<(str, str)> = Vec.new()
+    let i = 0u64
+    while i < files.len() {
+        xs.push((files[i].0.clone(), files[i].1.clone()))
+        i = i + 1u64
+    }
+    let a = 1u64
+    while a < xs.len() {
+        let v = xs[a].clone()
+        let b = a
+        let moving = true
+        while b > 0u64 && moving {
+            if xs[b - 1u64].0 > v.0 {
+                xs[b] = xs[b - 1u64].clone()
+                b = b - 1u64
+            } else {
+                moving = false
+            }
+        }
+        xs[b] = v
+        a = a + 1u64
+    }
+    let buf = ""
+    let i = 0u64
+    while i < xs.len() {
+        let p = xs[i].clone()
+        buf = "${buf}${p.0}:${p.1}\n"
+        i = i + 1u64
+    }
+    pkg_hash_hex(buf)
+}
+
+pub fn pkg_files_for(dep_files: Vec<(str, Vec<(str, str)>)>, name: str) -> Option<Vec<(str, str)>> {
+    let out: Option<Vec<(str, str)>> = .None
+    let i = 0u64
+    while i < dep_files.len() {
+        if dep_files[i].0 == name {
+            out = .Some(dep_files[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn pkg_make_lock(m: PkgManifest, dep_files: Vec<(str, Vec<(str, str)>)>) -> str {
+    let out = "tempo.lock v1\n"
+    out = "${out}package ${m.name} ${m.version} ${m.entry}\n"
+    let i = 0u64
+    while i < m.deps.len() {
+        let d = m.deps[i].clone()
+        let fs: Vec<(str, str)> = Vec.new()
+        match pkg_files_for(dep_files.clone(), d.name.clone()) {
+            .Some(x) => {
+                fs = x
+            },
+            .None => {}
+        }
+        let fp = pkg_dep_fingerprint(fs)
+        out = "${out}dep ${d.name} ${d.source} ${d.version} ${fp}\n"
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn pkg_words(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let parts = line.split(" ")
+    let i = 0u64
+    while i < parts.len() {
+        let w = parts[i].trim()
+        if w != "" {
+            out.push(w)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn pkg_parse_lock(src: str) -> Result<PkgLock, Raised> {
+    try pkg_parse_lock_inner(src)
+}
+
+pub fn pkg_parse_lock_inner(src: str) -> PkgLock fails { Raised } {
+    let lines = src.split("\n")
+    let saw_header = false
+    let got_header = false
+    let pkg_name = ""
+    let pkg_version = ""
+    let entry = ""
+    let have_pkg = false
+    let deps: Vec<PkgLockDep> = Vec.new()
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line != "" {
+            if !got_header {
+                if line != "tempo.lock v1" {
+                    fail pkg_lock_err("tempo.lock: bad header (expected 'tempo.lock v1')", 1u64, 1u64)
+                }
+                got_header = true
+            } else {
+                let w = pkg_words(line)
+                if w.len() == 0u64 {
+                    saw_header = true
+                } else if w[0u64] == "package" {
+                    if have_pkg {
+                        fail pkg_lock_err("tempo.lock: more than one package line", 1u64, 1u64)
+                    }
+                    if deps.len() > 0u64 {
+                        fail pkg_lock_err("tempo.lock: package line must come before dependency lines", 1u64, 1u64)
+                    }
+                    if w.len() != 4u64 {
+                        fail pkg_lock_err("tempo.lock: package line needs name, version, and entry", 1u64, 1u64)
+                    }
+                    pkg_name = w[1u64].clone()
+                    pkg_version = w[2u64].clone()
+                    entry = w[3u64].clone()
+                    have_pkg = true
+                } else if w[0u64] == "dep" {
+                    if w.len() != 5u64 {
+                        fail pkg_lock_err("tempo.lock: dep line needs name, source, version, and fingerprint", 1u64, 1u64)
+                    }
+                    let dname = w[1u64].clone()
+                    let j = 0u64
+                    while j < deps.len() {
+                        if deps[j].name == dname {
+                            fail pkg_lock_err("tempo.lock: dependency '${dname}' appears more than once", 1u64, 1u64)
+                        }
+                        j = j + 1u64
+                    }
+                    deps.push(PkgLockDep {
+                        name: dname,
+                        source: w[2u64].clone(),
+                        version: w[3u64].clone(),
+                        fingerprint: w[4u64].clone(),
+                    })
+                } else {
+                    fail pkg_lock_err("tempo.lock: unknown line '${line}'", 1u64, 1u64)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if !got_header {
+        fail pkg_lock_err("tempo.lock: file is empty (expected 'tempo.lock v1')", 1u64, 1u64)
+    }
+    let _ = saw_header
+    if !have_pkg {
+        fail pkg_lock_err("tempo.lock: missing package line", 1u64, 1u64)
+    }
+    PkgLock { pkg_name: pkg_name, pkg_version: pkg_version, entry: entry, deps: deps }
+}
+
+pub fn pkg_verify_lock_inner(m: PkgManifest, lock_src: str, dep_files: Vec<(str, Vec<(str, str)>)>) -> () fails { Raised } {
+    let lock = pkg_parse_lock_inner(lock_src)?
+    if lock.pkg_name != m.name || lock.pkg_version != m.version || lock.entry != m.entry {
+        fail pkg_lock_err("tempo.lock: package line does not match tempo.pkg (lock '${lock.pkg_name} ${lock.pkg_version} ${lock.entry}', manifest '${m.name} ${m.version} ${m.entry}')", 1u64, 1u64)
+    }
+    let i = 0u64
+    while i < lock.deps.len() {
+        let ld = lock.deps[i].clone()
+        let found = false
+        let j = 0u64
+        while j < m.deps.len() {
+            if m.deps[j].name == ld.name {
+                found = true
+            }
+            j = j + 1u64
+        }
+        if !found {
+            fail pkg_lock_err("tempo.lock: dependency '${ld.name}' is not in tempo.pkg", 1u64, 1u64)
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < m.deps.len() {
+        let d = m.deps[i].clone()
+        let found: Option<PkgLockDep> = .None
+        let j = 0u64
+        while j < lock.deps.len() {
+            if lock.deps[j].name == d.name {
+                found = .Some(lock.deps[j].clone())
+            }
+            j = j + 1u64
+        }
+        let ld = match found {
+            .Some(x) => x,
+            .None => fail pkg_lock_err("tempo.lock: missing dependency '${d.name}'", 1u64, 1u64),
+        }
+        if ld.source != d.source {
+            fail pkg_lock_err("tempo.lock: dependency '${d.name}' source mismatch (lock '${ld.source}', manifest '${d.source}')", 1u64, 1u64)
+        }
+        if ld.version != d.version {
+            fail pkg_lock_err("tempo.lock: dependency '${d.name}' version mismatch (lock '${ld.version}', manifest '${d.version}')", 1u64, 1u64)
+        }
+        let fs: Vec<(str, str)> = Vec.new()
+        match pkg_files_for(dep_files.clone(), d.name.clone()) {
+            .Some(x) => {
+                fs = x
+            },
+            .None => fail pkg_lock_err("tempo.lock: no source files found for dependency '${d.name}'", 1u64, 1u64),
+        }
+        let actual = pkg_dep_fingerprint(fs)
+        if actual != ld.fingerprint {
+            fail pkg_lock_err("tempo.lock: fingerprint mismatch for dependency '${d.name}' (lock ${ld.fingerprint}, source ${actual})", 1u64, 1u64)
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn pkg_verify_lock(m: PkgManifest, lock_src: str, dep_files: Vec<(str, Vec<(str, str)>)>) -> Result<(), Raised> {
+    try pkg_verify_lock_inner(m, lock_src, dep_files)
+}
+
+pub fn pkg_add(m_src: str, name: str, source: str, version: str) -> Result<str, Raised> {
+    try pkg_add_inner(m_src, name, source, version)
+}
+
+pub fn pkg_add_inner(m_src: str, name: str, source: str, version: str) -> str fails { Raised } {
+    let m = pkg_parse_manifest_inner(m_src)?
+    if name.trim() == "" {
+        fail pkg_err("tempo pkg add: dependency name must not be empty", 1u64, 1u64)
+    }
+    if version.trim() == "" {
+        fail pkg_err("tempo pkg add: dependency '${name}' needs a version", 1u64, 1u64)
+    }
+    if !source.starts_with("path:") && !source.starts_with("github:") {
+        fail pkg_err("tempo pkg add: source must start with path: or github:", 1u64, 1u64)
+    }
+    let i = 0u64
+    while i < m.deps.len() {
+        if m.deps[i].name == name {
+            fail pkg_err("tempo pkg add: dependency '${name}' already exists", 1u64, 1u64)
+        }
+        i = i + 1u64
+    }
+    let deps: Vec<PkgDep> = Vec.new()
+    let i = 0u64
+    while i < m.deps.len() {
+        deps.push(m.deps[i].clone())
+        i = i + 1u64
+    }
+    deps.push(PkgDep { name: name.clone(), source: source.clone(), version: version.clone() })
+    let m2 = PkgManifest {
+        name: m.name.clone(),
+        version: m.version.clone(),
+        entry: m.entry.clone(),
+        deps: deps,
+        enabled_tools: m.enabled_tools.clone(),
+        grants: m.grants.clone(),
+    }
+    pkg_validate_manifest(m2.clone())?
+    pkg_render_manifest(m2)
+}

@@ -1,0 +1,309 @@
+namespace tempo
+
+// Tempo M2 package commands: pure logic for checking, running, and testing a
+// package (tempo.pkg + tempo.lock + modules), schema export, and pkg verbs.
+// The std.sys shell in cli.blood reads and writes files and calls these.
+
+pub struct PkgFiles {
+    pub manifest: PkgManifest
+    pub main_files: Vec<(str, str)>
+    pub dep_files: Vec<(str, Vec<(str, str)>)>
+    pub lock_src: Option<str>
+}
+
+pub fn pcmd_diag(entry: str, e: Raised) -> CliOut {
+    let where = entry.clone()
+    if e.code == "E_LOCK" {
+        where = "tempo.lock".clone()
+    } else if e.code == "E_PKG" {
+        where = "tempo.pkg".clone()
+    }
+    CliOut { code: 2u8, out: "", err: diag_line(where, e) }
+}
+
+/// Verify lock and link all modules, then run the M2 checker with package grants.
+pub fn pcmd_load_program(pf: PkgFiles) -> Result<Program, Raised> {
+    let m = pf.manifest.clone()
+    match pf.lock_src.clone() {
+        .Some(lock) => {
+            match pkg_verify_lock(m.clone(), lock, pf.dep_files.clone()) {
+                .Err(e) => return .Err(e),
+                .Ok(_) => {}
+            }
+        },
+        .None => {
+            if m.deps.len() > 0u64 {
+                return .Err(Raised { code: "E_LOCK".clone(), message: "tempo.lock is missing; run 'tempo pkg lock'".clone(), line: 1u64, col: 1u64 })
+            }
+        },
+    }
+    let files: Vec<(str, str)> = Vec.new()
+    let i = 0u64
+    while i < pf.main_files.len() {
+        files.push(pf.main_files[i].clone())
+        i = i + 1u64
+    }
+    let d = 0u64
+    while d < pf.dep_files.len() {
+        let dep = pf.dep_files[d].clone()
+        let name = dep.0
+        let j = 0u64
+        while j < dep.1.len() {
+            let f = dep.1[j].clone()
+            files.push(("dep:${name}/${f.0}".clone(), f.1.clone()))
+            j = j + 1u64
+        }
+        d = d + 1u64
+    }
+    let linked = mod_link_files(m.entry.clone(), files)
+    match linked {
+        .Err(e) => .Err(e),
+        .Ok(program) => {
+            let opts = CheckOpts { grants: m.grants.clone(), enforce_grants: true }
+            check_with(program, opts)
+        },
+    }
+}
+
+pub fn pcmd_check_pkg(pf: PkgFiles) -> CliOut {
+    match pcmd_load_program(pf.clone()) {
+        .Err(e) => pcmd_diag(pf.manifest.entry.clone(), e),
+        .Ok(_) => CliOut { code: 0u8, out: "", err: "" },
+    }
+}
+
+pub fn pcmd_run_pkg(pf: PkgFiles) -> CliOut needs { std.tasks.Tasks } {
+    match pcmd_load_program(pf.clone()) {
+        .Err(e) => pcmd_diag(pf.manifest.entry.clone(), e),
+        .Ok(program) => {
+            let rep = run_program(program)
+            let out = concat_lines(rep.output.clone())
+            if rep.ok {
+                CliOut { code: 0u8, out: out, err: "" }
+            } else {
+                CliOut { code: 1u8, out: out, err: "tempo: runtime failure: ${rep.error}\n  at ${pf.manifest.entry}:${rep.error_line}:${rep.error_col}\n" }
+            }
+        },
+    }
+}
+
+/// Strip the module mangle prefix (m<int>__) for display only.
+pub fn pcmd_display_target(t: str) -> str {
+    let idx: Option<u64> = .None
+    let q = 0u64
+    while q + 1u64 < t.len() && idx.is_none() {
+        if t.byte(q) == 95u8 && t.byte(q + 1u64) == 95u8 {
+            idx = .Some(q)
+        }
+        q = q + 1u64
+    }
+    match idx {
+        .Some(i) => {
+            if i > 1u64 && t.byte(0u64) == 109u8 {
+                let digits = true
+                let k = 1u64
+                while k < i && digits {
+                    let b = t.byte(k)
+                    if b < 48u8 || b > 57u8 {
+                        digits = false
+                    }
+                    k = k + 1u64
+                }
+                if digits {
+                    return t[i + 2u64..t.len()].clone()
+                }
+            }
+            t.clone()
+        },
+        .None => t.clone(),
+    }
+}
+
+pub fn pcmd_stubs_label(stubs: Vec<str>) -> str {
+    if stubs.len() == 0u64 {
+        return ""
+    }
+    let s = " [stubs: "
+    let i = 0u64
+    while i < stubs.len() {
+        if i > 0u64 {
+            s = "${s}, "
+        }
+        s = "${s}${stubs[i]}"
+        i = i + 1u64
+    }
+    "${s}]"
+}
+
+pub fn pcmd_test_pkg(pf: PkgFiles) -> CliOut needs { std.tasks.Tasks } {
+    match pcmd_load_program(pf.clone()) {
+        .Err(e) => pcmd_diag(pf.manifest.entry.clone(), e),
+        .Ok(program) => {
+            let rep = run_tests(program)
+            let out = ""
+            let err = ""
+            if rep.error != "" {
+                err = "tempo: ${pf.manifest.entry}: ${rep.error}\n"
+            } else {
+                let i = 0u64
+                while i < rep.outcomes.len() {
+                    let oc = rep.outcomes[i].clone()
+                    let disp = test_display(pcmd_display_target(oc.target.clone()), oc.name.clone())
+                    if oc.ok {
+                        out = "${out}ok   ${pf.manifest.entry}: ${disp}${pcmd_stubs_label(oc.stubbed.clone())}\n"
+                    } else {
+                        out = "${out}FAIL ${pf.manifest.entry}: ${disp}\n     ${oc.error}\n"
+                    }
+                    i = i + 1u64
+                }
+            }
+            let code: u8 = 0u8
+            if rep.error != "" {
+                code = 2u8
+            } else if rep.failed > 0u64 {
+                code = 1u8
+            }
+            if rep.total > 0u64 {
+                out = "${out}${rep.passed} passed, ${rep.failed} failed, ${rep.total} total\n"
+            }
+            CliOut { code: code, out: out, err: err }
+        },
+    }
+}
+
+/// Find a tool declaration, accepting the plain name or its mangled form.
+pub fn pcmd_resolve_tool_name(program: Program, tool: str) -> Option<str> {
+    let suffix = "__${tool}"
+    let i = 0u64
+    let direct: Option<str> = .None
+    let mangled: Option<str> = .None
+    while i < program.fns.len() {
+        let d = program.fns[i].clone()
+        if d.kind == "tool" {
+            if d.name == tool {
+                direct = .Some(d.name.clone())
+            } else if d.name.ends_with(suffix.clone()) {
+                mangled = .Some(d.name.clone())
+            }
+        }
+        i = i + 1u64
+    }
+    match direct {
+        .Some(n) => .Some(n),
+        .None => mangled,
+    }
+}
+
+pub fn pcmd_schema_text(program: Program, tool: str) -> Result<str, Raised> {
+    match pcmd_resolve_tool_name(program.clone(), tool.clone()) {
+        .None => .Err(Raised { code: "E_TOOL".clone(), message: "unknown tool '${tool}'".clone(), line: 0u64, col: 0u64 }),
+        .Some(real) => tool_schema_json(program, real),
+    }
+}
+
+pub fn pcmd_tool_schema_src(path: str, src: str, tool: str) -> CliOut {
+    match parse(src) {
+        .Err(e) => CliOut { code: 2u8, out: "", err: diag_line(path, e) },
+        .Ok(program) => match pcmd_schema_text(program, tool) {
+            .Err(e) => CliOut { code: 2u8, out: "", err: diag_line(path, e) },
+            .Ok(s) => CliOut { code: 0u8, out: "${s}\n", err: "" },
+        },
+    }
+}
+
+pub fn pcmd_tool_schema_pkg(pf: PkgFiles, tool: str) -> CliOut {
+    match pcmd_load_program(pf.clone()) {
+        .Err(e) => pcmd_diag(pf.manifest.entry.clone(), e),
+        .Ok(program) => match pcmd_schema_text(program, tool) {
+            .Err(e) => pcmd_diag(pf.manifest.entry.clone(), e),
+            .Ok(s) => CliOut { code: 0u8, out: "${s}\n", err: "" },
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pkg lock / fetch / add (pure parts; shell does file IO)
+// ---------------------------------------------------------------------------
+
+pub fn pcmd_has_github_dep(m: PkgManifest) -> Option<str> {
+    let found: Option<str> = .None
+    let i = 0u64
+    while i < m.deps.len() {
+        let d = m.deps[i].clone()
+        if d.source.starts_with("github:") {
+            found = .Some(d.name.clone())
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn pcmd_make_lock_text(pf: PkgFiles) -> Result<str, Raised> {
+    match pcmd_has_github_dep(pf.manifest.clone()) {
+        .Some(name) => .Err(Raised { code: "E_PKG".clone(), message: "dependency '${name}' uses a github source; github fetch is not available in M2, use a path: source".clone(), line: 1u64, col: 1u64 }),
+        .None => {
+            let missing: Option<str> = .None
+            let i = 0u64
+            while i < pf.manifest.deps.len() {
+                let name = pf.manifest.deps[i].name.clone()
+                match pkg_files_for(pf.dep_files.clone(), name.clone()) {
+                    .None => {
+                        if missing.is_none() {
+                            missing = .Some(name)
+                        }
+                    },
+                    .Some(_) => {}
+                }
+                i = i + 1u64
+            }
+            match missing {
+                .Some(name) => .Err(Raised { code: "E_PKG".clone(), message: "dependency '${name}' has no package files; check its path".clone(), line: 1u64, col: 1u64 }),
+                .None => .Ok(pkg_make_lock(pf.manifest.clone(), pf.dep_files.clone())),
+            }
+        },
+    }
+}
+
+pub fn pcmd_pkg_fetch_result(pf: PkgFiles) -> Result<str, Raised> {
+    match pcmd_has_github_dep(pf.manifest.clone()) {
+        .Some(name) => return .Err(Raised { code: "E_PKG".clone(), message: "dependency '${name}' uses a github source; github fetch is not available in M2, use a path: source".clone(), line: 1u64, col: 1u64 }),
+        .None => {}
+    }
+    let out = ""
+    let i = 0u64
+    while i < pf.manifest.deps.len() {
+        let d = pf.manifest.deps[i].clone()
+        out = "${out}fetched ${d.name} (${d.source})\n"
+        i = i + 1u64
+    }
+    match pf.lock_src.clone() {
+        .Some(lock) => match pkg_verify_lock(pf.manifest.clone(), lock, pf.dep_files.clone()) {
+            .Err(e) => .Err(e),
+            .Ok(_) => .Ok(out),
+        },
+        .None => .Ok("${out}tempo.lock is missing; run 'tempo pkg lock'\n"),
+    }
+}
+
+pub fn pcmd_pkg_add_text(manifest_src: str, name: str, source: str, version: str) -> Result<str, Raised> {
+    pkg_add(manifest_src, name, source, version)
+}
+
+/// Verify a dependency package manifest matches the dependency entry.
+pub fn pcmd_check_dep_pkg(dep: PkgDep, src: Option<str>) -> Result<(), Raised> {
+    match src {
+        .None => .Err(Raised { code: "E_PKG".clone(), message: "dependency '${dep.name}': cannot read '${dep.source}' (missing tempo.pkg)".clone(), line: 1u64, col: 1u64 }),
+        .Some(text) => match pkg_parse_manifest(text) {
+            .Err(e) => .Err(e),
+            .Ok(m) => {
+                if m.name != dep.name {
+                    return .Err(Raised { code: "E_PKG".clone(), message: "dependency '${dep.name}': package name is '${m.name}'".clone(), line: 1u64, col: 1u64 })
+                }
+                if m.version != dep.version {
+                    return .Err(Raised { code: "E_PKG".clone(), message: "dependency '${dep.name}': version '${m.version}' does not match '${dep.version}'".clone(), line: 1u64, col: 1u64 })
+                }
+                .Ok(())
+            },
+        },
+    }
+}

@@ -1,0 +1,76 @@
+{
+  "name": "label_issue",
+  "version": "2.0.0",
+  "purpose": "Label an issue.",
+  "input": {
+    "type": "object",
+    "properties": {
+      "kind": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "case": {"const": "Low"}
+            },
+            "required": ["case"]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "case": {"const": "High"}
+            },
+            "required": ["case"]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "case": {"const": "Critical"},
+              "arg0": {"type": "string"}
+            },
+            "required": ["case", "arg0"]
+          }
+        ]
+      },
+      "note": {
+        "type": "object",
+        "properties": {
+          "body": {"type": "string"},
+          "weight": {"type": "number", "default": 1.5},
+          "urgent": {"type": "boolean", "default": false}
+        },
+        "required": ["body"]
+      },
+      "rank": {"type": "integer", "minimum": 0, "default": 1},
+      "tag": {"type": "string", "default": "say \"hi\""}
+    },
+    "required": ["kind", "note"]
+  },
+  "output": {
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": {
+          "case": {"const": "Low"}
+        },
+        "required": ["case"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "case": {"const": "High"}
+        },
+        "required": ["case"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "case": {"const": "Critical"},
+          "arg0": {"type": "string"}
+        },
+        "required": ["case", "arg0"]
+      }
+    ]
+  },
+  "uses": ["clock.now"],
+  "raises": "never"
+}

@@ -223,6 +223,16 @@ pub fn check_binary(op: str, lt: Ty, rt: Ty, line: u64, col: u64) -> Ty fails { 
 pub fn field_type(ctx: Ctx, base: Ty, name: str, line: u64, col: u64) -> Ty fails { Raised } {
     match base.clone() {
         .RecNamed(rn) => record_field(ctx, rn, name, line, col)?,
+        .App(rn, rargs) => match ctx_record(ctx.clone(), rn.clone()) {
+            .Some(_) => chk_record_field_app(ctx, rn, rargs, name, line, col)?,
+            .None => {
+                let bs = ty_str(base)
+                fail cerr("E_TYPE", "${bs} has no field '${name}'", line, col)
+            },
+        },
+        .Param(pn) => {
+            fail cerr("E_TYPE", "type parameter '${pn}' has no field '${name}'", line, col)
+        },
         .RecAnon(fs) => {
             let i = 0u64
             while i < fs.len() {
@@ -270,12 +280,12 @@ pub fn field_type(ctx: Ctx, base: Ty, name: str, line: u64, col: u64) -> Ty fail
                 return Ty.Maybe(Ty.Text)
             }
             fail cerr("E_TYPE", "Report has no field '${name}'", line, col)
-        }
+        },
         .Any => Ty.Any,
         other => {
             let s = ty_str(other)
             fail cerr("E_TYPE", "${s} has no field '${name}'", line, col)
-        }
+        },
     }
 }
 
@@ -283,6 +293,9 @@ pub fn check_method(base: Ty, name: str, args: Vec<ArgTy>, line: u64, col: u64) 
     no_named_args("method '${name}'", args.clone(), line, col)?
     match base.clone() {
         .Any => return Ty.Any,
+        .Param(pn) => {
+            fail cerr("E_TYPE", "type parameter '${pn}' has no method '${name}'", line, col)
+        },
         .Text => {
             if name == "len" {
                 need_count("text.len", args.clone(), 0u64, line, col)?

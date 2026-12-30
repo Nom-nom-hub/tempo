@@ -135,23 +135,23 @@ pub fn show(v: Value) -> str {
         .Some(inner) => {
             let s = show(inner)
             "some(${s})"
-        }
+        },
         .NoneV => "none",
         .Ok { value, .. } => {
             let s = show(value)
             "ok(${s})"
-        }
+        },
         .Err { error, .. } => {
             let s = show(error)
             "err(${s})"
-        }
+        },
         .Fail { kind, message, .. } => {
             if message == "" {
                 kind
             } else {
                 "${kind}(${message})"
             }
-        }
+        },
         .List(items) => {
             let s = "["
             let i = 0u64
@@ -164,7 +164,7 @@ pub fn show(v: Value) -> str {
                 i = i + 1u64
             }
             "${s}]"
-        }
+        },
         .Map(entries) => {
             let s = "map {"
             let i = 0u64
@@ -178,7 +178,7 @@ pub fn show(v: Value) -> str {
                 i = i + 1u64
             }
             "${s} }"
-        }
+        },
         .Rec { ty, fields } => {
             let s = if ty == "" { "{" } else { "${ty} {" }
             let i = 0u64
@@ -191,7 +191,7 @@ pub fn show(v: Value) -> str {
                 i = i + 1u64
             }
             "${s} }"
-        }
+        },
         .Enum { case, fields, .. } => show_enum(case.clone(), fields),
     }
 }
@@ -320,10 +320,13 @@ pub fn is_fail(v: Value) -> bool {
     }
 }
 
-/// Turn any raised value into a Failure value (custom error types are M2).
+/// Turn a raised value into an error value. Custom error enums and records
+/// (M2) stay as values so err(...) patterns and reports see the real error.
 pub fn to_failure(v: Value) -> Value {
     match v {
         .Fail { .. } => v.clone(),
+        .Enum { .. } => v.clone(),
+        .Rec { .. } => v.clone(),
         .Text(t) => mk_fail("Internal", t, false),
         other => {
             let s = show(other)

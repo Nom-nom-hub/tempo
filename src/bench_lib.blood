@@ -1,0 +1,74 @@
+namespace tempo
+
+// Tempo M2 benchmarks: deterministic generated corpus for parse and check
+// throughput. Every function here is pure and runs on the Blood VM engine.
+// Numbers measured from these functions are recorded in docs/13-roadmap.md.
+
+/// Generate a deterministic Tempo corpus with n groups. Each group adds a
+/// record, an enum, a generic function, a function that uses `when` and a tool
+/// declaration. The output is valid Tempo source.
+pub fn bench_gen_corpus(n: u64) -> str {
+    let s = ""
+    let i = 0u64
+    while i < n {
+        let tag = "${i}"
+        let rn = "Rec${tag}"
+        let en = "En${tag}"
+        s = "${s}record ${rn} {\n    a: int\n    b: text\n    c: list<int> = []\n}\n\n"
+        s = "${s}enum ${en} {\n    ${en}_A\n    ${en}_B(int)\n    ${en}_C { x: int }\n}\n\n"
+        s = "${s}fn gen${tag}<T>(x: T) -> T {\n    x\n}\n\n"
+        s = "${s}fn use${tag}(x: int) -> int {\n    let r = ${rn} { a: x + 1, b: \"v$${x}\", c: [1, 2, 3] }\n    let id = gen${tag}<int>(x)\n    let e = ${en}_B(r.a)\n    when e {\n        ${en}_A => 0,\n        ${en}_B(n) => n * 2 + id,\n        ${en}_C { x } => x,\n    }\n}\n\n"
+        s = "${s}tool tool${tag}(n: int) -> int\n    version 1.0.0\n    purpose \"Bench tool ${tag}.\"\n    raises ToolError\n    requires n >= 0\n    ensures result >= 0\n{\n    n + 1\n}\n\n"
+        i = i + 1u64
+    }
+    s
+}
+
+/// Parse the corpus `iters` times. Returns the number of successful parses.
+pub fn bench_parse_loop(src: str, iters: u64) -> u64 {
+    let ok = 0u64
+    let i = 0u64
+    while i < iters {
+        match parse(src.clone()) {
+            .Ok(_) => ok = ok + 1u64,
+            .Err(_) => {}
+        }
+        i = i + 1u64
+    }
+    ok
+}
+
+/// Parse the corpus once and type-check it `iters` times. Returns the number
+/// of successful checks (0 if the corpus does not parse).
+pub fn bench_check_loop(src: str, iters: u64) -> u64 {
+    match parse(src.clone()) {
+        .Err(_) => 0u64,
+        .Ok(program) => {
+            let ok = 0u64
+            let i = 0u64
+            while i < iters {
+                match check(program.clone()) {
+                    .Ok(_) => ok = ok + 1u64,
+                    .Err(_) => {}
+                }
+                i = i + 1u64
+            }
+            ok
+        },
+    }
+}
+
+/// Tenths of KiB per second for `bytes` processed in `ms` milliseconds.
+pub fn bench_kib_tenths(bytes: u64, ms: u64) -> u64 {
+    if ms == 0u64 {
+        return 0u64
+    }
+    (bytes * 10_000u64) / (ms * 1024u64)
+}
+
+/// Format tenths as "N.N" without floating point.
+pub fn bench_format_tenths(t: u64) -> str {
+    let whole = t / 10u64
+    let frac = t % 10u64
+    "${whole}.${frac}"
+}

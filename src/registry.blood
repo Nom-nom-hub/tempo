@@ -1,0 +1,474 @@
+namespace tempo
+
+// ---------------------------------------------------------------------------
+// Tool registry held in declared state (M2)
+//
+// Every `tool` declaration is registered as a Declared entry (never Active).
+// Entries carry generated schemas, declared capabilities, test names, and a
+// content fingerprint. Same name + version + different fingerprint is a
+// conflict and is refused at load time.
+// ---------------------------------------------------------------------------
+
+pub enum RegState {
+    Declared
+    Active
+    Candidate
+}
+
+pub struct ToolEntry {
+    pub name: str
+    pub version: str
+    pub purpose: str
+    pub uses: Vec<str>
+    pub raises: str
+    pub input_schema: str
+    pub output_schema: str
+    pub fingerprint: str
+    pub tests: Vec<str>
+    pub state: RegState
+}
+
+pub struct Registry {
+    pub entries: Vec<ToolEntry>
+}
+
+pub fn reg_state_name(s: RegState) -> str {
+    match s {
+        .Declared => "declared",
+        .Active => "active",
+        .Candidate => "candidate",
+    }
+}
+
+// 64-bit FNV-1a over bytes, as 16 lowercase hex characters.
+pub fn reg_fnv1a_hex(s: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let i = 0u64
+    while i < s.len() {
+        let b: u64 = s.byte(i).to_u64()
+        h = h ^ b
+        h = h.wrapping_mul(1099511628211u64)
+        i = i + 1u64
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let k = 0u64
+    while k < 16u64 {
+        let shift = (15u64 - k) * 4u64
+        let d: u64 = (h >> shift) & 15u64
+        let idx = d
+        out.push(digits[idx..idx + 1u64].clone())
+        k = k + 1u64
+    }
+    out.clone()
+}
+
+pub fn reg_pattern_text(tp: TestPattern) -> str {
+    match tp {
+        .Wild => "_".clone(),
+        .Lit(l) => match l {
+            .Int(n) => "${n}",
+            .Float(f) => "${f}",
+            .Dur(d) => "${d}ns",
+            .Text(t) => tool_json_str(t),
+            .Bool(b) => {
+                if b {
+                    "true".clone()
+                } else {
+                    "false".clone()
+                }
+            },
+        },
+        .NoneT => "none".clone(),
+        .SomeT(inner) => {
+            let s = reg_pattern_text(inner)
+            "some(${s})"
+        },
+        .OkT(inner) => {
+            let s = reg_pattern_text(inner)
+            "ok(${s})"
+        },
+        .ErrT(inner) => {
+            let s = reg_pattern_text(inner)
+            "err(${s})"
+        },
+        .OrT(xs) => {
+            let s = "("
+            let i = 0u64
+            while i < xs.len() {
+                if i > 0u64 {
+                    s = "${s} | "
+                }
+                let one = reg_pattern_text(xs[i].clone())
+                s = "${s}${one}"
+                i = i + 1u64
+            }
+            "${s})"
+        },
+        .IdentT(n) => n.clone(),
+        .CtorT { name, args } => {
+            let s = "${name}("
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 {
+                    s = "${s}, "
+                }
+                let one = reg_pattern_text(args[i].clone())
+                s = "${s}${one}"
+                i = i + 1u64
+            }
+            "${s})"
+        },
+    }
+}
+
+pub fn reg_args_text(args: Vec<Arg>) -> str {
+    let s = ""
+    let i = 0u64
+    while i < args.len() {
+        if i > 0u64 {
+            s = "${s}, "
+        }
+        let a = args[i].clone()
+        match a.name.clone() {
+            .Some(n) => {
+                let v = reg_expr_text(a.value.clone())
+                s = "${s}${n}: ${v}"
+            },
+            .None => {
+                let v = reg_expr_text(a.value.clone())
+                s = "${s}${v}"
+            },
+        }
+        i = i + 1u64
+    }
+    s.clone()
+}
+
+pub fn reg_expr_text(e: Expr) -> str {
+    match e {
+        .UnitLit { .. } => "()".clone(),
+        .BoolLit { value, .. } => {
+            if value {
+                "true".clone()
+            } else {
+                "false".clone()
+            }
+        },
+        .IntLit { value, .. } => "${value}",
+        .FloatLit { value, .. } => "${value}",
+        .DurLit { value, .. } => "${value}ns",
+        .TextLit { value, .. } => tool_json_str(value),
+        .NoneLit { .. } => "none".clone(),
+        .Interp { parts, .. } => {
+            let s = "\""
+            let i = 0u64
+            while i < parts.len() {
+                let p = reg_expr_text(parts[i].clone())
+                let frag = "$${${p}}"
+                s = "${s}${frag}"
+                i = i + 1u64
+            }
+            "${s}\""
+        },
+        .Ident { name, .. } => name.clone(),
+        .ListLit { items, .. } => {
+            let s = "["
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    s = "${s}, "
+                }
+                let x = reg_expr_text(items[i].clone())
+                s = "${s}${x}"
+                i = i + 1u64
+            }
+            "${s}]"
+        },
+        .RecordLit { name, fields, .. } => {
+            let s = "${name} {"
+            let i = 0u64
+            while i < fields.len() {
+                if i > 0u64 {
+                    s = "${s},"
+                }
+                let f = fields[i].clone()
+                let v = reg_expr_text(f.1.clone())
+                s = "${s} ${f.0}: ${v}"
+                i = i + 1u64
+            }
+            "${s} }"
+        },
+        .Unary { op, expr, .. } => {
+            let x = reg_expr_text(expr.clone())
+            "(${op} ${x})"
+        },
+        .Binary { op, left, right, .. } => {
+            let l = reg_expr_text(left.clone())
+            let r = reg_expr_text(right.clone())
+            "(${l} ${op} ${r})"
+        },
+        .Fallback { left, right, .. } => {
+            let l = reg_expr_text(left.clone())
+            let r = reg_expr_text(right.clone())
+            "(${l} ?? ${r})"
+        },
+        .Is { value, pattern, .. } => {
+            let v = reg_expr_text(value.clone())
+            let p = reg_pattern_text(pattern.clone())
+            "(${v} is ${p})"
+        },
+        .Try { expr, .. } => {
+            let x = reg_expr_text(expr.clone())
+            "(${x}?)"
+        },
+        .Call { callee, args, .. } => {
+            let c = reg_expr_text(callee.clone())
+            let a = reg_args_text(args.clone())
+            "${c}(${a})"
+        },
+        .Field { base, name, .. } => {
+            let b = reg_expr_text(base.clone())
+            "${b}.${name}"
+        },
+        .Index { base, index, .. } => {
+            let b = reg_expr_text(base.clone())
+            let i = reg_expr_text(index.clone())
+            "${b}[${i}]"
+        },
+        .If { .. } => "if".clone(),
+        .When { .. } => "when".clone(),
+        .Parallel { .. } => "parallel".clone(),
+        .All { .. } => "all".clone(),
+        .Race { .. } => "race".clone(),
+        .Sequence { .. } => "sequence".clone(),
+        .Timeout { .. } => "timeout".clone(),
+        .Verified { .. } => "verified".clone(),
+        .Spawn { .. } => "spawn".clone(),
+        .Cancel { .. } => "cancel".clone(),
+        .Await { .. } => "await".clone(),
+        .With { .. } => "with".clone(),
+        .Block { .. } => "block".clone(),
+    }
+}
+
+pub fn reg_join_text(xs: Vec<Expr>) -> str {
+    let s = ""
+    let i = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            s = "${s};"
+        }
+        let t = reg_expr_text(xs[i].clone())
+        s = "${s}${t}"
+        i = i + 1u64
+    }
+    s.clone()
+}
+
+pub fn reg_join_strs(xs: Vec<str>) -> str {
+    let s = ""
+    let i = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            s = "${s},"
+        }
+        s = "${s}${xs[i]}"
+        i = i + 1u64
+    }
+    s.clone()
+}
+
+pub fn reg_decl_schemas(program: Program, d: FnDecl) -> (str, str) fails { Raised } {
+    let ctx = tool_schema_ctx(program, d.name.clone())
+    let inp = tool_params_schema(ctx.clone(), d.params.clone(), 0u64)?
+    let te = match d.ret.clone() {
+        .Some(t) => t,
+        .None => TypeExpr.Named { name: "unit", args: Vec.new(), line: d.line, col: d.col },
+    }
+    let outp = tool_ty_schema(ctx, te, 0u64, 0u64, "output".clone())?
+    (inp, outp)
+}
+
+pub fn reg_decl_fingerprint(program: Program, d: FnDecl) -> str fails { Raised } {
+    let pair = reg_decl_schemas(program, d.clone())?
+    let inp = pair.0
+    let outp = pair.1
+    let raises = tool_raises_label(d.clone())
+    let uses = reg_join_strs(d.uses.clone())
+    let reqs = reg_join_text(d.reqs.clone())
+    let ens = reg_join_text(d.ens.clone())
+    let canon = "tempo-tool-v1\nname=${d.name}\nversion=${d.version}\npurpose=${d.purpose}\nraises=${raises}\nuses=${uses}\nreqs=${reqs}\nens=${ens}\ninput=${inp}\noutput=${outp}\n"
+    reg_fnv1a_hex(canon)
+}
+
+pub fn reg_fingerprint_impl(program: Program, tool_name: str) -> str fails { Raised } {
+    let d = match tool_find_tool(program.clone(), tool_name.clone()) {
+        .Some(x) => x,
+        .None => fail mkerr("E_TOOL", "unknown tool '${tool_name}'", 1u64, 1u64),
+    }
+    reg_decl_fingerprint(program, d)?
+}
+
+/// Content fingerprint for a declared tool: 64-bit FNV-1a hex over its
+/// canonical metadata, contracts, and generated schemas.
+pub fn reg_fingerprint(program: Program, tool_name: str) -> Result<str, Raised> {
+    try reg_fingerprint_impl(program, tool_name)
+}
+
+pub fn reg_tool_tests(program: Program, tool_name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < program.tests.len() {
+        let t = program.tests[i].clone()
+        match t.target.clone() {
+            .Some(tn) => {
+                if tn == tool_name {
+                    out.push(t.name.clone())
+                }
+            },
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn build_registry_impl(program: Program) -> Registry fails { Raised } {
+    let entries: Vec<ToolEntry> = Vec.new()
+    let i = 0u64
+    while i < program.fns.len() {
+        let d = program.fns[i].clone()
+        if d.kind == "tool" {
+            let pair = reg_decl_schemas(program.clone(), d.clone())?
+            let inp = pair.0
+            let outp = pair.1
+            let fp = reg_decl_fingerprint(program.clone(), d.clone())?
+            let conflict = false
+            let duplicate = false
+            let k = 0u64
+            while k < entries.len() {
+                let e = entries[k].clone()
+                if e.name == d.name && e.version == d.version {
+                    if e.fingerprint != fp {
+                        conflict = true
+                    } else {
+                        duplicate = true
+                    }
+                }
+                k = k + 1u64
+            }
+            if conflict {
+                fail mkerr("E_TOOL", "tool '${d.name}' version '${d.version}' has conflicting fingerprints", d.line, d.col)
+            }
+            if !duplicate {
+                let tests = reg_tool_tests(program.clone(), d.name.clone())
+                entries.push(ToolEntry {
+                    name: d.name.clone(),
+                    version: d.version.clone(),
+                    purpose: d.purpose.clone(),
+                    uses: d.uses.clone(),
+                    raises: tool_raises_label(d.clone()),
+                    input_schema: inp,
+                    output_schema: outp,
+                    fingerprint: fp,
+                    tests: tests,
+                    state: RegState.Declared,
+                })
+            }
+        }
+        i = i + 1u64
+    }
+    Registry { entries: entries }
+}
+
+/// Build the declared-state registry from all `tool` declarations. Each entry
+/// is Declared (not Active) and lists tests whose target is the tool.
+pub fn build_registry(program: Program) -> Result<Registry, Raised> {
+    try build_registry_impl(program)
+}
+
+pub fn reg_find(reg: Registry, query: str) -> Vec<ToolEntry> {
+    let out: Vec<ToolEntry> = Vec.new()
+    let i = 0u64
+    while i < reg.entries.len() {
+        let e = reg.entries[i].clone()
+        if query == "" || e.name.contains(query.clone()) || e.purpose.contains(query.clone()) {
+            out.push(e)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn reg_inspect(reg: Registry, name: str) -> Option<ToolEntry> {
+    let found: Option<ToolEntry> = .None
+    let i = 0u64
+    while i < reg.entries.len() {
+        let e = reg.entries[i].clone()
+        if e.name == name {
+            match found {
+                .Some(_) => {}
+                .None => {
+                    found = .Some(e)
+                },
+            }
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn reg_versions(reg: Registry, name: str) -> Vec<ToolEntry> {
+    let out: Vec<ToolEntry> = Vec.new()
+    let i = 0u64
+    while i < reg.entries.len() {
+        let e = reg.entries[i].clone()
+        if e.name == name {
+            out.push(e)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn reg_declared_count(reg: Registry) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < reg.entries.len() {
+        let e = reg.entries[i].clone()
+        match e.state {
+            .Declared => {
+                n = n + 1u64
+            },
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+pub fn reg_entry_json(e: ToolEntry, depth: u64) -> str {
+    let d0 = tool_sp(depth)
+    let d1 = tool_sp(depth + 1u64)
+    let st = reg_state_name(e.state.clone())
+    "{\n${d1}\"name\": ${tool_json_str(e.name)},\n${d1}\"version\": ${tool_json_str(e.version)},\n${d1}\"purpose\": ${tool_json_str(e.purpose)},\n${d1}\"state\": ${tool_json_str(st)},\n${d1}\"fingerprint\": ${tool_json_str(e.fingerprint)},\n${d1}\"uses\": ${tool_uses_json(e.uses)},\n${d1}\"raises\": ${tool_json_str(e.raises)},\n${d1}\"tests\": ${tool_uses_json(e.tests)}\n${d0}}"
+}
+
+pub fn reg_registry_json(reg: Registry) -> str {
+    let out = "{\n  \"tools\": ["
+    let i = 0u64
+    while i < reg.entries.len() {
+        if i > 0u64 {
+            out = "${out},"
+        }
+        let e = reg.entries[i].clone()
+        let j = reg_entry_json(e, 2u64)
+        out = "${out}\n    ${j}"
+        i = i + 1u64
+    }
+    if reg.entries.len() > 0u64 {
+        out = "${out}\n  "
+    }
+    "${out}]\n}"
+}

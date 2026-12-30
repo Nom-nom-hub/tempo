@@ -31,6 +31,10 @@ priv fn verdict(args: Vec<str>) -> str {
             .Run { path } => "run:${path}",
             .Check { path } => "check:${path}",
             .Test { path } => "test:${path}",
+            .ToolSchema { path, tool } => "tool schema:${path}:${tool}",
+            .PkgAdd { name, source, version } => "pkg add:${name}:${source}:${version}",
+            .PkgFetch => "pkg fetch",
+            .PkgLock => "pkg lock",
             .Help => "help",
             .Version => "version",
         },
@@ -106,7 +110,9 @@ test "cli: cmd_check diagnostics and exit codes" {
     assert parse_bad.code == 2u8
     assert parse_bad.err.contains("a.tempo:1:")
     assert parse_bad.err.contains("error[E_PARSE]")
-    let unsupported = cmd_check("a.tempo", "module a.b\n")
+    let mod_ok = cmd_check("a.tempo", "module a.b\n")
+    assert mod_ok.code == 0u8
+    let unsupported = cmd_check("a.tempo", "agent a\n    purpose \"x\"\n{\n}\n")
     assert unsupported.code == 2u8
     assert unsupported.err.contains("error[E_UNSUPPORTED]")
 }
