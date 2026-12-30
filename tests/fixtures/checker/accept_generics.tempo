@@ -1,0 +1,32 @@
+# Checker accept fixture: generics, constraints, generic record and enum.
+record Page<T> {
+    items: list<T>
+}
+
+enum Box<T> {
+    Full(T)
+    Empty
+}
+
+fn first<T>(xs: list<T>) -> maybe<T> {
+    for x in xs {
+        return some(x)
+    }
+    none
+}
+
+fn max2<T>(a: T, b: T) -> T {
+    if a > b { a } else { b }
+}
+
+fn is_empty<T>(b: Box<T>) -> bool {
+    when b {
+        Full(_) => false
+        Empty => true
+    }
+}
+
+let p: Page<int> = Page { items: [1, 2] }
+let m = max2(3, 4)
+let f = first([10, 20])
+let e = is_empty(Empty)

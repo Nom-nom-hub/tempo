@@ -1,0 +1,8 @@
+# Checker reject fixture: E_RAISE. caller does not declare Unavailable.
+fn risky() -> int raises Unavailable {
+    raise Unavailable("offline")
+}
+
+fn caller() -> int {
+    risky()
+}

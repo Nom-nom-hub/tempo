@@ -1,0 +1,4 @@
+# Checker reject fixture: E_OUTCOME. A tool cannot take or return Outcome.
+tool t(x: Outcome<int, Failure>) -> int {
+    1
+}

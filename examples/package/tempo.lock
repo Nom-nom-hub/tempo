@@ -1,0 +1,3 @@
+tempo.lock v1
+package checkout 0.1.0 src/main.tempo
+dep shared path:deps/shared 0.1.0 2eab920d

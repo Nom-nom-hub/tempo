@@ -1,0 +1,4 @@
+# Checker reject fixture: E_REF. No memory is declared in M2.
+fn f() -> int uses memory.read("team.owners") {
+    0
+}
