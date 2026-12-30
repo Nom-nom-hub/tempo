@@ -1,0 +1,122 @@
+# Tempo M5 example: workflow steps with a journal, two agents in parallel,
+# mailbox messages, shared context, table + session memory, budget stop,
+# and an optimistic-concurrency stale write refusal.
+#
+# Run:
+#   TEMPO_STATE_DIR=/tmp/m5-demo-state TEMPO_MEMORY_DIR=/tmp/m5-demo-mem \
+#       tempo run examples/m5
+# Kill it mid-run, then run the same command again: committed steps are
+# skipped and the workflow finishes.
+
+record AgentNote {
+    id: text,
+    worker: text,
+    text: text,
+}
+
+memory notes
+    kind table of AgentNote keyed by id
+    namespace "m5.notes"
+    version 1
+    allow read { main }
+    allow write { main }
+    allow delete { main }
+    allow query { main }
+
+session memory scratch
+    namespace "m5.scratch"
+    scope run
+    ttl idle 1h
+    persist false
+    allow read { main }
+    allow write { main }
+
+fn store_note(inst: text, id: text, text: text) -> Outcome<unit, Failure>
+    uses memory.read("m5.notes"), memory.write("m5.notes"), memory.read("m5.scratch"), memory.write("m5.scratch")
+{
+    verified {
+        notes.put(AgentNote { id: id, worker: inst, text: text })?
+        scratch.put("agent-${inst}", text)?
+        ()
+    }
+}
+
+agent worker
+    purpose "Compute one note, write table and session memory, and exchange mailbox messages."
+    uses memory.read("m5.notes"), memory.write("m5.notes"), memory.read("m5.scratch"), memory.write("m5.scratch")
+    model none
+{
+    task handle(inst: text, id: text, text: text, peer: text) -> text
+        uses memory.read("m5.notes"), memory.write("m5.notes"), memory.read("m5.scratch"), memory.write("m5.scratch")
+    {
+        let got = "none"
+        if peer != "" {
+            let _sent = mailbox_post(peer, "hello from ${inst}") ?? ()
+            got = "sent"
+        } else {
+            got = mailbox_take(inst, 2s) ?? "no-message"
+        }
+        ctx_set("mailbox-${inst}", got)
+        let _stored = store_note(inst, id, "${text} mailbox=${got}") ?? ()
+        "${inst}: ${text} mailbox=${got}"
+    }
+}
+
+workflow coordinator_demo(tag: text) -> Outcome<text, Failure>
+    uses memory.read("m5.notes"), memory.write("m5.notes"), memory.read("m5.scratch"), memory.write("m5.scratch"), clock.now
+{
+    verified {
+        step prepare {
+            print("STEP-PREPARE-RAN")
+            notes.put(AgentNote { id: "shared", worker: "main", text: "initial" })?
+            scratch.put("tag", tag)?
+            print("prepare: table + session memory written")
+        }
+
+        step agents {
+            print("STEP-AGENTS-START")
+            sleep(700ms)
+            let first = worker.start(name: "worker-1", steps: 60)
+            let second = worker.start(name: "worker-2", steps: 60)
+            print("agents started: ${first.status()}, ${second.status()}")
+            let jobs = parallel(limit: 2) {
+                a: first.handle(inst: "worker-1", id: "note-w1", text: "alpha", peer: "worker-2"),
+                b: second.handle(inst: "worker-2", id: "note-w2", text: "beta", peer: ""),
+            }
+            let tasks = [jobs.a, jobs.b]
+            let outcomes = gather(tasks)
+            print("gather: ${outcomes}")
+            let first_good = first_ok(tasks)
+            print("first_ok: ${first_good}")
+            let s1 = (scratch.get("agent-worker-1") ?? none) ?? "missing"
+            let s2 = (scratch.get("agent-worker-2") ?? none) ?? "missing"
+            print("session memory: worker-1=${s1} worker-2=${s2}")
+            let mail_note = ctx_get("mailbox-worker-2") ?? "missing"
+            print("context note: ${mail_note}")
+            first.stop()
+            second.stop()
+            print("agents stopped: ${first.status()}, ${second.status()}")
+        }
+
+        step budget {
+            let low = worker.start(name: "worker-budget", steps: 1)
+            let t = low.handle(inst: "worker-budget", id: "note-low", text: "too much", peer: "")
+            print("budget outcome: ${t.outcome}")
+            print("budget state: ${low.status()}")
+            low.stop()
+        }
+
+        step stale_write {
+            let v1 = notes.version_of("shared")
+            let r1 = notes.put_if_version(AgentNote { id: "shared", worker: "main", text: "second" }, v1)
+            print("cas fresh: ${r1}")
+            let r2 = notes.put_if_version(AgentNote { id: "shared", worker: "main", text: "stale overwrite" }, v1)
+            print("cas stale: ${r2}")
+        }
+
+        "coordinator finished ${tag}"
+    }
+}
+
+let result = coordinator_demo("m5")
+print("result: ${result}")

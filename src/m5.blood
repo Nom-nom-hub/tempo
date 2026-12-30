@@ -1,0 +1,303 @@
+namespace tempo
+
+// Tempo M5 pure logic: agent lifecycle, budgets, mailbox queue, workflow
+// journal, memory schema migrations, and optimistic concurrency helpers.
+// No host or OS effects live here; m5_disk.blood wires them to the real host.
+
+pub fn m5_agent_next(state: str, action: str) -> Result<str, str> {
+    if action == "start" {
+        if state == "created" {
+            return .Ok("running".clone())
+        }
+        return .Err("agent cannot start from state '${state}'")
+    }
+    if action == "task" || action == "send" {
+        if state == "running" {
+            return .Ok("running".clone())
+        }
+        return .Err("agent is '${state}'; it must be 'running'")
+    }
+    if action == "drain" {
+        if state == "running" {
+            return .Ok("draining".clone())
+        }
+        return .Err("agent cannot drain from state '${state}'")
+    }
+    if action == "stop" {
+        if state == "running" || state == "draining" {
+            return .Ok("stopped".clone())
+        }
+        return .Err("agent cannot stop from state '${state}'")
+    }
+    if action == "fail" {
+        if state == "running" || state == "draining" {
+            return .Ok("failed".clone())
+        }
+        return .Err("agent cannot fail from state '${state}'")
+    }
+    .Err("unknown agent action '${action}'")
+}
+
+/// Subtract `add` steps from `left`. Returns the new remaining steps, or a
+/// clear Limit error when the budget runs out.
+pub fn m5_budget_take(left: i64, add: i64) -> Result<i64, str> {
+    if add < 0i64 {
+        return .Err("budget use must not be negative")
+    }
+    if add > left {
+        return .Err("budget exhausted: used ${add} steps with ${left} left")
+    }
+    .Ok(left - add)
+}
+
+// ---------------------------------------------------------------------------
+// Mailbox: FIFO text queue, one message per line.
+// ---------------------------------------------------------------------------
+
+pub fn m5_mailbox_push(text: str, msg: str) -> (str, u64) {
+    let clean = msg.replace("\n".clone(), " ".clone())
+    let lines = text.split("\n")
+    let count = 0u64
+    let i = 0u64
+    while i < lines.len() {
+        if lines[i].clone() != "" {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    let base = if text == "" || text.ends_with("\n".clone()) { text.clone() } else { "${text}\n" }
+    ("${base}${clean}\n".clone(), count + 1u64)
+}
+
+pub fn m5_mailbox_pop(text: str) -> (Option<str>, str) {
+    let lines = text.split("\n")
+    let head: Option<str> = .None
+    let rest = "".clone()
+    let i = 0u64
+    while i < lines.len() {
+        let ln = lines[i].clone()
+        if ln != "" {
+            if head.is_none() {
+                head = .Some(ln.clone())
+            } else {
+                rest = "${rest}${ln}\n"
+            }
+        }
+        i = i + 1u64
+    }
+    (head, rest)
+}
+
+pub fn m5_mailbox_count(text: str) -> u64 {
+    let lines = text.split("\n")
+    let count = 0u64
+    let i = 0u64
+    while i < lines.len() {
+        if lines[i].clone() != "" {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Workflow journal: tab-separated event lines.
+// kind is start, step, or done.
+// ---------------------------------------------------------------------------
+
+pub fn m5_journal_line(wf: str, run: str, kind: str, step: str, time_ns: i64) -> str {
+    "${wf}\t${run}\t${kind}\t${step}\t${time_ns}\n"
+}
+
+pub fn m5_journal_has(text: str, wf: str, run: str, step: str) -> bool {
+    let lines = text.split("\n")
+    let found = false
+    let i = 0u64
+    while i < lines.len() && !found {
+        let p = lines[i].clone().split("\t")
+        if p.len() == 5u64 && p[0u64] == wf && p[1u64] == run && p[2u64] == "step" && p[3u64] == step {
+            found = true
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn m5_journal_done(text: str, wf: str, run: str) -> bool {
+    let lines = text.split("\n")
+    let found = false
+    let i = 0u64
+    while i < lines.len() && !found {
+        let p = lines[i].clone().split("\t")
+        if p.len() == 5u64 && p[0u64] == wf && p[1u64] == run && p[2u64] == "done" {
+            found = true
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn m5_journal_step_count(text: str, wf: str, run: str) -> u64 {
+    let lines = text.split("\n")
+    let count = 0u64
+    let i = 0u64
+    while i < lines.len() {
+        let p = lines[i].clone().split("\t")
+        if p.len() == 5u64 && p[0u64] == wf && p[1u64] == run && p[2u64] == "step" {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+pub fn m5_journal_has_any_for(text: str, name: str) -> bool {
+    let lines = text.split("\n")
+    let found = false
+    let i = 0u64
+    while i < lines.len() && !found {
+        let p = lines[i].clone().split("\t")
+        if p.len() >= 2u64 && (p[0u64] == name || p[1u64] == name) {
+            found = true
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Schema migrations for table memory rows (JSON objects).
+// ---------------------------------------------------------------------------
+
+pub fn m5_migration_step(stored: u64, target: u64, migs: Vec<M5Migration>) -> Result<Vec<M5Migration>, str> {
+    if stored > target {
+        return .Err("stored schema version ${stored} is newer than declared ${target}")
+    }
+    let out: Vec<M5Migration> = Vec.new()
+    let cur = stored
+    let guard = 0u64
+    while cur < target && guard < 1000u64 {
+        let found: Option<M5Migration> = .None
+        let i = 0u64
+        while i < migs.len() {
+            let m = migs[i].clone()
+            if m.from_version == cur && m.to_version == cur + 1u64 && found.is_none() {
+                found = .Some(m)
+            }
+            i = i + 1u64
+        }
+        match found {
+            .Some(m) => {
+                out.push(m.clone())
+                cur = cur + 1u64
+            },
+            .None => {
+                return .Err("missing migration from version ${cur} to ${cur + 1u64}")
+            },
+        }
+        guard = guard + 1u64
+    }
+    if cur != target {
+        return .Err("migration chain stops at version ${cur}, expected ${target}")
+    }
+    .Ok(out)
+}
+
+pub fn m5_migrate_row(json_text: str, m: M5Migration) -> Result<str, str> {
+    let jv = match m4_json_parse(json_text.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("row is not valid JSON: ${e}"),
+    }
+    match jv {
+        .JObj(fields) => {
+            let out: Vec<(str, JVal)> = Vec.new()
+            let seen = false
+            let i = 0u64
+            while i < fields.len() {
+                let f = fields[i].clone()
+                if f.0 == m.field {
+                    seen = true
+                    if m.op == "set" {
+                        out.push((f.0.clone(), JVal.JStr(m.value.clone())))
+                    } else if m.op == "add" {
+                        out.push(f.clone())
+                    }
+                } else {
+                    out.push(f.clone())
+                }
+                i = i + 1u64
+            }
+            if !seen && m.op != "remove" {
+                out.push((m.field.clone(), JVal.JStr(m.value.clone())))
+            }
+            .Ok(m4_jdump(JVal.JObj(out), 0u64))
+        },
+        _ => .Err("table migration expects a JSON object row"),
+    }
+}
+
+pub fn m5_value_is_variant(v: Value, ty: str) -> bool {
+    match v {
+        .Rec { ty: t, .. } => t == ty,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parser: agent declarations (metadata entry + task/helper functions)
+// ---------------------------------------------------------------------------
+
+pub fn p_agent_decls(mut p: Parser, line: u64, col: u64) -> Vec<FnDecl> fails { Raised } {
+    let name = p_expect_ident(mut p)?
+    let purpose = "".clone()
+    let uses: Vec<str> = Vec.new()
+    let header_done = false
+    while !header_done {
+        p_skip_nl(mut p)
+        let k = p_kind(p)
+        if is_sym(k.clone(), "{") {
+            p_bump(mut p)
+            header_done = true
+        } else if is_word(k.clone(), "purpose") {
+            p_bump(mut p)
+            purpose = p_expect_text(mut p, "purpose")?
+        } else if is_word(k.clone(), "uses") {
+            p_bump(mut p)
+            let h = FnHeader { uses: Vec.new(), raises: .None, raises_never: false, reqs: Vec.new(), ens: Vec.new(), purpose: "".clone(), version: "".clone() }
+            p_uses_clause(mut p, mut h)?
+            uses = h.uses.clone()
+        } else if is_word(k.clone(), "model") {
+            p_bump(mut p)
+            let _ = p_expect_any_word(mut p)?
+        } else if is_word(k.clone(), "messages") {
+            p_bump(mut p)
+            let _ = p_type(mut p)?
+        } else {
+            fail mkerr("E_PARSE", "expected '{' or an agent clause, found ${show_kind(k)}", p_line(p), p_col(p))
+        }
+    }
+    let out: Vec<FnDecl> = Vec.new()
+    out.push(FnDecl { name: name.clone(), kind: "agent".clone(), type_params: Vec.new(), params: Vec.new(), ret: .None, uses: uses.clone(), raises: .None, raises_never: false, reqs: Vec.new(), ens: Vec.new(), purpose: purpose.clone(), version: "".clone(), body: Vec.new(), line: line, col: col })
+    let body_done = false
+    while !body_done {
+        p_skip_seps(mut p)
+        let k = p_kind(p)
+        if is_sym(k.clone(), "}") {
+            p_bump(mut p)
+            body_done = true
+        } else if is_word(k.clone(), "fn") || is_word(k.clone(), "task") {
+            let kind = word_of(k.clone())
+            let ml = p_line(p)
+            let mc = p_col(p)
+            p_bump(mut p)
+            let d = p_fn_decl(mut p, kind.clone(), ml, mc)?
+            let full = "${name}.${d.name}".clone()
+            let nd = FnDecl { name: full, kind: d.kind.clone(), type_params: d.type_params.clone(), params: d.params.clone(), ret: d.ret.clone(), uses: d.uses.clone(), raises: d.raises.clone(), raises_never: d.raises_never, reqs: d.reqs.clone(), ens: d.ens.clone(), purpose: d.purpose.clone(), version: d.version.clone(), body: d.body.clone(), line: d.line, col: d.col }
+            out.push(nd)
+        } else {
+            fail mkerr("E_PARSE", "expected 'fn', 'task' or '}' in agent '${name}', found ${show_kind(k)}", p_line(p), p_col(p))
+        }
+    }
+    out
+}

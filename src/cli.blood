@@ -25,6 +25,13 @@ pub enum Command {
     ToolCall { name: str, input: str }
     ServeMcp
     M4Worker { path: str, dir: str, tool: str }
+    WorkflowList
+    WorkflowShow { name: str }
+    MemoryList
+    MemoryShow { ns: str }
+    AgentList
+    AgentShow { name: str }
+    M5Bench
     PkgAdd { name: str, source: str, version: str }
     PkgFetch
     PkgLock
@@ -49,6 +56,10 @@ pub fn usage_text() -> str {
     s = "${s}  tempo tool register <path>  register/install tools from a file or package\n"
     s = "${s}  tempo tool activate <name> <version>  switch the active version\n"
     s = "${s}  tempo tool call <name> <json>  call the active tool through the pipeline\n"
+    s = "${s}  tempo workflow list|show <name>  list workflow journals or show a workflow run\n"
+    s = "${s}  tempo memory list|show <namespace>  list memory namespaces or show entries\n"
+    s = "${s}  tempo agent list|show <name>  list agent instances or show one instance\n"
+    s = "${s}  tempo m5-bench  measure agent, mailbox and memory latency\n"
     s = "${s}  tempo serve --mcp  serve enabled tools as MCP tools over stdio\n"
     s = "${s}  tempo pkg add <name> <source> [version]  add a dependency to tempo.pkg\n"
     s = "${s}  tempo pkg fetch      check package dependencies and the lock\n"
@@ -180,6 +191,69 @@ pub fn parse_args(args: Vec<str>) -> Result<Command, str> {
             return .Ok(Command.ToolCall { name: args[2u64].clone(), input: args[3u64].clone() })
         }
         return .Err("unknown tool command '${sub}'; use list, show, test, bench, schema, register, activate, call")
+    }
+    if cmd == "workflow" {
+        if args.len() < 2u64 {
+            return .Err("usage: tempo workflow list|show <name>")
+        }
+        let sub = args[1u64].clone()
+        if sub == "list" {
+            if args.len() != 2u64 {
+                return .Err("'workflow list' takes no arguments")
+            }
+            return .Ok(Command.WorkflowList)
+        }
+        if sub == "show" {
+            if args.len() != 3u64 {
+                return .Err("usage: tempo workflow show <name>")
+            }
+            return .Ok(Command.WorkflowShow { name: args[2u64].clone() })
+        }
+        return .Err("unknown workflow command '${sub}'; use list or show")
+    }
+    if cmd == "memory" {
+        if args.len() < 2u64 {
+            return .Err("usage: tempo memory list|show <namespace>")
+        }
+        let sub = args[1u64].clone()
+        if sub == "list" {
+            if args.len() != 2u64 {
+                return .Err("'memory list' takes no arguments")
+            }
+            return .Ok(Command.MemoryList)
+        }
+        if sub == "show" {
+            if args.len() != 3u64 {
+                return .Err("usage: tempo memory show <namespace>")
+            }
+            return .Ok(Command.MemoryShow { ns: args[2u64].clone() })
+        }
+        return .Err("unknown memory command '${sub}'; use list or show")
+    }
+    if cmd == "agent" {
+        if args.len() < 2u64 {
+            return .Err("usage: tempo agent list|show <name>")
+        }
+        let sub = args[1u64].clone()
+        if sub == "list" {
+            if args.len() != 2u64 {
+                return .Err("'agent list' takes no arguments")
+            }
+            return .Ok(Command.AgentList)
+        }
+        if sub == "show" {
+            if args.len() != 3u64 {
+                return .Err("usage: tempo agent show <name>")
+            }
+            return .Ok(Command.AgentShow { name: args[2u64].clone() })
+        }
+        return .Err("unknown agent command '${sub}'; use list or show")
+    }
+    if cmd == "m5-bench" {
+        if args.len() != 1u64 {
+            return .Err("'m5-bench' takes no arguments")
+        }
+        return .Ok(Command.M5Bench)
     }
     if cmd == "serve" {
         if args.len() == 2u64 && args[1u64] == "--mcp" {
@@ -960,6 +1034,13 @@ pub fn run_cli() -> u8 needs {  std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.S
             .ToolCall { name, input } => emit(cmd_m4_tool_call(name, input)),
             .ServeMcp => emit(cmd_m4_serve_mcp()),
             .M4Worker { path, dir, tool } => emit(cmd_m4_worker(path, dir, tool)),
+            .WorkflowList => emit(cmd_m5_workflow_list()),
+            .WorkflowShow { name } => emit(cmd_m5_workflow_show(name)),
+            .MemoryList => emit(cmd_m5_memory_list()),
+            .MemoryShow { ns } => emit(cmd_m5_memory_show(ns)),
+            .AgentList => emit(cmd_m5_agent_list()),
+            .AgentShow { name } => emit(cmd_m5_agent_show(name)),
+            .M5Bench => emit(cmd_m5_bench()),
             .PkgAdd { name, source, version } => emit(cmd_pkg_add(".".clone(), name, source, version)),
             .PkgFetch => emit(cmd_pkg_fetch(".".clone())),
             .PkgLock => emit(cmd_pkg_lock(".".clone())),

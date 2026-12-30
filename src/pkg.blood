@@ -223,6 +223,9 @@ pub fn pkg_parse_manifest_inner(src: str) -> PkgManifest fails { Raised } {
     }
     let st = prog.stmts[0u64].clone()
     match st {
+        .Step { name, line, col, .. } => {
+            fail pkg_err("tempo.pkg must hold a Package { ... } record, not step '${name}'", line, col)
+        },
         .ExprStmt { expr, line, col } => {
             match expr.clone() {
                 .RecordLit { name, fields, line: rl, col: rc } => {

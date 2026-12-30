@@ -221,7 +221,7 @@ end to end. A stage 1 proof already runs on Blood's VM engine (`proof/`).
 | Compiler | proof lexer/parser/evaluator (`proof/`) | M1 grammar, checker, evaluator (`src/`); M2 rows/generics/modules/packages/tools; bytecode M3 |
 | Parallel engine | proof `parallel`/`all`/`race`/`timeout`/`sequence` | full scheduler M3 |
 | Native tool system | spec `docs/07-tools.md`, sample `docs/samples/tool.tempo` | M2 (declared), M4 (registry/workers/MCP) done |
-| Agent primitives | spec `docs/08-agents.md`, sample `docs/samples/agent.tempo` | M5 |
+| Agent primitives | spec `docs/08-agents.md`, sample `docs/samples/agent.tempo` | M5 done (subset, see M5 status) |
 | Memory subsystem | spec `docs/09-memory.md`, sample `docs/samples/memory.tempo` | M3 (kv/file), M4 (table field queries + path/prefix config), M5 (session/migrations) |
 | Security model | `docs/10-security.md` | enforcement M3, hardening M7 |
 | Stdlib | spec `docs/11-runtime.md` §11.6 | M1 onward |
@@ -351,8 +351,9 @@ and the native build:
 - **MCP**: `tempo serve --mcp` handles `initialize`,
   `notifications/initialized`, `ping`, `tools/list`, `tools/call` over
   stdin/stdout JSON-RPC 2.0, listing active registry tools with name,
-  description, version, fingerprint, and `inputSchema`. It reads lines until
-  EOF then writes responses; interactive streaming is not implemented.
+  description, version, fingerprint, and `inputSchema`. M4 read lines until
+  EOF then wrote responses; M5 makes it answer each request immediately (see
+  M5 status below).
 - **Memory gaps fixed**: `kind table` supports field-keyed `get` (maybe<V>),
   `put(value, ttl:)`, `put_if_absent`, `remove`, `find(field: value, limit:)`,
   `list(limit:, after:)`, `count`, `keys`; values are stored as JSON and
@@ -382,12 +383,97 @@ and the native build:
   14,937,164 (~14.9 ms); persistent is 1.83x faster than fresh (ratio
   `worker_reuse_ratio_x100=183`). Three runs gave 6.8-8.3 ms persistent vs
   12.4-14.9 ms fresh; host load shifts absolute numbers.
-- **Not done / not tested**: Windows and macOS native builds; interactive or
-  streaming MCP and MCP methods beyond the five above; MCP conformance beyond
+- **Not done / not tested**: Windows and macOS native builds; MCP methods
+  beyond the five above (live streaming was added in M5) and MCP conformance beyond
   the tested handshake/list/call; dependency fetch tested only with GitHub
   tags/network; the tool worker queue polls files (not a socket); persistent
   workers are detached and reaped only by cleanup/zombie check; no comparison
   numbers against other runtimes.
+
+### M5 status (2026-12-30)
+
+M5 workflows, agents, and durable memory that runs on `blood check`, the Blood
+VM engine (pure unit tests and tree-walk fallback), and the native build
+(Linux):
+
+- **Workflow steps and journal** (`src/m5.blood`, `src/m5_eval.blood`,
+  `src/eval_run.blood`, `src/m5_disk.blood`): `step <name> { ... }` in a
+  `workflow` is committed to `<state_dir>/journal-<run>.txt` (`start`, `step
+  <name> committed`, `done`). `tempo run` reloads the journal and skips
+  committed steps, so a killed run resumes from the last committed step
+  without repeating it. `tempo workflow list` and `tempo workflow show <name>`
+  read the real journal state (`running`/`interrupted`/`done`). State dir:
+  `TEMPO_STATE_DIR`, else `TEMPO_MEMORY_DIR`, else `/tmp/tempo-m3-memory`; run
+  id: `TEMPO_WORKFLOW_RUN` (default `default`).
+- **Agents** (`src/m5.blood`, `src/m5_eval.blood`, `src/m5_disk.blood`):
+  `agent Name { task ...; fn ... }` declarations; `Name.start(name:, steps:)`
+  returns a handle and records the instance; `status()` and `stop()` implement
+  the lifecycle (`running`/`stopped`, plus pure-state-machine `created`,
+  `draining`, `failed`); task calls execute synchronously, return a `Task`
+  record, charge the instance step budget, and stop the instance with
+  `Err(Limit(... budget exhausted ...))` when the budget runs out; one agent's
+  task can call another's (delegation); `send(msg)` and `receive(duration)`
+  use FIFO file-backed mailboxes (`mailbox-<inst>.txt`) with timeout `none`;
+  `mailbox_post`/`mailbox_take` operate on the same queues; `ctx_set`/
+  `ctx_get` share task context (`context-<run>.txt`); `gather` waits for all
+  tasks and propagates errors, `first_ok` returns the first success. State is
+  written under `Fs.with_lock` on `.state.lock`. `tempo agent list` and `tempo
+  agent show <name>` read `agents.txt` and the mailbox.
+- **Durable memory** (`src/memory_lang.blood`): file backend locking
+  (`.memory.lock`); `version N` and `migrate A -> B { add|set field = literal
+  | remove field }` forward, recorded migrations (`.meta` version sidecar,
+  `.migrations` log); `put_if_version(value, version: int) -> Outcome<unit,
+  Failure>` with `version_of(key)` and clear `Conflict(stale write: key '...'
+  expected version N)` on stale writes; stored schema newer than declared
+  fails `Conflict(...)`; run-scoped session memory (`session_<run>_<ns>`);
+  `remember`/`forget` aliases; `E_MIGRATE` validation. `tempo memory list` and
+  `tempo memory show <namespace>` read the real file backend.
+- **M4 MCP gap fixed** (`src/m4_disk.blood`): `tempo serve --mcp` now buffers
+  partial stdin and answers each newline-terminated JSON-RPC line immediately
+  instead of waiting for EOF. The change was small. A native test starts the
+  server, writes two `ping` lines, and reads both replies before closing stdin;
+  EOF still exits 0.
+- **Runnable example** (`examples/m5/`): a coordinator workflow starts two
+  worker agents in parallel (`parallel(limit: 2)`), worker-1 sends worker-2 a
+  mailbox message, both write table memory (`put_if_version`/`version_of`) and
+  session memory, then the workflow checks a budget-stopped agent, a stale
+  write error, and a policy denial. Demo command on native:
+  `TEMPO_STATE_DIR=/tmp/m5-state TEMPO_MEMORY_DIR=/tmp/m5-mem tempo run
+  examples/m5`. A native test starts the workflow, kills the process after the
+  first committed step, runs again, and proves the committed step body does
+  not run twice and the workflow reaches `done`.
+- **Tests** (`src/m5_tests.blood` 13 unit tests, `src/m5_real_tests.blood` 5
+  native tests): lifecycle state transitions, mailbox ordering and timeout,
+  budget stop, checkpoint/resume after forced kill, migrations and newer-schema
+  conflict, optimistic concurrency stale write, policy denial, inspect
+  commands, live MCP, bench. Failure tests exist for every new diagnostic code:
+  `E_AGENT`, `E_WORKFLOW`, `E_MIGRATE`. Full VM run: 155 executed, 155 passed,
+  0 failed, 19 native-only refused (174 picked). Full native run: 117
+  executed, 117 passed, 0 failed, 57 VM-fiber tests refused (174 picked).
+  `-k "m5 unit"` 13/13 on VM; `-k "m5 real"` 5/5 native.
+- **Benchmarks** (`tempo m5-bench`, code commit
+  `8fa69b7de656b999e200a371e1640f32be5be4a4`, Linux x86_64, AMD Ryzen 7
+  3800X, 2 vCPUs, 3.8 GiB RAM, Blood 0.0.26, three runs on a shared VM):
+
+  | Metric | Measured | Method |
+  | --- | --- | --- |
+  | Agent start + await cycle | 14.3–20.5 ms/instance | real host ops: start, task/budget use, status, stop with file lock |
+  | `gather` + `first_ok` over 100 tasks | 0.46–0.65 ms/op | in-process aggregation of 100 completed Task records |
+  | Mailbox send + receive | 6.0–9.5 ms/msg; 105–166 msg/s | file-backed FIFO send then blocking receive |
+  | File memory put / get | put 1.97–10.57 ms, get 2.48–5.46 ms | real file backend with lock |
+  | In-memory backend put / get | put 16–21 µs, get 17–22 µs | in-memory engine backend |
+
+  Absolute values vary with host load; the commit above is the code commit
+  that produced them.
+- **Not done / not tested**: Windows and macOS native builds (Linux only
+  here); VM-engine runs of real effects (VM uses the stub host / tree-walk
+  fallback, so files, locks, workers, and live MCP need the native build) except
+  pure unit tests; `kv`, `sqlite`, `remote` memory backends; model providers;
+  agent drain, wall-clock budget, cancellation, and `ask`; agent `fn` helpers
+  are not callable unqualified from task bodies (call top-level helpers);
+  migration literals are JSON text; the shared VM's parallel test run showed
+  one flaky failure once (a re-run and the full run passed 117/117) in an
+  existing real test.
 
 ## 13.3 Risks and mitigations
 

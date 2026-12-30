@@ -69,7 +69,7 @@ test "parser: accepts memory declarations, rejects later declarations and bad sy
     codes = "${codes}${ec_code("print(\"abc)\n")},"
     codes = "${codes}${ec_code("fn f( {\n")},"
     codes = "${codes}${ec_code("let x = \n")}"
-    let expected = "E_UNSUPPORTED,ok,ok,E_UNSUPPORTED,E_UNSUPPORTED,E_LEX,E_LEX,E_PARSE,E_PARSE"
+    let expected = "ok,ok,ok,E_UNSUPPORTED,E_UNSUPPORTED,E_LEX,E_LEX,E_PARSE,E_PARSE"
     match parse("memory m\n    kind kv of int keyed by text\n") {
         .Ok(prog) => assert prog.mems.len() == 1u64,
         .Err(_) => assert false,

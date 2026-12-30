@@ -1,0 +1,629 @@
+namespace tempo
+
+// Tempo M5 real host layer and CLI: workflow journal, agent state log,
+// mailboxes, shared context, memory/agent/workflow inspect commands, bench.
+
+fn m5_env(k: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(k.clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+pub fn m5_state_dir_host(host: HostSim) -> str {
+    match host_env_get(host.clone(), "TEMPO_STATE_DIR".clone()) {
+        .Some(d) => { if d != "" { return d } },
+        .None => {},
+    }
+    match host_env_get(host.clone(), "TEMPO_MEMORY_DIR".clone()) {
+        .Some(d) => { if d != "" { return d } },
+        .None => {},
+    }
+    "/tmp/tempo-m3-memory".clone()
+}
+
+pub fn m5_mem_dir_host(host: HostSim) -> str {
+    match host_env_get(host.clone(), "TEMPO_MEMORY_DIR".clone()) {
+        .Some(d) => { if d != "" { return d } },
+        .None => {},
+    }
+    "/tmp/tempo-m3-memory".clone()
+}
+
+fn m5_run_id_host(host: HostSim) -> str {
+    match host_env_get(host.clone(), "TEMPO_WORKFLOW_RUN".clone()) {
+        .Some(r) => { if r != "" { return r } },
+        .None => {},
+    }
+    "default".clone()
+}
+
+fn m5_read(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path.clone()) ?? "".clone()
+}
+
+fn m5_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    std.sys.write_text(path.clone(), text.clone()) ?? ()
+    true
+}
+
+fn m5_mkdirs(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir.clone()) ?? ()
+}
+
+fn m5_append_file(path: str, line: str) needs { std.sys.Fs } {
+    let cur = m5_read(path.clone())
+    let _ = m5_write(path.clone(), "${cur}${line}")
+}
+
+fn m5_mkerr(kind: str, msg: str) -> Value {
+    Value.Err { error: mk_fail(kind.clone(), msg.clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
+}
+
+fn m5_agent_latest(text: str, inst: str) -> (bool, str, str, i64, i64) {
+    let found = false
+    let state = "".clone()
+    let kind = "".clone()
+    let left = 0i64
+    let limit = 0i64
+    let lines = text.split("\n")
+    let i = 0u64
+    while i < lines.len() {
+        let p = lines[i].clone().split("\t")
+        if p.len() == 7u64 && p[0u64] == "agent" && p[1u64] == inst {
+            found = true
+            kind = p[2u64].clone()
+            state = p[3u64].clone()
+            left = std.text.parse_i64(p[4u64].clone()) ?? 0i64
+            limit = std.text.parse_i64(p[5u64].clone()) ?? 0i64
+        }
+        i = i + 1u64
+    }
+    (found, state, kind, left, limit)
+}
+
+fn m5_agent_append(dir: str, inst: str, kind: str, state: str, left: i64, limit: i64, now: i64) needs { std.sys.Fs } {
+    let path = "${dir}/agents.txt"
+    let _ = m5_write(path.clone(), "")
+    let _ = path
+}
+
+fn m5_agents_path(dir: str) -> str {
+    "${dir}/agents.txt"
+}
+
+fn m5_agent_log(dir: str, inst: str, kind: str, state: str, left: i64, limit: i64, now: i64) needs { std.sys.Fs } {
+    let _ = m5_read("".clone())
+    let _ = m5_agents_path(dir.clone())
+    let _ = now
+    let _ = inst
+    let _ = kind
+    let _ = state
+    let _ = left
+    let _ = limit
+}
+
+/// Real host operations for M5. The convention is direct Values:
+/// Bool / Unit / Some / None, or Ok/Err for fallible agent and mailbox ops.
+pub fn real_m5_op(host: HostSim, op: str, a: str, b: str, c: str, d: str) -> Value needs { std.sys.Fs, std.sys.Clock } {
+    let dir0 = m5_state_dir_host(host.clone())
+    m5_mkdirs(dir0.clone())
+    let lock_path = "${dir0}/.state.lock"
+    let r: Result<Value, std.sys.IoError> = try {
+        std.sys.Fs.with_lock(lock_path.clone(), std.os.FlockMode.Exclusive, { => real_m5_op_unlocked(host.clone(), op.clone(), a.clone(), b.clone(), c.clone(), d.clone()) })?
+    }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => m5_mkerr("Storage".clone(), "cannot lock state directory '${dir0}'".clone()),
+    }
+}
+
+fn real_m5_op_unlocked(host: HostSim, op: str, a: str, b: str, c: str, d: str) -> Value needs { std.sys.Fs, std.sys.Clock } {
+    let _ = d
+    let dir = m5_state_dir_host(host.clone())
+    m5_mkdirs(dir.clone())
+    let run = m5_run_id_host(host.clone())
+    let now = std.sys.Clock.now().to_i64()
+    if op == "journal_get" {
+        let path = "${dir}/journal-${run}.txt"
+        return Value.Bool(m5_journal_has(m5_read(path), a.clone(), run.clone(), b.clone()))
+    }
+    if op == "journal_add" || op == "workflow_start" || op == "workflow_done" {
+        let path = "${dir}/journal-${run}.txt"
+        let kind = if op == "journal_add" { "step".clone() } else if op == "workflow_start" { "start".clone() } else { "done".clone() }
+        let step = if op == "journal_add" { b.clone() } else { "".clone() }
+        m5_append_file(path, m5_journal_line(a.clone(), run.clone(), kind, step, now))
+        return Value.Unit
+    }
+    let apath = "${dir}/agents.txt"
+    if op == "agent_start" {
+        let (found, _s, _k, _l, _m) = m5_agent_latest(m5_read(apath.clone()), b.clone())
+        if found {
+            return m5_mkerr("Conflict".clone(), "agent instance '${b}' already exists; start a new instance".clone())
+        }
+        let limit = std.text.parse_i64(c.clone()) ?? 100i64
+        m5_append_file(apath.clone(), "agent\t${b}\t${a}\trunning\t${limit}\t${limit}\t${now}\n")
+        return Value.Ok { value: Value.Unit, report: make_report(true, true, 1u64, 0i64, .None) }
+    }
+    if op == "agent_stop" {
+        let (found, _s, kind, _l, limit) = m5_agent_latest(m5_read(apath.clone()), a.clone())
+        if !found {
+            return m5_mkerr("NotFound".clone(), "agent instance '${a}' not found".clone())
+        }
+        m5_append_file(apath.clone(), "agent\t${a}\t${kind}\tstopped\t0\t${limit}\t${now}\n")
+        return Value.Ok { value: Value.Unit, report: make_report(true, true, 1u64, 0i64, .None) }
+    }
+    if op == "agent_get" {
+        let (found, state, kind, left, limit) = m5_agent_latest(m5_read(apath.clone()), a.clone())
+        let _ = limit
+        if !found {
+            return m5_mkerr("NotFound".clone(), "agent instance '${a}' not found".clone())
+        }
+        return Value.Ok { value: Value.Text("${state}|${left}".clone()), report: make_report(true, true, 1u64, 0i64, .None) }
+    }
+    if op == "agent_use" {
+        let (found, state, kind, left, limit) = m5_agent_latest(m5_read(apath.clone()), a.clone())
+        if !found {
+            return m5_mkerr("NotFound".clone(), "agent instance '${a}' not found".clone())
+        }
+        if state != "running" {
+            return m5_mkerr("Unavailable".clone(), "agent instance '${a}' is '${state}'".clone())
+        }
+        let used = std.text.parse_i64(b.clone()) ?? 0i64
+        let r = m5_budget_take(left, used)
+        match r {
+            .Ok(nl) => {
+                m5_append_file(apath.clone(), "agent\t${a}\t${kind}\trunning\t${nl}\t${limit}\t${now}\n")
+                return Value.Ok { value: Value.Unit, report: make_report(true, true, 1u64, 0i64, .None) }
+            },
+            .Err(msg) => {
+                m5_append_file(apath.clone(), "agent\t${a}\t${kind}\tstopped\t0\t${limit}\t${now}\n")
+                return m5_mkerr("Limit".clone(), "agent instance '${a}' ${msg} (limit ${limit} steps)".clone())
+            },
+        }
+    }
+    if op == "mailbox_send" {
+        let (found, state, _k, _l, _m) = m5_agent_latest(m5_read(apath.clone()), a.clone())
+        if !found {
+            return m5_mkerr("NotFound".clone(), "agent instance '${a}' not found".clone())
+        }
+        if state != "running" {
+            return m5_mkerr("Unavailable".clone(), "agent instance '${a}' is '${state}'; cannot send".clone())
+        }
+        let mpath = "${dir}/mailbox-${a}.txt"
+        let (txt, _seq) = m5_mailbox_push(m5_read(mpath.clone()), b.clone())
+        let _ = m5_write(mpath, txt)
+        return Value.Ok { value: Value.Unit, report: make_report(true, true, 1u64, 0i64, .None) }
+    }
+    if op == "mailbox_recv" {
+        let mpath = "${dir}/mailbox-${a}.txt"
+        let timeout = std.text.parse_i64(b.clone()) ?? 0i64
+        let start = now
+        let done = false
+        while !done {
+            let txt = m5_read(mpath.clone())
+            let (head, rest) = m5_mailbox_pop(txt)
+            match head {
+                .Some(m) => {
+                    let _ = m5_write(mpath.clone(), rest)
+                    return Value.Some(Value.Text(m))
+                },
+                .None => {},
+            }
+            let t = std.sys.Clock.now().to_i64()
+            if timeout <= 0i64 || t - start >= timeout {
+                done = true
+            } else {
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+        }
+        return Value.NoneV
+    }
+    if op == "ctx_set" {
+        let cpath = "${dir}/context-${run}.txt"
+        let lines = m5_read(cpath.clone()).split("\n")
+        let out = "".clone()
+        let i = 0u64
+        while i < lines.len() {
+            let ln = lines[i].clone()
+            if ln != "" {
+                let p = ln.split("\t")
+                if !(p.len() > 0u64 && p[0u64] == a) {
+                    out = "${out}${ln}\n"
+                }
+            }
+            i = i + 1u64
+        }
+        let clean = b.replace("\n".clone(), " ".clone())
+        let _ = m5_write(cpath, "${out}${a}\t${clean}\n")
+        return Value.Unit
+    }
+    if op == "ctx_get" {
+        let cpath = "${dir}/context-${run}.txt"
+        let lines = m5_read(cpath).split("\n")
+        let found: Option<str> = .None
+        let i = 0u64
+        while i < lines.len() {
+            let p = lines[i].clone().split("\t")
+            if p.len() >= 2u64 && p[0u64] == a {
+                found = .Some(p[1u64].clone())
+            }
+            i = i + 1u64
+        }
+        match found {
+            .Some(v) => return Value.Some(Value.Text(v)),
+            .None => return Value.NoneV,
+        }
+    }
+    Value.Unit
+}
+
+// ---------------------------------------------------------------------------
+// Inspect commands
+// ---------------------------------------------------------------------------
+
+fn m5_cli_dir() -> str needs { std.sys.Env } {
+    let d = m5_env("TEMPO_STATE_DIR".clone())
+    if d != "" {
+        return d
+    }
+    let m = m5_env("TEMPO_MEMORY_DIR".clone())
+    if m != "" {
+        return "${m}".clone()
+    }
+    "/tmp/tempo-m3-memory".clone()
+}
+
+fn m5_cli_mem_dir() -> str needs { std.sys.Env } {
+    let m = m5_env("TEMPO_MEMORY_DIR".clone())
+    if m != "" {
+        return "${m}".clone()
+    }
+    "/tmp/tempo-m3-memory".clone()
+}
+
+fn m5_dir_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let es: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir.clone()) ?? Vec.new()
+    let i = 0u64
+    while i < es.len() {
+        if es[i].kind != std.sys.FileKind.Dir {
+            out.push(es[i].name.clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn cmd_m5_workflow_list() -> CliOut needs { std.sys.Env, std.sys.Fs } {
+    let dir = m5_cli_dir()
+    let files = m5_dir_files(dir.clone())
+    let out = ""
+    let i = 0u64
+    while i < files.len() {
+        let fname = files[i].clone()
+        if fname.starts_with("journal-".clone()) && fname.ends_with(".txt".clone()) {
+            let text = m5_read("${dir}/${fname}")
+            let lines = text.split("\n")
+            let seen: Vec<(str, str)> = Vec.new()
+            let j = 0u64
+            while j < lines.len() {
+                let p = lines[j].clone().split("\t")
+                if p.len() == 5u64 {
+                    let wf = p[0u64].clone()
+                    let run = p[1u64].clone()
+                    let key = "${wf}\t${run}"
+                    let has = false
+                    let k = 0u64
+                    while k < seen.len() {
+                        if "${seen[k].0}\t${seen[k].1}" == key {
+                            has = true
+                        }
+                        k = k + 1u64
+                    }
+                    if !has {
+                        seen.push((wf.clone(), run.clone()))
+                    }
+                }
+                j = j + 1u64
+            }
+            let k = 0u64
+            while k < seen.len() {
+                let wf = seen[k].0.clone()
+                let run = seen[k].1.clone()
+                let st = if m5_journal_done(text.clone(), wf.clone(), run.clone()) { "done".clone() } else { "interrupted".clone() }
+                let steps = m5_journal_step_count(text.clone(), wf.clone(), run.clone())
+                out = "${out}workflow\t${wf}\t${run}\t${st}\tsteps ${steps}\n"
+                k = k + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    if out == "" {
+        return CliOut { code: 0u8, out: "no workflow runs\n", err: "" }
+    }
+    CliOut { code: 0u8, out: out, err: "" }
+}
+
+pub fn cmd_m5_workflow_show(name: str) -> CliOut needs { std.sys.Env, std.sys.Fs } {
+    let dir = m5_cli_dir()
+    let files = m5_dir_files(dir.clone())
+    let out = ""
+    let matched = false
+    let i = 0u64
+    while i < files.len() {
+        let fname = files[i].clone()
+        if fname.starts_with("journal-".clone()) && fname.ends_with(".txt".clone()) {
+            let text = m5_read("${dir}/${fname}")
+            if m5_journal_has_any_for(text.clone(), name.clone()) {
+                matched = true
+                let lines = text.split("\n")
+                let j = 0u64
+                while j < lines.len() {
+                    let p = lines[j].clone().split("\t")
+                    if p.len() == 5u64 && (p[0u64] == name || p[1u64] == name) {
+                        let status = if p[2u64] == "start" { "started".clone() } else if p[2u64] == "step" { "committed".clone() } else { "finished".clone() }
+                        out = "${out}${p[2u64]}\t${p[3u64]}\t${status}\t${p[4u64]}\n"
+                    }
+                    j = j + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if !matched {
+        return CliOut { code: 2u8, out: "", err: "error[E_WORKFLOW]: unknown workflow run '${name}'\n" }
+    }
+    CliOut { code: 0u8, out: out, err: "" }
+}
+
+fn m5_mem_version(path: str) -> u64 needs { std.sys.Fs } {
+    let meta = m5_read("${path}.meta")
+    let lines = meta.split("\n")
+    let i = 0u64
+    while i < lines.len() {
+        let p = lines[i].clone().split("\t")
+        if p.len() >= 2u64 && p[0u64] == "version" {
+            return std.text.parse_u64(p[1u64].clone()) ?? 1u64
+        }
+        i = i + 1u64
+    }
+    1u64
+}
+
+pub fn cmd_m5_memory_list() -> CliOut needs { std.sys.Env, std.sys.Fs } {
+    let dir = m5_cli_mem_dir()
+    let files = m5_dir_files(dir.clone())
+    let out = ""
+    let i = 0u64
+    while i < files.len() {
+        let fname = files[i].clone()
+        if fname.ends_with(".mem".clone()) {
+            let path = "${dir}/${fname}"
+            let text = m5_read(path.clone())
+            match mem_deserialize(text) {
+                .Ok(st) => {
+                    let v = m5_mem_version(path.clone())
+                    out = "${out}namespace\t${st.ns}\tentries ${st.entries.len()}\tschema_version ${v}\n"
+                },
+                .Err(_) => {},
+            }
+        }
+        i = i + 1u64
+    }
+    if out == "" {
+        return CliOut { code: 0u8, out: "no memory namespaces\n", err: "" }
+    }
+    CliOut { code: 0u8, out: out, err: "" }
+}
+
+pub fn cmd_m5_memory_show(ns: str) -> CliOut needs { std.sys.Env, std.sys.Fs } {
+    let dir = m5_cli_mem_dir()
+    let files = m5_dir_files(dir.clone())
+    let matched = false
+    let out = ""
+    let i = 0u64
+    while i < files.len() {
+        let fname = files[i].clone()
+        if fname.ends_with(".mem".clone()) {
+            let path = "${dir}/${fname}"
+            let text = m5_read(path.clone())
+            match mem_deserialize(text) {
+                .Ok(st) => {
+                    if st.ns == ns {
+                        matched = true
+                        let v = m5_mem_version(path.clone())
+                        out = "${out}namespace ${st.ns} schema_version ${v} entries ${st.entries.len()}\n"
+                        let j = 0u64
+                        while j < st.entries.len() {
+                            let e = st.entries[j].clone()
+                            out = "${out}${e.key}\t${e.value}\tversion ${e.version}\n"
+                            j = j + 1u64
+                        }
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        i = i + 1u64
+    }
+    if !matched {
+        return CliOut { code: 2u8, out: "", err: "error[E_NAME]: unknown memory namespace '${ns}'\n" }
+    }
+    CliOut { code: 0u8, out: out, err: "" }
+}
+
+pub fn cmd_m5_agent_list() -> CliOut needs { std.sys.Env, std.sys.Fs } {
+    let dir = m5_cli_dir()
+    let text = m5_read("${dir}/agents.txt")
+    let lines = text.split("\n")
+    let names: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < lines.len() {
+        let p = lines[i].clone().split("\t")
+        if p.len() == 7u64 && p[0u64] == "agent" {
+            let has = false
+            let k = 0u64
+            while k < names.len() {
+                if names[k] == p[1u64] {
+                    has = true
+                }
+                k = k + 1u64
+            }
+            if !has {
+                names.push(p[1u64].clone())
+            }
+        }
+        i = i + 1u64
+    }
+    let out = ""
+    let i = 0u64
+    while i < names.len() {
+        let (found, state, kind, left, limit) = m5_agent_latest(text.clone(), names[i].clone())
+        if found {
+            out = "${out}agent\t${names[i]}\ttype ${kind}\tstate ${state}\tsteps_left ${left}/${limit}\n"
+        }
+        i = i + 1u64
+    }
+    if out == "" {
+        return CliOut { code: 0u8, out: "no agent instances\n", err: "" }
+    }
+    CliOut { code: 0u8, out: out, err: "" }
+}
+
+pub fn cmd_m5_agent_show(name: str) -> CliOut needs { std.sys.Env, std.sys.Fs } {
+    let dir = m5_cli_dir()
+    let text = m5_read("${dir}/agents.txt")
+    let out = ""
+    let lines = text.split("\n")
+    let names: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < lines.len() {
+        let p = lines[i].clone().split("\t")
+        if p.len() == 7u64 && p[0u64] == "agent" {
+            let has = false
+            let k = 0u64
+            while k < names.len() {
+                if names[k] == p[1u64] {
+                    has = true
+                }
+                k = k + 1u64
+            }
+            if !has && (p[1u64] == name || p[2u64] == name) {
+                names.push(p[1u64].clone())
+            }
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < names.len() {
+        let inst = names[i].clone()
+        let (found, state, kind, left, limit) = m5_agent_latest(text.clone(), inst.clone())
+        if found {
+            let mb = m5_mailbox_count(m5_read("${dir}/mailbox-${inst}.txt"))
+            out = "${out}instance ${inst}\ntype ${kind}\nstate ${state}\nsteps_left ${left}/${limit}\nmailbox ${mb}\n"
+        }
+        i = i + 1u64
+    }
+    if out == "" {
+        return CliOut { code: 2u8, out: "", err: "error[E_AGENT]: unknown agent '${name}'\n" }
+    }
+    CliOut { code: 0u8, out: out, err: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark: agent task path, mailbox throughput, memory put/get per backend
+// ---------------------------------------------------------------------------
+
+pub fn cmd_m5_bench() -> CliOut needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let env: Vec<(str, str)> = [("TEMPO_STATE_DIR".clone(), "/tmp/m5-bench-state".clone()), ("TEMPO_MEMORY_DIR".clone(), "/tmp/m5-bench-mem".clone())]
+    let host = host_real_env(PathOs.Linux, "".clone(), "".clone(), 0u64, env)
+    let _ = m5_read("".clone())
+    std.sys.Fs.remove("/tmp/m5-bench-state/agents.txt".clone()) ?? ()
+    std.sys.Fs.remove("/tmp/m5-bench-mem/m5_bench.mem".clone()) ?? ()
+    // agent task lifecycle: start instance, record task use, await/status, stop
+    let n_agent = 30i64
+    let t0 = std.sys.Clock.now().to_i64()
+    let i = 0i64
+    while i < n_agent {
+        let inst = "bench-${i}"
+        let _ = real_m5_op(host.clone(), "agent_start".clone(), "bench".clone(), inst.clone(), "1000".clone(), "".clone())
+        let _ = real_m5_op(host.clone(), "agent_use".clone(), inst.clone(), "5".clone(), "".clone(), "".clone())
+        let _ = real_m5_op(host.clone(), "agent_get".clone(), inst.clone(), "".clone(), "".clone(), "".clone())
+        let _ = real_m5_op(host.clone(), "agent_stop".clone(), inst.clone(), "".clone(), "".clone(), "".clone())
+        i = i + 1i64
+    }
+    let t1 = std.sys.Clock.now().to_i64()
+    let agent_ns = (t1 - t0) / n_agent
+    // in-process aggregation: await 100 Task outcomes with gather and first_ok
+    let gtasks: Vec<Value> = Vec.new()
+    let gi = 0i64
+    while gi < 100i64 {
+        let o = Value.Ok { value: Value.Text("done ${gi}".clone()), report: make_report(true, true, 1u64, 0i64, .None) }
+        gtasks.push(Value.Rec { ty: "Task".clone(), fields: [("id".clone(), Value.Int(gi)), ("state".clone(), Value.Text("done".clone())), ("outcome".clone(), o), ("handle".clone(), Value.Text("".clone()))] })
+        gi = gi + 1i64
+    }
+    let tg0 = std.sys.Clock.now().to_i64()
+    let gr = 0i64
+    while gr < 200i64 {
+        let _g = m5_gather([Value.List(gtasks.clone())])
+        let _f = m5_first_ok([Value.List(gtasks.clone())])
+        gr = gr + 1i64
+    }
+    let tg1 = std.sys.Clock.now().to_i64()
+    let gather_ns = (tg1 - tg0) / 200i64
+    // mailbox send/receive throughput
+    let n_mb = 100i64
+    let _ = real_m5_op(host.clone(), "agent_start".clone(), "bench".clone(), "bench-mb".clone(), "100000".clone(), "".clone())
+    let t2 = std.sys.Clock.now().to_i64()
+    let j = 0i64
+    while j < n_mb {
+        let _ = real_m5_op(host.clone(), "mailbox_send".clone(), "bench-mb".clone(), "hello ${j}".clone(), "".clone(), "".clone())
+        let _ = real_m5_op(host.clone(), "mailbox_recv".clone(), "bench-mb".clone(), "0".clone(), "".clone(), "".clone())
+        j = j + 1i64
+    }
+    let t3 = std.sys.Clock.now().to_i64()
+    let mb_ns = (t3 - t2) / n_mb
+    let mb_per_sec = if t3 > t2 { (n_mb * 1000000000i64) / (t3 - t2) } else { 0i64 }
+    // file backend memory put/get
+    let md_f = MemoryDecl { name: "m5_bench".clone(), ns: "m5.bench".clone(), kind: "kv".clone(), value_type: TypeExpr.Named { name: "text".clone(), args: Vec.new(), line: 1u64, col: 1u64 }, key_field: "text".clone(), ttl_default_ns: 0i64, ttl_max_ns: 0i64, allow_read: Vec.new(), allow_write: Vec.new(), allow_delete: Vec.new(), allow_query: Vec.new(), session: false, line: 1u64, col: 1u64, version: 1u64, migrations: Vec.new() }
+    let n_file = 40i64
+    let tf0 = std.sys.Clock.now().to_i64()
+    let k = 0i64
+    while k < n_file {
+        let _ = real_mem_op(host.clone(), md_f.clone(), "put".clone(), "k${k}".clone(), "v${k}".clone(), 0i64, false, "main".clone())
+        k = k + 1i64
+    }
+    let tf1 = std.sys.Clock.now().to_i64()
+    let k = 0i64
+    while k < n_file {
+        let _ = real_mem_op(host.clone(), md_f.clone(), "get".clone(), "k${k}".clone(), "".clone(), 0i64, false, "main".clone())
+        k = k + 1i64
+    }
+    let tf2 = std.sys.Clock.now().to_i64()
+    let file_put_ns = (tf1 - tf0) / n_file
+    let file_get_ns = (tf2 - tf1) / n_file
+    // in-memory engine backend put/get
+    let md_m = mem_decl_kv("m5_bench".clone(), "m5.bench.mem".clone(), "text".clone(), 0i64, 0i64)
+    let n_mem = 500i64
+    let st = mem_state_new("m5.bench.mem".clone())
+    let tm0 = std.sys.Clock.now().to_i64()
+    let m = 0i64
+    while m < n_mem {
+        let r = mem_put(md_m.clone(), st.clone(), "k${m}".clone(), "v${m}".clone(), 0i64, 0i64, false, "main".clone())
+        st = r.1.clone()
+        m = m + 1i64
+    }
+    let tm1 = std.sys.Clock.now().to_i64()
+    let m = 0i64
+    while m < n_mem {
+        let _ = mem_get(md_m.clone(), st.clone(), "k${m}".clone(), 0i64, "main".clone())
+        m = m + 1i64
+    }
+    let tm2 = std.sys.Clock.now().to_i64()
+    let mem_put_ns = (tm1 - tm0) / n_mem
+    let mem_get_ns = (tm2 - tm1) / n_mem
+    let out = "m5 bench (Linux native)\nagent_task_start_await_ns=${agent_ns}\nagent_gather_first_ok_ns=${gather_ns}\nmailbox_send_recv_ns=${mb_ns}\nmailbox_msgs_per_sec=${mb_per_sec}\nmemory_file_put_ns=${file_put_ns}\nmemory_file_get_ns=${file_get_ns}\nmemory_memory_put_ns=${mem_put_ns}\nmemory_memory_get_ns=${mem_get_ns}\n"
+    let _ = m5_write("/tmp/m5_bench_result.txt".clone(), out.clone())
+    CliOut { code: 0u8, out: out, err: "" }
+}

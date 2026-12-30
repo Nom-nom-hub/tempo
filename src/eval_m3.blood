@@ -238,7 +238,7 @@ pub fn host_sim_workflow() -> HostSim {
 }
 
 pub fn run_program_host(program: Program, grants: Vec<str>, host: HostSim) -> RunReport needs { std.tasks.Tasks, HostOps } {
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), host: host.clone() }
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), wf: "".clone(), host: host.clone() }
     let env = Env { vars: Vec.new() }
     let i = 0u64
     while i < program.consts.len() {

@@ -4,20 +4,18 @@ A scripting language engineered for AI agents: native primitives for parallel
 work, tools, agent coordination, persistent memory, verified results, and
 capability-scoped system access. Implemented in [Blood](https://github.com/anomalyco/blood).
 
-Status: **M4 tool system and on-disk registry** on top of **M3 runtime engine, scheduler, capabilities, workers (model), memory (model), and reports**, **M2 types, modules, packages, and tools as declarations**, and **M1 grammar/checker/evaluator**. The Blood
-package in `src/` contains the M1 grammar/checker/evaluator plus the M2
-static checker, module linker, package manifest/lock, tool JSON Schema,
-declared-state registry, and the `tempo` CLI (`run`, `check`, `test`, `tool
-schema`, `pkg add/fetch/lock`, `version`, `help`). M0 research, specs, the
-proof slice, and the original syntax samples are still in `docs/` and
-`proof/`.
+Status: **M5 workflows, agents, and durable memory** on top of **M4 tool system and on-disk registry**, **M3 runtime engine, scheduler, capabilities, workers (model), memory (model), and reports**, **M2 types, modules, packages, and tools as declarations**, and **M1 grammar/checker/evaluator**. The Blood package in `src/` contains the grammar, checker, evaluator,
+modules, packages, tools registry and pipeline, workflow journal, agents,
+durable memory (table/session, migrations, optimistic concurrency), MCP
+server, and the `tempo` CLI. M0 research, specs, the proof slice, and the
+original syntax samples are still in `docs/` and `proof/`.
 
 ## Layout
 
 | Path | What it is |
 | --- | --- |
 | `src/` | Blood package `tempo`: lexer, parser, checker, evaluator, modules, packages, tools, CLI, tests |
-| `examples/` | Five runnable M1 programs (`tool`, `parallel`, `agent`, `memory`, `verify`) and `package/` (M2 package) |
+| `examples/` | Five runnable M1 programs (`tool`, `parallel`, `agent`, `memory`, `verify`), `package/` (M2), `toolpkg/` and `tooluser/` (M4), `m5/` (M5 workflow + agents + durable memory) |
 | `tests/` | Fixtures for checker accept/reject cases, packages, and tool schema snapshots |
 | `docs/` | 13 spec documents (grammar, semantics, types, parallel, tools, agents, memory, security, runtime, platform, roadmap) |
 | `docs/samples/` | The five original stage 1 syntax samples, unchanged (target design for M2+) |
@@ -31,18 +29,20 @@ Requires Blood 0.0.26 or newer (`blood --version`).
 ```sh
 cd src
 blood check                  # type, ownership, effect, and service checks
-blood test --engine vm       # 93 tests, deterministic scheduler, virtual time
+blood test --engine vm       # 155 executed, 155 passed, 19 native-only refused
+blood test --engine native   # with Clang 16+: 117 executed, 117 passed, 57 VM-fiber refused
 ```
 
 The VM test run needs no Clang. It covers the lexer, parser errors, checker
-accept/reject cases (including M2 generics, constraints, rows, grants,
-parallel DAGs, and reference checks), evaluator semantics, tool contracts,
-`verified` reports, `parallel`/`all`/`race`/`timeout`/`sequence` with virtual
-time, modules and package linking, manifest and lock integrity, tool JSON
-Schema snapshots, the declared-state registry, tool tests with stub
-capabilities, the test runner, the CLI pure functions, the M2 package
-commands, and all five M1 examples (checked, run, and compared with their
-documented output).
+accept/reject cases, evaluator semantics, tool contracts, `verified` reports,
+`parallel`/`all`/`race`/`timeout`/`sequence` with virtual time, modules and
+package linking, manifest and lock integrity, tool JSON Schema snapshots,
+the declared-state registry and pipeline, tool tests with stub capabilities,
+the test runner, CLI pure functions, packages, M4 tools/MCP builders, M5
+workflow/agent/mailbox/memory unit tests, and all five M1 examples (checked,
+run, and compared with their documented output). The native run adds real
+files, locks, workers, workflow kill/resume, durable memory migrations and
+concurrency, inspect commands, and live MCP streaming.
 
 ### Run the CLI
 
@@ -69,6 +69,12 @@ CLI verbs:
 | `tempo check <file|dir>` | Parse and type-check a file or package |
 | `tempo test <file|dir>` | Run `test` blocks in a file, a directory of `*.tempo` files, or a package |
 | `tempo tool schema <file|dir> <tool>` | Print the JSON Schema for a tool declaration |
+| `tempo tool register|list|show|activate|call|test|bench|schema` | M4 registry, pipeline, test, benchmark, and schema commands |
+| `tempo serve --mcp` | MCP JSON-RPC 2.0 server on stdin/stdout, answering per line (live streaming since M5) |
+| `tempo workflow list` / `tempo workflow show <name>` | Inspect workflow journal runs and committed steps |
+| `tempo memory list` / `tempo memory show <namespace>` | Inspect real durable memory namespaces, entries, and versions |
+| `tempo agent list` / `tempo agent show <name>` | Inspect agent instances, state, budgets, and mailbox depth |
+| `tempo m5-bench` | Run the M5 benchmarks (native build) |
 | `tempo pkg add <name> <source> [version]` | Add a dependency to `tempo.pkg` and refresh `tempo.lock` for path dependencies |
 | `tempo pkg fetch` | Check package dependencies and verify `tempo.lock` |
 | `tempo pkg lock` | Write `tempo.lock` for the package in the current directory |
@@ -83,9 +89,8 @@ Exit codes: 0 success, 1 unhandled failure or failing test, 2 usage, parse, or
 check error. Diagnostics are plain text:
 `path:line:col: error[CODE]: message`.
 
-> Native build/run was not checked in this sandbox: Clang 16+ is not
-> installed. `blood check` and `blood test --engine vm` pass; the native
-> `tempo.main` entry compiles under `blood check` only.
+Native build and tests were run on Linux x86_64 (Blood 0.0.26, Clang 16+)
+for M3–M5. Windows and macOS native builds were not tested here.
 
 ### M2 package quickstart
 
@@ -123,6 +128,7 @@ Each file states its exact output in its header; `blood test --engine vm` in
 | `examples/memory.tempo` | M1 form of the owner directory: `map`, durations, TTL expiry | stored keys, live owner, expired entry `none`, keys after `delete` |
 | `examples/verify.tempo` | `verified` block, `.report.verified`/`.failed_step`, refused tool call | `merged: true`, `verified: true`, `refused: err(PreconditionFailed)`, `refused verified: false` |
 | `examples/package/` | M2 package: multi-file modules, path dependency, lock, declared tool with JSON Schema, grants, tool tests with stub capabilities | `42 USD`, `true`, `2 passed, 0 failed, 2 total` |
+| `examples/m5/` | M5 coordinator workflow: two agent instances in parallel, mailbox message, table + session memory writes, budget stop, stale write, policy denial | `gather`/`first_ok` lines, session memory confirmations, budget `Limit` error, `Conflict(stale write: ...)`, `result: ok(coordinator finished m5)` |
 
 `examples/agent.tempo`, `examples/memory.tempo`, and `examples/verify.tempo`
 are written in M1 form: agent declarations, memory declarations, and `revise`
@@ -253,8 +259,9 @@ See `docs/13-roadmap.md` M3 status and
   `.tempo/pkg-cache/`. See `examples/toolpkg/` and `examples/tooluser/`.
 - **MCP.** `tempo serve --mcp` reads JSON-RPC 2.0 lines on stdin and answers
   `initialize`, `notifications/initialized`, `ping`, `tools/list`, and
-  `tools/call` for active registry tools. It answers after stdin closes (it is
-  not yet streaming/interactive); only these methods are implemented.
+  `tools/call` for active registry tools. M4 answered after stdin closed; M5
+  makes it answer each request as it arrives (live streaming); only these
+  methods are implemented.
 - **Memory gaps fixed.** `kind table` supports `get`, `put`, `remove`,
   `put_if_absent`, `find(field: value, limit:)`, `list(limit:, after:)`,
   `count`, and `keys` using the typed record key. The file backend path and
@@ -276,6 +283,50 @@ persistent worker call 8,122,681 (~8.1 ms), fresh worker call 14,937,164
 (~14.9 ms), persistent/fresh ratio 1.83x faster. Numbers vary with host load.
 See `docs/13-roadmap.md` M4 status. Not tested: Windows/macOS native builds,
 interactive MCP, non-GitHub dependency hosts.
+
+## What M5 adds
+
+- **Workflow journal and resume.** `step <name> { ... }` in a `workflow`
+  commits to `<state_dir>/journal-<run>.txt`. A killed run resumes on the
+  next `tempo run` from the last committed step and does not repeat committed
+  steps. `tempo workflow list` and `tempo workflow show <name>` read it.
+- **Agents.** `agent` declarations with `task`/`fn` members; instances via
+  `start(name:, steps:)`, `status()`, `stop()`; synchronous task calls that
+  return `Task` records and can delegate to another agent; FIFO file-backed
+  mailboxes (`send`, `receive(duration)`, `mailbox_post`, `mailbox_take`);
+  shared context (`ctx_set`, `ctx_get`); step budget that stops the instance
+  with `Err(Limit(... budget exhausted ...))`; `gather` and `first_ok`
+  aggregation. `tempo agent list` and `tempo agent show <name>` read state.
+- **Durable memory.** Table and session memory on the locked file backend;
+  `version N` and forward recorded `migrate A -> B { add|set ... = literal |
+  remove ... }` (`E_MIGRATE` checks, `.meta`/`.migrations` sidecars);
+  `put_if_version(value, version: int) -> Outcome<unit, Failure>` with
+  `version_of(key)` refusing stale writes with `Conflict(stale write: key
+  '...' expected version N)`; newer stored schema refused with `Conflict`;
+  session namespace `session_<run>_<ns>`; `tempo memory list` and `tempo
+  memory show <namespace>` read the real state.
+- **Live MCP.** `tempo serve --mcp` now answers each newline-terminated
+  request immediately instead of buffering until stdin closes.
+- **Example and tests.** `examples/m5/` runs the full coordinator scenario
+  (two parallel workers, mailbox message, table + session writes, budget stop,
+  stale write, policy denial). `src/m5_tests.blood` has 13 unit tests and
+  `src/m5_real_tests.blood` has 5 native tests (including forced kill and
+  resume, migrations, optimistic concurrency, inspect, live MCP). New
+  diagnostic codes `E_AGENT`, `E_WORKFLOW`, `E_MIGRATE`. Full runs: VM 155
+  executed, 155 passed, 0 failed, 19 refused; native 117 executed, 117 passed,
+  0 failed, 57 refused; `-k "m5 unit"` 13/13; `-k "m5 real"` 5/5.
+- **Benchmarks** (`tempo m5-bench`, code commit
+  `8fa69b7de656b999e200a371e1640f32be5be4a4`, Linux x86_64, AMD Ryzen 7
+  3800X, 2 vCPUs, Blood 0.0.26, three runs): agent start+await cycle
+  14.3–20.5 ms/instance; `gather` + `first_ok` over 100 tasks 0.46–0.65 ms;
+  mailbox 6.0–9.5 ms/message (105–166 msg/s); file memory put 1.97–10.57 ms,
+  get 2.48–5.46 ms; in-memory memory put 16–21 µs, get 17–22 µs. Method and
+  table are in `docs/13-roadmap.md` M5 status.
+- **Limits.** No Windows/macOS native test here; VM engine keeps a stub host
+  (real effects need native); `kv`/`sqlite`/`remote` memory backends, model
+  providers, agent drain/cancel/wall budgets, and migration value types beyond
+  JSON text literals are not implemented yet. Details: `docs/08-agents.md`
+  §8.9, `docs/09-memory.md` §9.7, `docs/11-runtime.md` M5 notes.
 
 ## What M1 covers
 
@@ -351,8 +402,11 @@ engine. See `proof/README.md` for what it covers.
 - **M0 (done):** research, specs, samples, proof slice.
 - **M1 (done):** walking skeleton: grammar, type checker, evaluator, `tempo run/check/test`.
 - **M2 (done):** types, generics, rows/grants, modules, packages, declared tools and schema, benchmarks.
-- **M3:** native runtime: parallel scheduler, budgets, cancellation, isolation.
-- **M4:** tools and registry. **M5:** agents. **M6:** memory. **M7:** security hardening. **M8:** evolution and benchmarks.
+- **M3 (done):** native runtime: parallel scheduler, budgets, cancellation, isolation.
+- **M4 (done):** tools, registry, tool pipeline, MCP endpoint.
+- **M5 (done):** workflows with journal/resume, agents, durable memory (session, table migrations, optimistic concurrency), inspect commands, live MCP.
+- **M6 (next):** tool evolution (`revise`), verification polish, optional models.
+- **M7:** security hardening and cross-platform 0.1 release. **M8:** evolution and benchmarks.
 
 Each milestone ends in a working language you can run; details and exit
 criteria are in `docs/13-roadmap.md`.

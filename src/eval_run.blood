@@ -148,6 +148,10 @@ priv fn ret_kind(d: FnDecl) -> str {
 
 pub fn call_fn(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     let ev = ev_narrow(ev, d.clone())
+    if d.kind == "workflow" {
+        ev.wf = d.name.clone()
+        let _ = HostOps.m5_op(ev.host.clone(), "workflow_start".clone(), d.name.clone(), "".clone(), "".clone(), "".clone())
+    }
     let env = bind_fn_env(ev.clone(), d.clone(), arg_names, arg_vals, line, col)?
     let rk = ret_kind(d.clone())
     let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
@@ -218,6 +222,9 @@ pub fn call_fn(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Val
             fail Throw { value: mk_fail("Unverified", "", false), line: line, col: col, out: acc.out.clone() }
         }
         i = i + 1u64
+    }
+    if d.kind == "workflow" {
+        let _ = HostOps.m5_op(ev.host.clone(), "workflow_done".clone(), d.name.clone(), "".clone(), "".clone(), "".clone())
     }
     acc.val = body_val
     acc
@@ -647,6 +654,9 @@ pub fn ev_refs_stmts(stmts: Vec<Stmt>, bound: Vec<str>) -> Vec<str> {
             }
             .Break { .. } => {}
             .Continue { .. } => {}
+            .Step { body, .. } => {
+                ev_union_refs(mut out, ev_refs_stmts(body, cur.clone()))
+            },
             .ExprStmt { expr, .. } => {
                 ev_union_refs(mut out, ev_refs_expr(expr, cur.clone()))
             }
@@ -1177,7 +1187,7 @@ pub struct RunReport {
 }
 
 pub fn run_program(program: Program) -> RunReport needs { std.tasks.Tasks, HostOps } {
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), mems: program.mems.clone(), host: host_sim_new(PathOs.Linux) }
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), mems: program.mems.clone(), wf: "".clone(), host: host_sim_new(PathOs.Linux) }
     let env = Env { vars: Vec.new() }
     let i = 0u64
     while i < program.consts.len() {
@@ -1258,7 +1268,7 @@ pub struct TestReport {
 }
 
 pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks, HostOps } {
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), mems: program.mems.clone(), host: host_sim_new(PathOs.Linux) }
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), mems: program.mems.clone(), wf: "".clone(), host: host_sim_new(PathOs.Linux) }
     let env = Env { vars: Vec.new() }
     let i = 0u64
     while i < program.consts.len() {

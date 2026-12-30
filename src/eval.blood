@@ -53,6 +53,7 @@ pub struct Ev {
     pub grants: Vec<str>
     pub uses: Vec<str>
     pub mems: Vec<MemoryDecl>
+    pub wf: str
     pub host: HostSim
 }
 

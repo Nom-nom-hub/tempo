@@ -361,3 +361,52 @@ deadline exit.
 - **New diagnostics.** `E_CAP`, `E_RAISE`, `E_CONSTRAINT`, `E_OUTCOME`,
   `E_REF`, `E_DAG` (checker); `E_MODULE` (module linking); `E_PKG`, `E_LOCK`
   (manifest and lock); `E_TOOL` (schemas and registry).
+
+## 4.15 M5 implementation notes
+
+- **Workflow steps and journal.** On the native host every `step <name> { ... }`
+  in a `workflow` is recorded in `<state_dir>/journal-<run>.txt`
+  (`TEMPO_STATE_DIR`, else `TEMPO_MEMORY_DIR`, else `/tmp/tempo-m3-memory`;
+  run from `TEMPO_WORKFLOW_RUN`, default `default`) as `start`, `step <name>
+  committed`, and `done`. On a new run, a step already marked committed is
+  skipped and its body is not evaluated again; a step interrupted before the
+  commit marker runs again. `tempo workflow list` and `tempo workflow show
+  <name>` print the journal state. On the VM engine the tree-walk evaluator
+  uses a stub host, so journaling has no persistent effect there (`--vm` runs
+  pure logic only).
+- **Agents.** `Agent.start` creates state `running` with a step budget
+  (`steps` defaults to 0 = unlimited), records the instance, and returns a
+  handle. Calling a task runs its body synchronously, returns a completed
+  `Task` record, charges the instance budget by the steps used, and stops the
+  instance with outcome `Err(Limit(... budget exhausted ...))` when the budget
+  is exceeded. `stop()` marks the instance `stopped`; `status()` returns the
+  state record. Instances, messages, task context, and workflow journals are
+  stored under `<state_dir>` as `agents.txt`, `mailbox-<inst>.txt`,
+  `context-<run>.txt`, and `journal-<run>.txt`. Task context notes are shared
+  across instances via `ctx_set`/`ctx_get`. `gather` waits for all tasks and
+  returns a list of outcomes in order, propagating an `Err` arm; `first_ok`
+  returns the first `Ok` outcome (or the last `Err`). There is no drain,
+  wall-clock budget, model call, or cancellation API for agent tasks in M5;
+  stopping an instance does not drain running tasks, and a stopped instance
+  cannot be restarted (start a new one).
+- **Mailbox.** `send` appends to a FIFO file queue (`mailbox-<inst>.txt`);
+  sending to a stopped or unknown instance fails `Unavailable`. `receive(d)`
+  polls for up to duration `d` and returns `none` on timeout. The builtins
+  `mailbox_post` and `mailbox_take` operate on the same queues.
+- **Durable memory.** Table and kv memory use the file backend (locked with
+  `Fs.with_lock` on `.memory.lock`); `put_if_version(value, version: int) ->
+  Outcome<unit, Failure>` succeeds only when the stored version equals
+  `version` and increments it, otherwise returns `Err(Conflict(stale write:
+  key '<key>' expected version N))` without changing data. `version_of(key) ->
+  int` returns the stored version (0 when absent). Schema `version N` is kept
+  in `<path>.meta`; `migrate A -> B` records applied versions in
+  `<path>.migrations` and rewrites stored values forward only. A stored
+  version newer than the declared version fails with `Err(Conflict(memory
+  '<ns>': stored schema version N is newer than declared M))`. Migrations are
+  validated at check time with `E_MIGRATE`. Session memory is namespaced per
+  run (`session_<run>_<ns>`) and is otherwise stored in the same backend.
+  Access policies are enforced on every memory operation against the caller
+  identity (`main` for top-level/workflow code).
+- **Static diagnostics.** `E_AGENT` covers unknown agents, invalid agent
+  calls, and task/member errors; `E_WORKFLOW` covers invalid step and
+  workflow constructs; `E_MIGRATE` covers migration chain errors.

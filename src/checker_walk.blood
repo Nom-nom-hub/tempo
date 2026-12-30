@@ -264,6 +264,25 @@ pub fn check_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, callee: E
             }
             match base.clone() {
                 .Ident { name: bn, line: bl, col: bc } => {
+                    let ag: Option<FnDecl> = .None
+                    let agi = 0u64
+                    while agi < ctx.fns.len() {
+                        let fd = ctx.fns[agi].clone()
+                        if fd.kind == "agent" && fd.name == bn {
+                            ag = .Some(fd)
+                        }
+                        agi = agi + 1u64
+                    }
+                    match ag {
+                        .Some(_) => {
+                            let _atys = check_args(mut s, ctx.clone(), fr.clone(), mut reqs, args)?;
+                            if name == "start" {
+                                return Ty.Any
+                            }
+                            fail cerr("E_AGENT", "agent '${bn}' has no static method '${name}'", line, col)
+                        },
+                        .None => {},
+                    }
                     if !name_known(ctx.clone(), s.clone(), bn.clone()) {
                         if bn != "memory" {
                             match mem_decl_by_name(ctx.mems.clone(), bn.clone()) {

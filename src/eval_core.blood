@@ -310,10 +310,20 @@ pub fn eval_call(ev: Ev, mut env: Env, callee: Expr, args: Vec<Arg>, line: u64, 
                             acc
                         },
                         .None => {
-                            let me = eval_method(ev, mut env, base, name, av.vals, line, col)?
-                            let acc = Evaluated { val: me.val, out: av.out.clone(), steps: av.steps + me.steps, flow: .None }
-                            merge_out(mut acc, me.out)
-                            acc
+                            let m5r = m5_try_call(ev.clone(), env.clone(), base.clone(), name.clone(), av.names.clone(), av.vals.clone(), line, col)?
+                            match m5r {
+                                .Some(me) => {
+                                    let acc = Evaluated { val: me.val, out: av.out.clone(), steps: av.steps + me.steps, flow: .None }
+                                    merge_out(mut acc, me.out)
+                                    acc
+                                },
+                                .None => {
+                                    let me = eval_method(ev, mut env, base, name, av.vals, line, col)?
+                                    let acc = Evaluated { val: me.val, out: av.out.clone(), steps: av.steps + me.steps, flow: .None }
+                                    merge_out(mut acc, me.out)
+                                    acc
+                                },
+                            }
                         },
                     }
                 },
@@ -332,6 +342,8 @@ pub fn eval_call(ev: Ev, mut env: Env, callee: Expr, args: Vec<Arg>, line: u64, 
             let res: Evaluated = {
                 if is_fn_val {
                     eval_m3_fn_try(ev.clone(), fv, av.names.clone(), av.vals.clone(), line, col)?
+                } else if name == "ctx_set" || name == "ctx_get" || name == "mailbox_post" || name == "mailbox_take" {
+                    m5_ctx_builtin(ev.clone(), name.clone(), av.vals.clone(), line, col)?
                 } else if is_builtin_fn_name(name.clone()) {
                     eval_builtin(name.clone(), av.vals.clone(), line, col)?
                 } else if is_error_kind(name.clone()) {
@@ -940,6 +952,10 @@ pub fn eval_stmt(ev: Ev, mut env: Env, st: Stmt) -> Evaluated needs { std.tasks.
         },
         .Break { .. } => Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .Some(Flow.Break) },
         .Continue { .. } => Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .Some(Flow.Continue) },
+        .Step { name, body, line, col } => {
+            let mut_step_env = env.clone()
+            m5_eval_step(ev, name, body, mut mut_step_env, line, col)?
+        },
         .ExprStmt { expr, .. } => eval_expr(mut env, ev, expr)?,
     }
 }

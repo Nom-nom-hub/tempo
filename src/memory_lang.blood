@@ -48,6 +48,8 @@ pub fn p_mem_decl(mut p: Parser, session: bool, line: u64, col: u64) -> MemoryDe
     let aw: Vec<str> = Vec.new()
     let ad: Vec<str> = Vec.new()
     let aq: Vec<str> = Vec.new()
+    let version = 1u64
+    let migrations: Vec<M5Migration> = Vec.new()
     let done = false
     while !done {
         let save = p.pos
@@ -99,6 +101,48 @@ pub fn p_mem_decl(mut p: Parser, session: bool, line: u64, col: u64) -> MemoryDe
             } else {
                 fail mkerr("E_PARSE", "allow expects read, write, delete or query, found '${op}'", p_line(p), p_col(p))
             }
+        } else if w == "version" {
+            p_bump(mut p)
+            let vk = p_kind(p)
+            match vk.clone() {
+                .Num(n) => {
+                    p_bump(mut p)
+                    version = n.to_u64()
+                },
+                _ => fail mkerr("E_MIGRATE", "memory version expects an integer", p_line(p), p_col(p)),
+            }
+        } else if w == "migrate" {
+            p_bump(mut p)
+            let fk = p_kind(p)
+            let from_v = match fk.clone() {
+                .Num(n) => { p_bump(mut p); n.to_u64() },
+                _ => fail mkerr("E_MIGRATE", "migrate expects a source version", p_line(p), p_col(p)),
+            }
+            let _arrow = p_expect_sym(mut p, "->")?
+            let tk = p_kind(p)
+            let to_v = match tk.clone() {
+                .Num(n) => { p_bump(mut p); n.to_u64() },
+                _ => fail mkerr("E_MIGRATE", "migrate expects a target version", p_line(p), p_col(p)),
+            }
+            let _ob = p_expect_sym(mut p, "{")?
+            let mop = p_expect_any_word(mut p)?
+            if mop != "add" && mop != "set" && mop != "remove" {
+                fail mkerr("E_MIGRATE", "migration op must be add, set, or remove", p_line(p), p_col(p))
+            }
+            let fld = p_expect_any_word(mut p)?
+            let mut_val = "".clone()
+            if mop != "remove" {
+                let _eq = p_expect_sym(mut p, "=")?
+                let ve = p_primary(mut p)?
+                match ve {
+                    .TextLit { value, .. } => { mut_val = value.clone() },
+                    .IntLit { value, .. } => { mut_val = "${value}".clone() },
+                    .DurLit { value, .. } => { mut_val = "${value}".clone() },
+                    _ => fail mkerr("E_MIGRATE", "migration value must be a text, int, or duration literal", p_line(p), p_col(p)),
+                }
+            }
+            let _cb = p_expect_sym(mut p, "}")?
+            migrations.push(M5Migration { from_version: from_v, to_version: to_v, op: mop.clone(), field: fld.clone(), value: mut_val.clone() })
         } else if w == "scope" {
             p_bump(mut p)
             let _sw = p_expect_any_word(mut p)?
@@ -113,7 +157,7 @@ pub fn p_mem_decl(mut p: Parser, session: bool, line: u64, col: u64) -> MemoryDe
     if ns == "" {
         ns = name.clone()
     }
-    MemoryDecl { name: name.clone(), ns: ns.clone(), kind: kind.clone(), value_type: vt.clone(), key_field: key_field.clone(), ttl_default_ns: ttl_default, ttl_max_ns: ttl_max, allow_read: ar.clone(), allow_write: aw.clone(), allow_delete: ad.clone(), allow_query: aq.clone(), session: session, line: line, col: col }
+    MemoryDecl { name: name.clone(), ns: ns.clone(), kind: kind.clone(), value_type: vt.clone(), key_field: key_field.clone(), ttl_default_ns: ttl_default, ttl_max_ns: ttl_max, allow_read: ar.clone(), allow_write: aw.clone(), allow_delete: ad.clone(), allow_query: aq.clone(), session: session, line: line, col: col, version: version, migrations: migrations.clone() }
 }
 
 pub fn mem_decl_by_name(mems: Vec<MemoryDecl>, name: str) -> Option<MemoryDecl> {
@@ -144,8 +188,9 @@ pub fn mem_decl_by_ns(mems: Vec<MemoryDecl>, ns: str) -> Option<MemoryDecl> {
 
 pub fn check_memory_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, md: MemoryDecl, method: str, args: Vec<Arg>, line: u64, col: u64) -> Ty fails { Raised } {
     let table = md.kind == "table"
-    let m = if method == "delete" { "remove".clone() } else { method.clone() }
-    let atom = if m == "get" || m == "put_if_absent" {
+    let m0 = if method == "delete" { "remove".clone() } else { method.clone() }
+    let m = if m0 == "remember" { "put".clone() } else if m0 == "forget" { "remove".clone() } else { m0.clone() }
+    let atom = if m == "get" || m == "put_if_absent" || m == "version_of" {
         "memory.read".clone()
     } else if m == "put" || m == "put_if_version" {
         "memory.write".clone()
@@ -202,6 +247,24 @@ pub fn check_memory_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, md
                 fail cerr("E_TYPE", "table memory '${md.name}.put_if_absent' value must be ${ty_str(vt)}", line, col)
             }
             return Ty.Outcome(Ty.Bool, Ty.Fail)
+        }
+        if m == "put_if_version" {
+            if atys.len() != 2u64 {
+                fail cerr("E_ARITY", "table memory '${md.name}.put_if_version' takes value and version", line, col)
+            }
+            if !compat(atys[0u64].ty.clone(), vt.clone()) {
+                fail cerr("E_TYPE", "table memory '${md.name}.put_if_version' value must be ${ty_str(vt)}", line, col)
+            }
+            if !compat(atys[1u64].ty.clone(), Ty.Int) {
+                fail cerr("E_TYPE", "table memory '${md.name}.put_if_version' version must be int", line, col)
+            }
+            return Ty.Outcome(Ty.Unit, Ty.Fail)
+        }
+        if m == "version_of" {
+            if atys.len() != 1u64 || !compat(atys[0u64].ty.clone(), Ty.Text) {
+                fail cerr("E_ARITY", "table memory '${md.name}.version_of' takes a text key", line, col)
+            }
+            return Ty.Int
         }
         if m == "keys" || m == "query" {
             if atys.len() > 1u64 {
@@ -279,7 +342,7 @@ pub fn check_memory_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, md
         }
         fail cerr("E_NAME", "table memory '${md.name}' has no method '${method}'", line, col)
     }
-    if method == "get" {
+    if m == "get" {
         if atys.len() != 1u64 {
             fail cerr("E_ARITY", "memory '${md.name}.get' takes 1 argument", line, col)
         }
@@ -288,7 +351,7 @@ pub fn check_memory_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, md
         }
         return Ty.Outcome(Ty.Maybe(vt), Ty.Fail)
     }
-    if method == "remove" || method == "delete" {
+    if m == "remove" {
         if atys.len() != 1u64 {
             fail cerr("E_ARITY", "memory '${md.name}.${method}' takes 1 argument", line, col)
         }
@@ -297,7 +360,7 @@ pub fn check_memory_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, md
         }
         return Ty.Outcome(Ty.Bool, Ty.Fail)
     }
-    if method == "keys" || method == "query" {
+    if m == "keys" || m == "query" {
         if atys.len() > 1u64 {
             fail cerr("E_ARITY", "memory '${md.name}.${method}' takes 0 or 1 arguments", line, col)
         }
@@ -306,7 +369,7 @@ pub fn check_memory_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, md
         }
         return Ty.Outcome(Ty.List(Ty.Text), Ty.Fail)
     }
-    if method != "put" {
+    if m != "put" {
         fail cerr("E_NAME", "memory '${md.name}' has no method '${method}'", line, col)
     }
     if atys.len() != 2u64 && atys.len() != 3u64 {
@@ -508,6 +571,21 @@ fn eval_mem_table(ev: Ev, md: MemoryDecl, m: str, arg_names: Vec<Option<str>>, a
             i = i + 1u64
         }
         Value.List(hits)
+    } else if m == "put_if_version" {
+        let row = arg_vals[0u64].clone()
+        let mut_expected = 0i64
+        if arg_vals.len() > 1u64 {
+            match arg_vals[1u64].clone() { .Int(n) => { mut_expected = n }, _ => {} }
+        }
+        let r = HostOps.mem_op(ev.host.clone(), md.clone(), "put_if_version".clone(), first_key.clone(), m4_value_json(row), mut_expected, false, "main".clone())
+        r.0
+    } else if m == "version_of" {
+        let key = if arg_vals.len() > 0u64 { mem_dec_text(arg_vals[0u64].clone()) } else { "".clone() }
+        let r = HostOps.mem_op(ev.host.clone(), md.clone(), "version".clone(), key, "".clone(), 0i64, false, "main".clone())
+        match r.0.clone() {
+            .Ok { value, .. } => value,
+            _ => Value.Int(0i64),
+        }
     } else if m == "put_if_absent" {
         let gr = HostOps.mem_op(ev.host.clone(), md.clone(), "get".clone(), first_key.clone(), "".clone(), 0i64, false, "main".clone())
         let exists = match gr.0.clone() {
@@ -529,10 +607,11 @@ fn eval_mem_table(ev: Ev, md: MemoryDecl, m: str, arg_names: Vec<Option<str>>, a
 }
 
 pub fn eval_mem_call(ev: Ev, md: MemoryDecl, method: str, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { HostOps } {
-    let m = if method == "delete" { "remove".clone() } else { method.clone() }
-    let atom = if m == "get" {
+    let m0 = if method == "delete" { "remove".clone() } else { method.clone() }
+    let m = if m0 == "remember" { "put".clone() } else if m0 == "forget" { "remove".clone() } else { m0.clone() }
+    let atom = if m == "get" || m == "version_of" {
         "memory.read".clone()
-    } else if m == "put" {
+    } else if m == "put" || m == "put_if_version" {
         "memory.write".clone()
     } else if m == "remove" {
         "memory.delete".clone()
@@ -594,7 +673,32 @@ pub fn mem_decl_to_engine(md: MemoryDecl) -> MemDecl {
     MemDecl { name: md.name.clone(), kind: "kv".clone(), ns: md.ns.clone(), value_type: "text".clone(), ttl_default_ns: md.ttl_default_ns, ttl_max_ns: md.ttl_max_ns, allow_read: md.allow_read.clone(), allow_write: md.allow_write.clone(), allow_delete: md.allow_delete.clone(), allow_query: md.allow_query.clone(), version: 1u64 }
 }
 
+fn mem_read_meta(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path.clone()) ?? "".clone()
+}
+
+fn mem_write_meta(path: str, text: str) needs { std.sys.Fs } {
+    std.sys.write_text(path.clone(), text.clone()) ?? ()
+}
+
 pub fn real_mem_op(host: HostSim, lin_md: MemoryDecl, method: str, key: str, value: str, ttl_ns: i64, has_ttl: bool, identity: str) -> Value needs { std.sys.Fs, std.sys.Clock } {
+    let mut_dir = "/tmp/tempo-m3-memory".clone()
+    match host_env_get(host.clone(), "TEMPO_MEMORY_DIR".clone()) {
+        .Some(d) => { if d != "" { mut_dir = d } },
+        .None => {},
+    }
+    std.sys.Fs.make_dir_all(mut_dir.clone()) ?? ()
+    let lock_path = "${mut_dir}/.memory.lock"
+    let r: Result<Value, std.sys.IoError> = try {
+        std.sys.Fs.with_lock(lock_path.clone(), std.os.FlockMode.Exclusive, { => real_mem_op_unlocked(host.clone(), lin_md.clone(), method.clone(), key.clone(), value.clone(), ttl_ns, has_ttl, identity.clone()) })?
+    }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => mem_outcome_err(MemError { kind: "Storage".clone(), message: "cannot lock memory directory '${mut_dir}'".clone() }),
+    }
+}
+
+fn real_mem_op_unlocked(host: HostSim, lin_md: MemoryDecl, method: str, key: str, value: str, ttl_ns: i64, has_ttl: bool, identity: str) -> Value needs { std.sys.Fs, std.sys.Clock } {
     let md0 = mem_decl_to_engine(lin_md.clone())
     let mut_dir = "/tmp/tempo-m3-memory".clone()
     let mut_pfx = "".clone()
@@ -606,9 +710,18 @@ pub fn real_mem_op(host: HostSim, lin_md: MemoryDecl, method: str, key: str, val
         .Some(p) => { if p != "" { mut_pfx = p } },
         .None => {},
     }
-    let md = if mut_pfx == "" { md0.clone() } else {
+    let run_id = match host_env_get(host.clone(), "TEMPO_WORKFLOW_RUN".clone()) {
+        .Some(r) => { if r != "" { r } else { "default".clone() } },
+        .None => "default".clone(),
+    }
+    let base_ns = if lin_md.session { "session_${run_id}_${md0.ns}".clone() } else { md0.ns.clone() }
+    let md = if mut_pfx == "" {
         let mut_m = md0.clone()
-        mut_m.ns = "${mut_pfx}.${md0.ns}"
+        mut_m.ns = base_ns.clone()
+        mut_m
+    } else {
+        let mut_m = md0.clone()
+        mut_m.ns = "${mut_pfx}.${base_ns}"
         mut_m
     }
     let dir = mut_dir.clone()
@@ -634,6 +747,58 @@ pub fn real_mem_op(host: HostSim, lin_md: MemoryDecl, method: str, key: str, val
             }
         },
         _ => st0.clone(),
+    }
+    let declared = lin_md.version
+    let meta_path = "${path}.meta"
+    let existed_r: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(path.clone())? }
+    let existed = match existed_r { .Ok(b) => b, .Err(_) => false }
+    let has_meta_r: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(meta_path.clone())? }
+    let has_meta = match has_meta_r { .Ok(b) => b, .Err(_) => false }
+    let mut_stored = declared
+    if existed && !has_meta {
+        mut_stored = 1u64
+    }
+    if has_meta {
+        let mt = mem_read_meta(meta_path.clone())
+        let ml = mt.split("\n")
+        let mi = 0u64
+        while mi < ml.len() {
+            let p = ml[mi].clone().split("\t")
+            if p.len() >= 2u64 && p[0u64] == "version" {
+                mut_stored = std.text.parse_u64(p[1u64].clone()) ?? 1u64
+            }
+            mi = mi + 1u64
+        }
+    }
+    if mut_stored < declared {
+        match m5_migration_step(mut_stored, declared, lin_md.migrations.clone()) {
+            .Err(msg) => return mem_outcome_err(MemError { kind: "Conflict".clone(), message: "memory '${md.ns}': ${msg}".clone() }),
+            .Ok(steps) => {
+                let si = 0u64
+                while si < steps.len() {
+                    let step = steps[si].clone()
+                    let moved: Vec<MemEntry> = Vec.new()
+                    let ei = 0u64
+                    while ei < st.entries.len() {
+                        let e = st.entries[ei].clone()
+                        match m5_migrate_row(e.value.clone(), step.clone()) {
+                            .Ok(v) => moved.push(MemEntry { key: e.key.clone(), value: v, version: e.version, expires_at: e.expires_at }),
+                            .Err(_) => moved.push(e.clone()),
+                        }
+                        ei = ei + 1u64
+                    }
+                    st.entries = moved.clone()
+                    mem_write_meta("${path}.migrations".clone(), "${mem_read_meta("${path}.migrations".clone())}${step.from_version}->${step.to_version}\t${step.op}\t${step.field}\trows ${moved.len()}\t${now}\n".clone())
+                    si = si + 1u64
+                }
+                mem_write_meta(path.clone(), mem_serialize(st.clone()))
+                mem_write_meta(meta_path.clone(), "version\t${declared}\n".clone())
+            },
+        }
+    } else if mut_stored > declared {
+        return mem_outcome_err(MemError { kind: "Conflict".clone(), message: "memory '${md.ns}': stored schema version ${mut_stored} is newer than declared ${declared}".clone() })
+    } else if !existed {
+        mem_write_meta(meta_path.clone(), "version\t${declared}\n".clone())
     }
     if method == "get" {
         let r = mem_get(md.clone(), st.clone(), key.clone(), now, identity.clone())
@@ -678,6 +843,28 @@ pub fn real_mem_op(host: HostSim, lin_md: MemoryDecl, method: str, key: str, val
                 mem_outcome_ok(Value.List(out))
             },
             .Err(e) => mem_outcome_err(e),
+        }
+    } else if method == "put_if_version" {
+        let expected = ttl_ns.to_u64()
+        let r = mem_put_if_version(md.clone(), st.clone(), key.clone(), value.clone(), ttl_ns.to_u64(), now, identity.clone())
+        match r.0 {
+            .Ok(true) => {
+                mem_write_meta(path.clone(), mem_serialize(r.1.clone()))
+                mem_outcome_ok(Value.Unit)
+            },
+            .Ok(false) => {
+                mem_write_meta(path.clone(), mem_serialize(r.1.clone()))
+                mem_outcome_err(MemError { kind: "Conflict".clone(), message: "stale write: key '${key}' expected version ${expected}".clone() })
+            },
+            .Err(e) => {
+                mem_write_meta(path.clone(), mem_serialize(r.1.clone()))
+                mem_outcome_err(e)
+            },
+        }
+    } else if method == "version" {
+        match mem_find_entry(mem_purge(st.clone(), now), key.clone()) {
+            .Some(e) => mem_outcome_ok(Value.Int(e.version.to_i64())),
+            .None => mem_outcome_ok(Value.Int(0i64)),
         }
     } else {
         mem_outcome_err(MemError { kind: "Usage".clone(), message: "unknown memory method '${method}'".clone() })

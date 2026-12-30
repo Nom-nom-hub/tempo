@@ -17,6 +17,7 @@ pub shareable service HostOps {
     fn now_ns(host: HostSim) -> (Value, HostSim);
     fn mem_op(host: HostSim, md: MemoryDecl, method: str, key: str, value: str, ttl_ns: i64, has_ttl: bool, identity: str) -> (Value, HostSim);
     fn tool_call(host: HostSim, grants: Vec<str>, tool: str, arg: str) -> (Value, HostSim);
+    fn m5_op(host: HostSim, op: str, a: str, b: str, c: str, d: str) -> (Value, HostSim);
 }
 
 // ---------------------------------------------------------------------------
@@ -72,6 +73,26 @@ pub layer HostOps.Sim: HostOps {
         let _ = arg
         let e = Value.Err { error: mk_fail("Unsupported".clone(), "real tool workers need HostOps.Real".clone(), false), report: make_report(false, true, 1u64, 0i64, .None) }
         (e, host.clone())
+    }
+
+    fn m5_op(host: HostSim, op: str, a: str, b: str, c: str, d: str) -> (Value, HostSim) {
+        let _ = a
+        let _ = b
+        let _ = c
+        let _ = d
+        if op == "journal_get" {
+            return (Value.Bool(false), host.clone())
+        }
+        if op == "agent_get" {
+            return (Value.Ok { value: Value.Text("running|1000000".clone()), report: make_report(true, true, 1u64, 0i64, .None) }, host.clone())
+        }
+        if op == "mailbox_recv" || op == "ctx_get" {
+            return (Value.NoneV, host.clone())
+        }
+        if op == "agent_start" || op == "agent_stop" || op == "agent_use" || op == "mailbox_send" {
+            return (Value.Ok { value: Value.Unit, report: make_report(true, true, 1u64, 0i64, .None) }, host.clone())
+        }
+        (Value.Unit, host.clone())
     }
 }
 
@@ -802,6 +823,11 @@ pub layer HostOps.Real: HostOps needs { std.sys.Fs, std.sys.Process, std.sys.Clo
         let v = real_tool_call(host.clone(), grants.clone(), tool.clone(), arg.clone())
         (v, host.clone())
     }
+
+    fn m5_op(host: HostSim, op: str, a: str, b: str, c: str, d: str) -> (Value, HostSim) {
+        let v = real_m5_op(host.clone(), op.clone(), a.clone(), b.clone(), c.clone(), d.clone())
+        (v, host.clone())
+    }
 }
 
 fn tool_outcome_err(msg: str) -> Value {
@@ -926,7 +952,7 @@ pub fn cmd_tool_worker_real(program: Program, tool: str, arg: str, grants: Vec<s
     let h0 = host_real_env(PathOs.Linux, fs_root.clone(), path.clone(), 0u64, env)
     let h = h0.clone()
     h.env.push(("TEMPO_INPROC_TOOLS".clone(), "1".clone()))
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), host: h.clone() }
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), wf: "".clone(), host: h.clone() }
     let arg_names: Vec<Option<str>> = if d.params.len() > 0u64 { [.Some(d.params[0u64].name.clone())] } else { Vec.new() }
     let arg_vals: Vec<Value> = if d.params.len() > 0u64 { [Value.Text(arg.clone())] } else { Vec.new() }
     let e = eval_tool(ev, d.clone(), arg_names, arg_vals, d.line, d.col)

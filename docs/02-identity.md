@@ -110,8 +110,9 @@ literal, vendor-flavoured), *Bloodscript* (confuses Tempo with Blood).
 ## 2.5 Developer experience
 
 - `tempo new`, `tempo run`, `tempo test`, `tempo check`, `tempo fmt` (later),
-  `tempo tool list|show|test|bench|revise`, `tempo agent list|inspect`,
-  `tempo memory list|inspect`, `tempo trace`, `tempo doctor`, `tempo cap`.
+  `tempo tool list|show|test|bench|revise`, `tempo agent list|show`,
+  `tempo memory list|show`, `tempo workflow list|show`, `tempo trace`,
+  `tempo doctor`, `tempo cap`.
 - Machine-readable output everywhere: `--json` on every verb, with diagnostics
   that carry codes, spans, and hints (agent-readable first, human-readable
   second).

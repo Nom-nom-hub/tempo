@@ -44,7 +44,8 @@ instance lifetime, `workflow` = one workflow run, including resumed runs),
   - `get(key) -> maybe<V>`
   - `put(value, ttl: ...) -> Outcome<unit, Failure>` (insert or replace by key)
   - `put_if_absent(value) -> Outcome<bool, Failure>`
-  - `put_if_version(value, version: int) -> Outcome<bool, Failure>`
+  - `put_if_version(value, version: int) -> Outcome<unit, Failure>` (M5:
+    stale version is `Err(Conflict(...))`; `version_of(key) -> int` reads it)
   - `remove(key) -> Outcome<bool, Failure>`
   - `find(field: value, limit: int = 20) -> list<V>` (equality on a declared
     field; `limit` is capped by the runtime setting)
@@ -114,7 +115,7 @@ config or `tempo run --memory-backend`):
 - The same Tempo source runs on any backend. Changing the backend never
   changes value semantics, TTL rules, or access checks.
 - Storage data is keyed by namespace and schema version. `memory inspect`
-  (`tempo memory list|get|export`) reads any local backend.
+  (`tempo memory list|show` in M5) reads any local backend.
 - Schema migrations: each memory has a `version`. On open, if the stored
   version is lower, the runtime runs declared migrations (M5) in a single
   transaction-like pass (copy-on-write snapshot, then swap). Additive
@@ -155,14 +156,48 @@ config or `tempo run --memory-backend`):
   `(field_name, value, limit)` also accepted), `list(limit: ..., after: ...) ->
   list<V>`, `count() -> int`, and `keys(prefix: ...) -> list<text>`. Field
   queries use `memory.read("namespace")`; mutations use `memory.write(...)`,
-  deletes use `memory.delete(...)`. Not implemented: `put_if_version` /
-  optimistic concurrency, `session memory` runtime methods, and migrations
-  (M5).
+  deletes use `memory.delete(...)`. `put_if_version` / optimistic concurrency,
+  session memory runtime methods, and migrations were added in M5 (below).
 - **Backend path and namespace configuration.** On native runs the real file
   backend (`real_mem_op`) reads `TEMPO_MEMORY_DIR` for the directory (default
   `/tmp/tempo-m3-memory/`) and `TEMPO_MEMORY_NS_PREFIX` for an optional
   namespace prefix; with prefix `demo` and namespace `team.owners`, the file
   is `<dir>/demo_team_owners.mem`. Environment values are read from the host
   env (CLI process env). `docs/samples/memory.tempo` checks and runs with the
-  new table methods; `examples/toolpkg` uses a capability-granted tool and
+  new table methods;   `examples/toolpkg` uses a capability-granted tool and
   `examples/tooluser` shows explicit enable+grants.
+
+## 9.7 M5 implementation notes (2026-12-30)
+
+- **Optimistic concurrency.** `put_if_version(value, version: int) ->
+  Outcome<unit, Failure>` writes only if the stored version equals `version`
+  and then stores `version + 1`. A stale version returns `Err(Conflict(stale
+  write: key '<key>' expected version N))` and leaves the stored value and
+  version unchanged. `version_of(key) -> int` returns the stored version (0
+  when the key is absent). `put` still replaces unconditionally and resets the
+  version to the declared schema version; use `put_if_version` when newer
+  data must not be overwritten.
+- **Forward migrations.** A memory declaration may carry `version N` and
+  `migrate A -> B { add field = <literal> | set field = <literal> | remove
+  field }` clauses before any other clause. At run time the declared version
+  is compared with the stored schema version in `<path>.meta` (`version\tN`).
+  Older data is migrated forward one step at a time, each applied version is
+  appended to `<path>.migrations`, and the new schema version is saved.
+  Migration values are JSON strings for table fields (use `"text"`, `"42"`,
+  etc.); `remove` deletes a field. Non-forward, duplicate, or gapped chains
+  fail check with `E_MIGRATE`. If the stored version is newer than the
+  declared version, opening the memory fails with `Err(Conflict(memory
+  '<ns>': stored schema version N is newer than declared M))` instead of
+  downgrading.
+- **Session memory.** `session memory S { ... }` declarations run on the same
+  file backend under the run-scoped namespace `session_<run>_<ns>` when
+  `TEMPO_WORKFLOW_RUN` is set (default run `default`). `remember` / `forget`
+  are accepted as aliases for `put` / `remove` on kv and session memory.
+- **Backends and locking.** Implemented backends are the in-memory engine
+  (`std.sys.MemFs`-style, used on the VM and in the memory bench) and the
+  real file backend (`real_mem_op`, path `<dir>/<ns>.mem` with `TEMPO_MEMORY_DIR`
+  and optional `TEMPO_MEMORY_NS_PREFIX`). Every file-backend mutation runs
+  under `Fs.with_lock` on `<dir>/.memory.lock`, so concurrent agents and
+  processes do not lose updates. The `kv`, `sqlite`, and `remote` backends
+  from the target design are not implemented yet; policy checks run with
+  caller identity `main` for top-level, workflow, and agent task code.

@@ -40,8 +40,9 @@ notes in section 3.5. The stage 1 proof subset (section 3.4) is kept in
   timeout to tool true type uses verified verify when while with workflow`.
 - Contextual keywords (keywords only inside their clause or declaration, usable
   as field and argument names elsewhere): `allow bench candidate current
-  default delete gate idle keep keyed kind limit max messages model namespace
-  persist promote purpose query read rollback scope version write`.
+  default delete gate idle keep keyed kind limit max messages migrate model
+  namespace persist promote purpose query read rollback scope step version
+  write`.
 
 ## 3.2 Grammar (EBNF)
 
@@ -94,11 +95,14 @@ task_decl     = "task" IDENT "(" [ params ] ")" [ "->" type ] { clause } block ;
 (* ---------- memory ---------- *)
 memory_decl   = "memory" IDENT { memory_clause } ;
 memory_clause = "kind" ( "kv" | "table" ) "of" type "keyed" "by" ( IDENT | "text" )
-                [ "version" INT ]
+              | "version" INT
+              | "migrate" INT "->" INT "{" { migrate_op } "}"
               | "namespace" STRING
               | "ttl" [ "default" | "max" ] DURATION
               | "allow" mem_op "{" IDENT { "," IDENT } "}" ;
 mem_op        = "read" | "write" | "delete" | "query" ;
+migrate_op    = ( "add" | "set" ) IDENT "=" literal
+              | "remove" IDENT ;
 session_decl  = "session" "memory" IDENT { session_clause } ;
 session_clause = "scope" ( "run" | "agent" | "workflow" )
                | "ttl" [ "idle" ] DURATION
@@ -128,7 +132,9 @@ test_decl     = "test" [ IDENT ] STRING block ;
 (* ---------- statements ---------- *)
 block         = "{" { NL | ";" | statement } "}" ;
 statement     = let_stmt | assign_stmt | return_stmt | raise_stmt | verify_stmt
-              | for_stmt | while_stmt | break_stmt | continue_stmt | expr_stmt ;
+              | for_stmt | while_stmt | break_stmt | continue_stmt | step_stmt
+              | expr_stmt ;
+step_stmt     = "step" IDENT block ;
 let_stmt      = "let" pattern [ ":" type ] "=" expr NL ;
 assign_stmt   = place ( "=" | "+=" | "-=" ) expr NL ;
 place         = IDENT { "." IDENT | "[" expr "]" } ;
@@ -347,3 +353,35 @@ M2 adds to the grammar in `src/parser*.blood`:
    `E_OUTCOME`, `E_REF`, `E_DAG`, `E_MODULE`, `E_PKG`, `E_LOCK`, and `E_TOOL`
    beside the M1 codes `E_LEX`, `E_PARSE`, `E_UNSUPPORTED`, `E_TYPE`,
    `E_NAME`, and `E_ARITY`.
+
+## 3.7 M5 implementation notes
+
+M5 adds the following syntax in `src/parser*.blood`, `src/m5.blood`, and
+`src/memory_lang.blood`:
+
+1. **Workflow steps.** `step <name> { ... }` is a statement allowed in any
+   block; inside a workflow the engine wraps the run in `<state_dir>/journal-<run>.txt`
+   (run id from `TEMPO_WORKFLOW_RUN`, default `default`). `step` and `migrate`
+   are contextual: they act as keywords only in statement/clause position and
+   remain valid field or argument names.
+2. **Agent declarations.** An `agent Name { ... }` body holds `task`
+   declarations and `fn` helpers; clauses accepted before `{` are `purpose`,
+   `uses`, `raises`, and `model none` (a string model is recorded but no model
+   provider is implemented). `messages <type>` and `model <string>` parse and
+   check but are not enforced by the mailbox, which carries `text`.
+   `Name.start(name: "x", steps: 0)` returns an agent handle and registers it
+   in `<state_dir>/agents.txt`. Task calls `inst.<task>(args)` execute the
+   task synchronously and return a completed `Task` record (fields `id`,
+   `state`, `outcome`, `handle`); the caller reads `.outcome` or passes it to
+   `gather`/`first_ok`. Helpers are parsed and checked under the mangled name
+   `<agent>.<fn>` but cannot be called unqualified from a task body in M5.
+3. **Instance methods and builtins.** `inst.status()`, `inst.stop()`,
+   `inst.send(msg)`, `inst.receive(duration)` (positional duration; the
+   name `timeout:` is a reserved keyword), `ctx_set(key, value)`,
+   `ctx_get(key)`, `mailbox_post(to, msg)`, `mailbox_take(owner, duration)`,
+   `gather(list_of_tasks)` and `first_ok(list_of_tasks)`.
+4. **Memory migrations.** `version N` and one or more
+   `migrate A -> B { add|set field = <literal> | remove field }` clauses
+   parse on `memory` declarations. Values are JSON strings for table fields;
+   `add`/`set` write the literal text, `remove` deletes the field. The
+   checker rejects non-forward chains and gaps with `E_MIGRATE`.
