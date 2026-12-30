@@ -1,0 +1,21 @@
+name: m3-apply
+on:
+  push:
+    paths: ["m3_part_ac.b64"]
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: apply
+        run: |
+          cat m3_part_aa.b64 m3_part_ab.b64 m3_part_ac.b64 | base64 -d | xz -d | tar xf - -C .
+          git apply m3.patch
+          rm -f m3_part_aa.b64 m3_part_ab.b64 m3_part_ac.b64 m3.patch .github/workflows/m3-apply.yml
+          git config user.name Teck
+          git config user.email ftwenty903@gmail.com
+          git add -A
+          git commit -m "m3: language memory, real tool workers, process-group cancel, bench test in repo"
+          git push
