@@ -1,0 +1,67 @@
+namespace tempo
+
+// M7 unit tests (VM engine): doctor helpers, capability atom mapping for
+// fs.delete, and the MCP line limit constant.
+
+test "m7 unit: doctor version parsing, formatting, and exit rule" {
+    assert doctor_version_triple("blood 0.0.26 (#9278c48e)".clone()) == (0i64, 0i64, 26i64)
+    assert doctor_version_at_least("blood 0.0.26".clone(), 0i64, 0i64, 26i64)
+    assert doctor_version_at_least("blood 0.1.0".clone(), 0i64, 0i64, 26i64)
+    assert !doctor_version_at_least("blood 0.0.25".clone(), 0i64, 0i64, 26i64)
+    assert doctor_version_at_least("Ubuntu clang version 18.1.3".clone(), 16i64, 0i64, 0i64)
+    assert !doctor_version_at_least("clang version 15.0.7".clone(), 16i64, 0i64, 0i64)
+    assert doctor_first_line("line one\nline two".clone()) == "line one"
+    let bad = DoctorCheck { name: "blood".clone(), required: true, passed: false, detail: "not found".clone(), next: "install Blood".clone() }
+    let good = DoctorCheck { name: "clang".clone(), required: true, passed: true, detail: "clang 18".clone(), next: "".clone() }
+    let optional_bad = DoctorCheck { name: "opt".clone(), required: false, passed: false, detail: "off".clone(), next: "none".clone() }
+    let bl = doctor_line(bad.clone())
+    assert bl == "[FAIL] blood: not found | next: install Blood\n"
+    let gl = doctor_line(good.clone())
+    assert gl == "[PASS] clang: clang 18\n"
+    assert !gl.contains("next:")
+    let checks: Vec<DoctorCheck> = [bad.clone(), good.clone()]
+    assert doctor_failed(checks.clone())
+    assert !doctor_failed([good.clone()])
+    assert !doctor_failed([optional_bad])
+    let rendered = doctor_render(checks.clone())
+    assert rendered.contains("[FAIL] blood:") && rendered.contains("[PASS] clang:")
+}
+
+test "m7 unit: doctor command parse and MCP line limit" {
+    match parse_args(["doctor".clone()]) {
+        .Ok(.Doctor) => assert true,
+        _ => assert false,
+    }
+    match parse_args(["doctor".clone(), "extra".clone()]) {
+        .Err(e) => assert e.contains("doctor"),
+        _ => assert false,
+    }
+    assert usage_text().contains("tempo doctor")
+    assert M4_MCP_MAX_LINE == 1048576u64
+}
+
+test "m7 unit: fs.delete requires fs.delete, not fs.write" {
+    assert check_cap_atom_of("fs".clone(), "delete".clone()) == "fs.delete"
+    let h = host_with_file(host_sim_new(PathOs.Linux), "victim.txt".clone(), "gone".clone())
+    let argv: Vec<Value> = [Value.Text("victim.txt".clone())].clone()
+    let write_grant: Vec<str> = ["fs.write(\"**\")".clone()]
+    let write_uses: Vec<str> = ["fs.write(\"**\")".clone()]
+    let denied = cap_do(write_grant.clone(), write_uses.clone(), h.clone(), "fs".clone(), "delete".clone(), argv.clone(), "main".clone(), 1u64)
+    assert !denied.allowed
+    assert denied.host.fs.len() == 1u64
+    let delete_grant: Vec<str> = ["fs.delete(\"victim.txt\")".clone()]
+    let delete_uses: Vec<str> = ["fs.delete(\"victim.txt\")".clone()]
+    let allowed = cap_do(delete_grant, delete_uses, h.clone(), "fs".clone(), "delete".clone(), argv.clone(), "main".clone(), 2u64)
+    assert allowed.allowed
+    assert allowed.host.fs.len() == 0u64
+}
+
+test "m7 unit: MCP grant defaults to empty, not the tool uses" {
+    // The host grant helper is checked through the pure capability parser:
+    // an empty grant list cannot cover clock.now.
+    let none: Vec<(str, str)> = Vec.new()
+    let needed: Vec<(str, str)> = [("clock.now".clone(), "**".clone())]
+    assert !cap_covers(none, needed.clone())
+    let granted: Vec<(str, str)> = [("clock.now".clone(), "**".clone())]
+    assert cap_covers(granted, needed)
+}

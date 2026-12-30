@@ -323,7 +323,7 @@ pub fn cmd_run_opts_real(path: str, src: str, report: bool, prefer_vm: bool, fs_
         .Ok(program) => {
             let _ = prefer_vm
             let env = std.sys.Env.vars()
-            let host = host_real_env(PathOs.Linux, fs_root.clone(), prog_path.clone(), 0u64, env)
+            let host = host_real_env(path_os_current(), fs_root.clone(), prog_path.clone(), 0u64, env)
             let t0: i64 = match HostOps.now_ns(host.clone()).0 { .Int(n) => n, _ => 0i64 }
             let rep = run_program_host(program, Vec.new(), host.clone())
             let t1: i64 = match HostOps.now_ns(host).0 { .Int(n) => n, _ => 0i64 }
@@ -356,7 +356,7 @@ pub fn cmd_run_pkg_real(pf: PkgFiles, report: bool, prefer_vm: bool, fs_root: st
         .Ok(program) => {
             let _ = prefer_vm
             let env = std.sys.Env.vars()
-            let host = host_real_env(PathOs.Linux, fs_root.clone(), prog_path.clone(), 0u64, env)
+            let host = host_real_env(path_os_current(), fs_root.clone(), prog_path.clone(), 0u64, env)
             let t0: i64 = match HostOps.now_ns(host.clone()).0 { .Int(n) => n, _ => 0i64 }
             let rep = run_program_host(program, pf.manifest.grants.clone(), host.clone())
             let t1: i64 = match HostOps.now_ns(host).0 { .Int(n) => n, _ => 0i64 }
@@ -372,7 +372,7 @@ pub fn cmd_run_pkg_task(pf: PkgFiles, task_mode: u64, fs_root: str, prog_path: s
         .Err(e) => pcmd_diag(pf.manifest.entry.clone(), e),
         .Ok(program) => {
             let env = std.sys.Env.vars()
-            let host = host_real_env(PathOs.Linux, fs_root.clone(), prog_path.clone(), task_mode, env)
+            let host = host_real_env(path_os_current(), fs_root.clone(), prog_path.clone(), task_mode, env)
             let rep = run_program_host(program, pf.manifest.grants.clone(), host)
             let out = concat_lines(rep.output.clone())
             if rep.ok {
@@ -416,7 +416,7 @@ pub fn cmd_run_task_child(path: str, src: str, task_mode: u64) -> CliOut needs {
         .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line(path.clone(), e) },
         .Ok(cp) => cp,
     }
-    let host = host_real_task(PathOs.Linux, "".clone(), path.clone(), task_mode)
+    let host = host_real_task(path_os_current(), "".clone(), path.clone(), task_mode)
     let rep = run_program_host(program, grants.clone(), host)
     let out = concat_lines(rep.output.clone())
     if rep.ok {

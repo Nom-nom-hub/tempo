@@ -268,7 +268,7 @@ pub fn cmd_m6_suite(path: str, suite: str) -> CliOut needs { std.sys.Host, std.s
     let grants = tool_d.uses.clone()
     let env_vars = std.sys.Env.vars()
     let fs_root = m4_env("TEMPO_M4_FS_ROOT".clone())
-    let h = host_real_env(PathOs.Linux, fs_root.clone(), path.clone(), 0u64, env_vars)
+    let h = host_real_env(path_os_current(), fs_root.clone(), path.clone(), 0u64, env_vars)
     let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), wf: "candidate".clone(), host: h }
     let const_env = Env { vars: Vec.new() }
     let ci = 0u64

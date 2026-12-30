@@ -1,0 +1,252 @@
+namespace tempo
+
+// M7: tempo doctor and hardening helpers. The pure formatting/version helpers
+// are unit-tested on the VM engine; cmd_doctor uses the real host.
+
+pub struct DoctorCheck {
+    pub name: str
+    pub required: bool
+    pub passed: bool
+    pub detail: str
+    pub next: str
+}
+
+pub fn doctor_line(c: DoctorCheck) -> str {
+    let status = if c.passed { "PASS".clone() } else { "FAIL".clone() }
+    let base = "[${status}] ${c.name}: ${c.detail}"
+    if c.passed {
+        return "${base}\n".clone()
+    }
+    "${base} | next: ${c.next}\n".clone()
+}
+
+pub fn doctor_render(checks: Vec<DoctorCheck>) -> str {
+    let out = ""
+    let i = 0u64
+    while i < checks.len() {
+        out = "${out}${doctor_line(checks[i].clone())}"
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn doctor_failed(checks: Vec<DoctorCheck>) -> bool {
+    let i = 0u64
+    while i < checks.len() {
+        let c = checks[i].clone()
+        if c.required && !c.passed {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Find the first `X.Y.Z` run of digits and dots in command version text.
+pub fn doctor_version_triple(text: str) -> (i64, i64, i64) {
+    let start = 0u64
+    let found = false
+    let i = 0u64
+    while i < text.len() && !found {
+        let b = text.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            start = i
+            found = true
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return (0i64, 0i64, 0i64)
+    }
+    let end = start
+    let scanning = true
+    while end < text.len() && scanning {
+        let b = text.byte(end)
+        if (b >= 48u8 && b <= 57u8) || b == 46u8 {
+            end = end + 1u64
+        } else {
+            scanning = false
+        }
+    }
+    let raw = text[start..end].clone()
+    let parts = raw.split(".")
+    let major = if parts.len() > 0u64 { std.text.parse_i64(parts[0u64].clone()) ?? 0i64 } else { 0i64 }
+    let minor = if parts.len() > 1u64 { std.text.parse_i64(parts[1u64].clone()) ?? 0i64 } else { 0i64 }
+    let patch = if parts.len() > 2u64 { std.text.parse_i64(parts[2u64].clone()) ?? 0i64 } else { 0i64 }
+    (major, minor, patch)
+}
+
+pub fn doctor_version_at_least(text: str, wmaj: i64, wmin: i64, wpat: i64) -> bool {
+    let t = doctor_version_triple(text.clone())
+    if t.0 != wmaj {
+        return t.0 > wmaj
+    }
+    if t.1 != wmin {
+        return t.1 > wmin
+    }
+    t.2 >= wpat
+}
+
+pub fn doctor_first_line(text: str) -> str {
+    let lines = text.split("\n")
+    if lines.len() == 0u64 {
+        return "".clone()
+    }
+    lines[0u64].trim().clone()
+}
+
+fn m7_env(key: str) -> str needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let i = 0u64
+    let out = "".clone()
+    while i < vars.len() {
+        let kv = vars[i].clone()
+        if kv.0 == key {
+            out = kv.1.clone()
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn m7_run(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Host } {
+    let cmd: std.sys.Command = std.sys.command(program.clone())
+    let i = 0u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+        i = i + 1u64
+    }
+    let r: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+    match r {
+        .Ok(o) => .Some(o.stdout.clone()),
+        .Err(_) => .None,
+    }
+}
+
+fn m7_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(path.clone())? }
+    match r {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+fn m7_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r: Option<str> = try std.sys.Fs.read_text(path.clone())
+    r
+}
+
+fn m7_doctor_blood() -> DoctorCheck needs { std.sys.Host } {
+    let next = "install Blood 0.0.26 or newer and put blood on PATH".clone()
+    match m7_run("blood".clone(), ["--version".clone()]) {
+        .Some(out) => {
+            let line = doctor_first_line(out.clone())
+            if doctor_version_at_least(out, 0i64, 0i64, 26i64) {
+                return DoctorCheck { name: "blood".clone(), required: true, passed: true, detail: line, next: next }
+            }
+            return DoctorCheck { name: "blood".clone(), required: true, passed: false, detail: "found '${line}', need 0.0.26 or newer".clone(), next: next }
+        },
+        .None => DoctorCheck { name: "blood".clone(), required: true, passed: false, detail: "blood command not found".clone(), next: next },
+    }
+}
+
+fn m7_doctor_clang() -> DoctorCheck needs { std.sys.Host, std.sys.Env } {
+    let next = "install Clang 16+ and put clang on PATH or set BLOOD_CC".clone()
+    let cc = m7_env("BLOOD_CC".clone())
+    let prog = if cc == "" { "clang".clone() } else { cc.clone() }
+    match m7_run(prog.clone(), ["--version".clone()]) {
+        .Some(out) => {
+            let line = doctor_first_line(out.clone())
+            if doctor_version_at_least(out, 16i64, 0i64, 0i64) {
+                return DoctorCheck { name: "clang".clone(), required: true, passed: true, detail: "${prog}: ${line}", next: next }
+            }
+            return DoctorCheck { name: "clang".clone(), required: true, passed: false, detail: "${prog}: '${line}' is older than 16".clone(), next: next }
+        },
+        .None => DoctorCheck { name: "clang".clone(), required: true, passed: false, detail: "'${prog}' not found".clone(), next: next },
+    }
+}
+
+fn m7_doctor_native() -> DoctorCheck needs { std.sys.Fs } {
+    let next = "run tempo doctor from the repository root (src/package.blood is the build entry)".clone()
+    if m7_file_exists("src/package.blood".clone()) {
+        return DoctorCheck { name: "native".clone(), required: true, passed: true, detail: "build path ok: src/package.blood, entry tempo.main".clone(), next: next }
+    }
+    if m7_file_exists("package.blood".clone()) {
+        return DoctorCheck { name: "native".clone(), required: true, passed: true, detail: "build path ok: package.blood (src dir), entry tempo.main".clone(), next: next }
+    }
+    DoctorCheck { name: "native".clone(), required: true, passed: false, detail: "src/package.blood not found in this directory".clone(), next: next }
+}
+
+fn m7_doctor_registry() -> DoctorCheck needs { std.sys.Host } {
+    let next = "move the corrupt registry file aside and register tools again".clone()
+    let path = m4_registry_file()
+    match m7_read_opt(path.clone()) {
+        .None => DoctorCheck { name: "registry".clone(), required: true, passed: true, detail: "not created yet (${path})".clone(), next: next },
+        .Some(text) => match m4_reg_decode(text) {
+            .Ok(reg) => DoctorCheck { name: "registry".clone(), required: true, passed: true, detail: "ok: ${reg.tools.len()} tool versions, ${reg.active.len()} active (${path})".clone(), next: next },
+            .Err(e) => DoctorCheck { name: "registry".clone(), required: true, passed: false, detail: "cannot decode '${path}': ${e}".clone(), next: next },
+        },
+    }
+}
+
+fn m7_doctor_memory() -> DoctorCheck needs { std.sys.Host, std.sys.Env, std.sys.Fs } {
+    let next = "set TEMPO_MEMORY_DIR to a writable directory or fix its permissions".clone()
+    let env_dir = m7_env("TEMPO_MEMORY_DIR".clone())
+    let dir = if env_dir == "" { "/tmp/tempo-m3-memory".clone() } else { env_dir.clone() }
+    let mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir.clone())? }
+    match mk {
+        .Err(e) => {
+            let msg: str = ""
+            e.show(mut msg)
+            return DoctorCheck { name: "memory".clone(), required: true, passed: false, detail: "cannot create '${dir}': ${msg}".clone(), next: next }
+        },
+        .Ok(_) => {},
+    }
+    let probe = "${dir}/.doctor-probe-${std.sys.Process.pid()}".clone()
+    let wr: Result<(), std.sys.IoError> = try { std.sys.write_text(probe.clone(), "ok".clone())? }
+    match wr {
+        .Err(e) => {
+            let msg: str = ""
+            e.show(mut msg)
+            return DoctorCheck { name: "memory".clone(), required: true, passed: false, detail: "cannot write '${probe}': ${msg}".clone(), next: next }
+        },
+        .Ok(_) => {},
+    }
+    let rm: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(probe.clone())? }
+    match rm {
+        .Err(e) => {
+            let msg: str = ""
+            e.show(mut msg)
+            return DoctorCheck { name: "memory".clone(), required: true, passed: false, detail: "cannot remove probe '${probe}': ${msg}".clone(), next: next }
+        },
+        .Ok(_) => {},
+    }
+    DoctorCheck { name: "memory".clone(), required: true, passed: true, detail: "writable (${dir})".clone(), next: next }
+}
+
+fn m7_doctor_model() -> DoctorCheck needs { std.sys.Env } {
+    let next = "use the default local provider; set TEMPO_MODEL_SECRET only for the gated remote path".clone()
+    let sec = m7_env("TEMPO_MODEL_SECRET".clone())
+    if sec != "" {
+        return DoctorCheck { name: "model".clone(), required: true, passed: true, detail: "local fake provider ready; remote gate configured (secret set), remote transport not implemented".clone(), next: next }
+    }
+    DoctorCheck { name: "model".clone(), required: true, passed: true, detail: "local fake provider ready; remote off".clone(), next: next }
+}
+
+pub fn doctor_checks() -> Vec<DoctorCheck> needs { std.sys.Host, std.sys.Env, std.sys.Fs } {
+    let out: Vec<DoctorCheck> = Vec.new()
+    out.push(m7_doctor_blood())
+    out.push(m7_doctor_clang())
+    out.push(m7_doctor_native())
+    out.push(m7_doctor_registry())
+    out.push(m7_doctor_memory())
+    out.push(m7_doctor_model())
+    out
+}
+
+pub fn cmd_doctor() -> CliOut needs { std.sys.Host, std.sys.Env, std.sys.Fs } {
+    let checks = doctor_checks()
+    let out = doctor_render(checks.clone())
+    let code: u8 = if doctor_failed(checks.clone()) { 1u8 } else { 0u8 }
+    CliOut { code: code, out: out, err: "" }
+}

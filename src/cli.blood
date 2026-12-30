@@ -40,6 +40,7 @@ pub enum Command {
     PkgAdd { name: str, source: str, version: str }
     PkgFetch
     PkgLock
+    Doctor
     Help
     Version
 }
@@ -73,6 +74,7 @@ pub fn usage_text() -> str {
     s = "${s}  tempo pkg add <name> <source> [version]  add a dependency to tempo.pkg\n"
     s = "${s}  tempo pkg fetch      check package dependencies and the lock\n"
     s = "${s}  tempo pkg lock       write tempo.lock for the package\n"
+    s = "${s}  tempo doctor         check Blood, Clang, build path, registry, memory and model setup\n"
     s = "${s}  tempo version        print the version\n"
     s = "${s}  tempo help           show this help\n"
     s
@@ -305,6 +307,12 @@ pub fn parse_args(args: Vec<str>) -> Result<Command, str> {
             return .Ok(Command.AgentShow { name: args[2u64].clone() })
         }
         return .Err("unknown agent command '${sub}'; use list or show")
+    }
+    if cmd == "doctor" {
+        if args.len() != 1u64 {
+            return .Err("'doctor' takes no arguments")
+        }
+        return .Ok(Command.Doctor)
     }
     if cmd == "m5-bench" {
         if args.len() != 1u64 {
@@ -684,6 +692,35 @@ priv fn trim_rel_dir(p: str) -> str {
     s
 }
 
+priv fn pkg_github_chars_ok(s: str, allow_slash: bool) -> bool {
+    if s.len() == 0u64 || s.starts_with("-".clone()) || s.contains("..".clone()) {
+        return false
+    }
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || (allow_slash && b == 47u8)
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn pkg_github_repo_ok(repo: str) -> bool {
+    if !pkg_github_chars_ok(repo.clone(), true) || repo.starts_with("/".clone()) || repo.ends_with("/".clone()) {
+        return false
+    }
+    let parts = repo.split("/")
+    parts.len() == 2u64 && parts[0u64] != "" && parts[1u64] != ""
+}
+
+priv fn pkg_github_ref_ok(tag: str) -> bool {
+    pkg_github_chars_ok(tag.clone(), false)
+}
+
 priv fn dep_dir_of(root: str, source: str) -> str {
     let rel = trim_rel_dir(strip_path_prefix(source.clone(), "path:"))
     if rel.starts_with("/") {
@@ -722,6 +759,9 @@ pub fn read_pkg_dir(root: str, want_lock: bool) -> Result<PkgFiles, CliOut> need
             let at = std.text.find(spec.clone(), "@".clone()) ?? spec.len()
             let repo_path = spec[0u64..at].clone()
             let tag = if at < spec.len() { spec[at + 1u64..spec.len()].clone() } else { "main".clone() }
+            if !pkg_github_repo_ok(repo_path.clone()) || !pkg_github_ref_ok(tag.clone()) {
+                return .Err(CliOut { code: 2u8, out: "", err: "tempo: dependency '${d.name}': invalid github source '${d.source}' (use github:owner/repo@tag with safe name characters)\n" })
+            }
             let cache_rel = ".tempo/pkg-cache/${d.name}/${tag}".clone()
             let dest = join_path(root.clone(), cache_rel.clone())
             excludes.push(".tempo".clone())
@@ -734,10 +774,25 @@ pub fn read_pkg_dir(root: str, want_lock: bool) -> Result<PkgFiles, CliOut> need
                 let mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(parent.clone())? }
                 let _ = mk
                 let url = "https://github.com/${repo_path}.git"
-                let script = "rm -rf \"${dest}\" && git clone -q --depth 1 --branch \"${tag}\" \"${url}\" \"${dest}\""
-                let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
-                std.sys.arg(mut cmd, "-c".clone())
-                std.sys.arg(mut cmd, script.clone())
+                // Clean the cache slot with the filesystem API, never a shell.
+                let dex: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(dest.clone())? }
+                match dex {
+                    .Ok(true) => {
+                        let rm: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(dest.clone())? }
+                        let _ = rm
+                    },
+                    _ => {},
+                }
+                // Direct argv spawn: the tag and URL are never parsed by a shell.
+                let cmd: std.sys.Command = std.sys.command("git".clone())
+                std.sys.arg(mut cmd, "clone".clone())
+                std.sys.arg(mut cmd, "-q".clone())
+                std.sys.arg(mut cmd, "--depth".clone())
+                std.sys.arg(mut cmd, "1".clone())
+                std.sys.arg(mut cmd, "--branch".clone())
+                std.sys.arg(mut cmd, tag.clone())
+                std.sys.arg(mut cmd, url.clone())
+                std.sys.arg(mut cmd, dest.clone())
                 let gr: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
                 match gr {
                     .Err(e) => {
@@ -1119,6 +1174,7 @@ pub fn run_cli() -> u8 needs {  std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.S
             .PkgAdd { name, source, version } => emit(cmd_pkg_add(".".clone(), name, source, version)),
             .PkgFetch => emit(cmd_pkg_fetch(".".clone())),
             .PkgLock => emit(cmd_pkg_lock(".".clone())),
+            .Doctor => emit(cmd_doctor()),
         },
     }
 }

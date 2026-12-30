@@ -1,0 +1,198 @@
+namespace tempo
+
+// M7 native tests: security fixes with before/after behavior (symlink escape,
+// fs.delete atom, process env scrub, MCP grants, MCP line bound, github tag
+// injection) and tempo doctor. Run with:
+//
+//   BLOOD_CC=/path/to/clang blood test --engine native -k "m7 real"
+
+priv fn t7w(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try { std.sys.write_text(path.clone(), text.clone())? }
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn t7r(path: str) -> str needs { std.sys.Fs } {
+    let rr: Option<str> = try std.sys.Fs.read_text(path)
+    rr ?? "".clone()
+}
+
+priv fn t7e(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(path.clone())? }
+    match r {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+priv fn t7_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, script.clone())
+    cmd.env = .Some(env.clone())
+    let gr: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+    match gr {
+        .Ok(o) => o.stdout.clone(),
+        .Err(_) => "ERR".clone(),
+    }
+}
+
+priv fn t7_base() -> Vec<str> {
+    ["PATH=/usr/bin:/bin".clone(), "HOME=/tmp".clone(), "TEMPO_BIN=/tmp/tempo-bin".clone()]
+}
+
+priv fn t7_env(extra: Vec<str>) -> Vec<str> {
+    let out = t7_base()
+    let i = 0u64
+    while i < extra.len() {
+        out.push(extra[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn t7_grants_json(grants: Vec<str>) -> str {
+    let g = "["
+    let i = 0u64
+    while i < grants.len() {
+        if i > 0u64 {
+            g = "${g}, "
+        }
+        g = "${g}${tool_json_str(grants[i].clone())}"
+        i = i + 1u64
+    }
+    "${g}]".clone()
+}
+
+priv fn t7_pkg(dir: str, name: str, grants: Vec<str>, src: str) needs { std.sys.Fs } {
+    let gj = t7_grants_json(grants)
+    let manifest = "Package {\n    name: \"${name}\"\n    version: \"0.1.0\"\n    entry: \"main.tempo\"\n    dependencies: []\n    enabled_tools: []\n    grants: ${gj}\n}\n"
+    let _m = t7w("${dir}/tempo.pkg".clone(), manifest)
+    let _l = t7w("${dir}/tempo.lock".clone(), "tempo.lock v1\npackage ${name} 0.1.0 main.tempo\n")
+    let _s = t7w("${dir}/main.tempo".clone(), src)
+}
+
+test "m7 real: fs symlink escape is denied" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = t7_base()
+        let _ = t7_sh("rm -rf /tmp/m7rt/sym && mkdir -p /tmp/m7rt/sym/root".clone(), base.clone())
+        let _ = t7w("/tmp/m7rt/sym/secret.txt".clone(), "TOPSECRET-OUTSIDE-ROOT".clone())
+        let src = "fn peek() -> Outcome<text, Failure>\n    uses fs.read(\"**\")\n{\n    fs.read(\"link\")\n}\n\nlet r = peek()\nprint(r ?? \"denied\")\n"
+        t7_pkg("/tmp/m7rt/sym/root".clone(), "symroot".clone(), ["fs.read(\"**\")".clone()], src)
+        let _ = t7_sh("ln -s ../secret.txt /tmp/m7rt/sym/root/link".clone(), base.clone())
+        let out = t7_sh("cd /tmp/m7rt/sym/root && /tmp/tempo-bin run . 2>&1; echo RC=$?".clone(), base.clone())
+        assert !out.contains("TOPSECRET-OUTSIDE-ROOT")
+        assert out.contains("denied")
+        assert out.contains("RC=0")
+    }
+}
+
+test "m7 real: fs.delete needs the fs.delete grant, not fs.write" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = t7_base()
+        let _ = t7_sh("rm -rf /tmp/m7rt/del && mkdir -p /tmp/m7rt/del/wrong /tmp/m7rt/del/right".clone(), base.clone())
+        let src_wrong = "fn wipe() -> Outcome<text, Failure>\n    uses fs.write(\"**\")\n{\n    let _ = fs.delete(\"victim.txt\")?\n    ok(\"removed\")\n}\n\nlet r = wipe()\nprint(r ?? \"denied\")\n"
+        t7_pkg("/tmp/m7rt/del/wrong".clone(), "delwrong".clone(), ["fs.write(\"**\")".clone()], src_wrong)
+        let _ = t7w("/tmp/m7rt/del/wrong/victim.txt".clone(), "keep".clone())
+        let out_wrong = t7_sh("cd /tmp/m7rt/del/wrong && /tmp/tempo-bin run . 2>&1; echo RC=$?".clone(), base.clone())
+        assert !out_wrong.contains("removed")
+        assert t7e("/tmp/m7rt/del/wrong/victim.txt".clone())
+        let src_right = "fn wipe() -> Outcome<text, Failure>\n    uses fs.delete(\"victim.txt\")\n{\n    let _ = fs.delete(\"victim.txt\")?\n    ok(\"removed\")\n}\n\nlet r = wipe()\nprint(r ?? \"denied\")\n"
+        t7_pkg("/tmp/m7rt/del/right".clone(), "delright".clone(), ["fs.delete(\"victim.txt\")".clone()], src_right)
+        let _ = t7w("/tmp/m7rt/del/right/victim.txt".clone(), "gone".clone())
+        let out_right = t7_sh("cd /tmp/m7rt/del/right && /tmp/tempo-bin run . 2>&1; echo RC=$?".clone(), base.clone())
+        assert out_right.contains("removed")
+        assert !t7e("/tmp/m7rt/del/right/victim.txt".clone())
+    }
+}
+
+test "m7 real: process.run child sees only allowlisted PATH, not host secrets" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = t7_env(["TEMPO_TEST_TOKEN=LEAK-ENV-VALUE".clone()])
+        let _ = t7_sh("rm -rf /tmp/m7rt/envpkg && mkdir -p /tmp/m7rt/envpkg".clone(), base.clone())
+        let src = "fn probe() -> text\n    uses process.spawn(\"/bin/sh\")\n{\n    process.run(\"/bin/sh\", [\"-c\", \"printf '%s' \\\"$$TEMPO_TEST_TOKEN\\\"\"], 5s) ?? \"none\"\n}\n\nprint(probe())\n"
+        t7_pkg("/tmp/m7rt/envpkg".clone(), "envpkg".clone(), ["process.spawn(\"/bin/sh\")".clone()], src)
+        let out = t7_sh("cd /tmp/m7rt/envpkg && /tmp/tempo-bin run . 2>&1; echo RC=$?".clone(), base.clone())
+        assert !out.contains("LEAK-ENV-VALUE")
+        assert out.contains("RC=0")
+    }
+}
+
+test "m7 real: MCP tools/call needs host grants, not the tool's own uses" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = t7_env(["TEMPO_REGISTRY_DIR=/tmp/m7rt/mcp/reg".clone()])
+        let _ = t7_sh("rm -rf /tmp/m7rt/mcp && mkdir -p /tmp/m7rt/mcp".clone(), base.clone())
+        let tool_src = "tool mcp_priv(x: int) -> int\n    version 1.0.0\n    purpose \"Privileged add.\"\n    uses clock.now\n{\n    x + 1\n}\n"
+        let _ = t7w("/tmp/m7rt/mcp/tool.tempo".clone(), tool_src)
+        let reg = t7_sh("/tmp/tempo-bin tool register /tmp/m7rt/mcp/tool.tempo 2>&1; echo RC=$?".clone(), base.clone())
+        assert reg.contains("RC=0")
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mcp_priv\",\"arguments\":{\"x\":41}}}".clone()
+        let script_no = "printf '%s\\n' '${req}' | /tmp/tempo-bin serve --mcp 2>&1; echo RC=$?"
+        let out_no = t7_sh(script_no, base.clone())
+        assert out_no.contains("E_CAP")
+        assert !out_no.contains("\"42\"")
+        let base_g = t7_env(["TEMPO_REGISTRY_DIR=/tmp/m7rt/mcp/reg".clone(), "TEMPO_MCP_GRANTS=clock.now".clone()])
+        let out_yes = t7_sh(script_no, base_g)
+        assert out_yes.contains("42")
+    }
+}
+
+test "m7 real: MCP stream rejects a request line above 1 MiB" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = t7_env(["PATH=/usr/bin:/bin:/usr/local/bin".clone()])
+        let _ = t7_sh("rm -rf /tmp/m7rt/mcp2 && mkdir -p /tmp/m7rt/mcp2".clone(), base.clone())
+        let py = "import subprocess\nenv = {'PATH':'/usr/bin:/bin:/usr/local/bin','HOME':'/tmp','TEMPO_BIN':'/tmp/tempo-bin'}\np = subprocess.run(['/tmp/tempo-bin','serve','--mcp'], input='x'*1100000, text=True, capture_output=True, env=env)\nprint('rc=%d' % p.returncode)\nprint('out=' + p.stdout)\nprint('err=' + p.stderr)\n"
+        let _ = t7w("/tmp/m7rt/mcp2/overflow.py".clone(), py)
+        let out = t7_sh("python3 /tmp/m7rt/mcp2/overflow.py 2>&1".clone(), base.clone())
+        assert out.contains("rc=1")
+        assert out.contains("request line exceeds")
+        assert out.contains("1048576")
+    }
+}
+
+test "m7 real: github dependency tag cannot inject a shell command" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = t7_env(Vec.new())
+        let _ = t7_sh("rm -rf /tmp/m7rt/gh && mkdir -p /tmp/m7rt/gh/fakebin /tmp/m7rt/gh/pkg".clone(), base.clone())
+        let _ = t7w("/tmp/m7rt/gh/fakebin/git".clone(), "#!/bin/sh\nexit 1\n".clone())
+        let _ = t7_sh("chmod +x /tmp/m7rt/gh/fakebin/git".clone(), base.clone())
+        let manifest = "Package {\n    name: \"ghpkg\"\n    version: \"0.1.0\"\n    entry: \"main.tempo\"\n    dependencies: [\n        { name: \"dep\", source: \"github:Nom-nom-hub/tempo@x$(touch /tmp/m7rt/gh/pwned)\", version: \"0.1.0\" },\n    ]\n    enabled_tools: []\n    grants: []\n}\n"
+        let _ = t7w("/tmp/m7rt/gh/pkg/tempo.pkg".clone(), manifest)
+        let _ = t7w("/tmp/m7rt/gh/pkg/main.tempo".clone(), "print(\"hi\")\n".clone())
+        let gh_env: Vec<str> = ["PATH=/tmp/m7rt/gh/fakebin:/usr/bin:/bin".clone(), "HOME=/tmp".clone(), "TEMPO_BIN=/tmp/tempo-bin".clone()]
+        let out = t7_sh("cd /tmp/m7rt/gh/pkg && /tmp/tempo-bin pkg lock 2>&1; echo RC=$?".clone(), gh_env)
+        assert !t7e("/tmp/m7rt/gh/pwned".clone())
+        assert out.contains("invalid github source")
+    }
+}
+
+test "m7 real: tempo doctor prints one line per check and exits non-zero on failure" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let checks = cmd_doctor()
+        assert checks.code == 0u8
+        assert checks.out.contains("[PASS] blood:")
+        assert checks.out.contains("[PASS] clang:")
+        assert checks.out.contains("[PASS] native:")
+        assert checks.out.contains("[PASS] registry:")
+        assert checks.out.contains("[PASS] memory:")
+        assert checks.out.contains("[PASS] model:")
+        let lines = checks.out.trim().split("\n")
+        assert lines.len() == 6u64
+        // Run the CLI from an empty directory: the required native check fails.
+        let vars = std.sys.Env.vars()
+        let envs: Vec<str> = Vec.new()
+        let vi = 0u64
+        while vi < vars.len() {
+            let kv = vars[vi].clone()
+            envs.push("${kv.0}=${kv.1}")
+            vi = vi + 1u64
+        }
+        let _ = t7_sh("rm -rf /tmp/m7rt/doctor && mkdir -p /tmp/m7rt/doctor".clone(), envs.clone())
+        let out = t7_sh("cd /tmp/m7rt/doctor && /tmp/tempo-bin doctor 2>&1; echo RC=$?".clone(), envs)
+        assert out.contains("[FAIL] native:")
+        assert out.contains("next:")
+        assert out.contains("RC=1")
+    }
+}

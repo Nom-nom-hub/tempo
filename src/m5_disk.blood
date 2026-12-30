@@ -537,7 +537,7 @@ pub fn cmd_m5_agent_show(name: str) -> CliOut needs { std.sys.Env, std.sys.Fs } 
 
 pub fn cmd_m5_bench() -> CliOut needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let env: Vec<(str, str)> = [("TEMPO_STATE_DIR".clone(), "/tmp/m5-bench-state".clone()), ("TEMPO_MEMORY_DIR".clone(), "/tmp/m5-bench-mem".clone())]
-    let host = host_real_env(PathOs.Linux, "".clone(), "".clone(), 0u64, env)
+    let host = host_real_env(path_os_current(), "".clone(), "".clone(), 0u64, env)
     let _ = m5_read("".clone())
     std.sys.Fs.remove("/tmp/m5-bench-state/agents.txt".clone()) ?? ()
     std.sys.Fs.remove("/tmp/m5-bench-mem/m5_bench.mem".clone()) ?? ()

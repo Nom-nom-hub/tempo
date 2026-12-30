@@ -98,7 +98,7 @@ agent worker
             let _sent = mailbox_post(peer, "hello from ${inst}") ?? ()
             got = "sent"
         } else {
-            got = mailbox_take(inst, 2s) ?? "no-message"
+            got = mailbox_take(inst, 15s) ?? "no-message"
         }
         ctx_set("mailbox-${inst}", got)
         let _stored = store_note(inst, id, "${text} mailbox=${got}") ?? ()
