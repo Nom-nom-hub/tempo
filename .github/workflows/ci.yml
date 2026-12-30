@@ -136,6 +136,35 @@ jobs:
           echo "build_rc=$rc"
           echo "rc=$rc" > "$RUNNER_TEMP/build.rc"
 
+      - name: Set up Windows native test environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $git = 'C:\Program Files\Git'
+          $bash = Join-Path $git 'bin\bash.exe'
+          $msysTmp = (& $bash -lc 'cygpath -w /tmp').Trim()
+          if (-not (Test-Path $msysTmp)) { throw "MSYS temp directory missing: $msysTmp" }
+          Write-Output "MSYS /tmp is $msysTmp"
+          foreach ($drive in @('C','D')) {
+            if (Test-Path "${drive}:\") {
+              $links = @(
+                @{ Path = "${drive}:\tmp"; Target = $msysTmp },
+                @{ Path = "${drive}:\bin"; Target = (Join-Path $git 'usr\bin') },
+                @{ Path = "${drive}:\usr"; Target = (Join-Path $git 'usr') }
+              )
+              foreach ($l in $links) {
+                if (-not (Test-Path $l.Path)) {
+                  New-Item -ItemType Junction -Path $l.Path -Target $l.Target | Out-Null
+                  Write-Output "junction $($l.Path) -> $($l.Target)"
+                }
+              }
+            }
+          }
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'tempo-bin.exe') (Join-Path $msysTmp 'tempo-bin.exe') -Force
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'tempo-bin.exe') (Join-Path $msysTmp 'tempo-bin') -Force
+          Get-ChildItem $msysTmp -Filter 'tempo-bin*' | Format-Table Name, Length
+
       - name: Native test suite
         shell: bash
         run: |
@@ -148,6 +177,7 @@ jobs:
           echo "$summary"
           echo "$summary" > "$RUNNER_TEMP/native.counts"
           awk '/^tempo\./ {name=$0} /fail cases|timeout cases/ {print "FAILED: " name}' "$RUNNER_TEMP/native.log" | head -80
+          if ! grep -q 'failed=0' <<< "$summary"; then tail -80 "$RUNNER_TEMP/native.log"; fi
           ok=0
           case "$summary" in
             *"failed=0 skipped=0"*) ok=1;;
