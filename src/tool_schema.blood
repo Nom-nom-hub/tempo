@@ -1,0 +1,570 @@
+namespace tempo
+
+// ---------------------------------------------------------------------------
+// Tool JSON Schema generation (M2)
+//
+// Tool declarations (FnDecl with kind == "tool") generate a JSON Schema
+// document for their inputs and outputs. The output is deterministic:
+// declaration order, two-space indentation, and compact leaf schemas.
+// ---------------------------------------------------------------------------
+
+pub struct ToolSchemaCtx {
+    pub tool_name: str
+    pub records: Vec<RecordDecl>
+    pub enums: Vec<EnumDecl>
+    pub aliases: Vec<AliasDecl>
+}
+
+pub fn tool_err(ctx: ToolSchemaCtx, msg: str, line: u64, col: u64) -> Raised {
+    mkerr("E_TOOL", "tool '${ctx.tool_name}': ${msg}", line, col)
+}
+
+pub fn tool_sp(depth: u64) -> str {
+    let s = ""
+    let i = 0u64
+    while i < depth {
+        s.push("  ")
+        i = i + 1u64
+    }
+    s
+}
+
+pub fn tool_hex2(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let v = b.to_u64()
+    let hi = (v / 16u64) & 15u64
+    let lo = v & 15u64
+    "${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
+}
+
+pub fn tool_json_str(s: str) -> str {
+    let out = "\""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out = "${out}\\\""
+        } else if b == 92u8 {
+            out = "${out}\\\\"
+        } else if b == 10u8 {
+            out = "${out}\\n"
+        } else if b == 13u8 {
+            out = "${out}\\r"
+        } else if b == 9u8 {
+            out = "${out}\\t"
+        } else if b < 32u8 {
+            out = "${out}\\u00${tool_hex2(b)}"
+        } else {
+            let ch = s[i..i + 1u64].clone()
+            out = "${out}${ch}"
+        }
+        i = i + 1u64
+    }
+    "${out}\""
+}
+
+pub fn tool_literal_json(e: Expr) -> Option<str> {
+    match e {
+        .TextLit { value, .. } => .Some(tool_json_str(value)),
+        .IntLit { value, .. } => .Some("${value}"),
+        .FloatLit { value, .. } => .Some("${value}"),
+        .BoolLit { value, .. } => {
+            if value {
+                .Some("true")
+            } else {
+                .Some("false")
+            }
+        },
+        .NoneLit { .. } => .Some("null"),
+        .Unary { op, expr, .. } => {
+            if op == "-" {
+                match expr {
+                    .IntLit { value, .. } => .Some("${0i64 - value}"),
+                    .FloatLit { value, .. } => .Some("${0.0 - value}"),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+// Add a JSON Schema "default" to a leaf schema when the default is a literal.
+pub fn tool_apply_default(sch: str, def: Option<Expr>) -> str {
+    match def.clone() {
+        .Some(e) => {
+            if sch.contains("\n") {
+                sch.clone()
+            } else {
+                match tool_literal_json(e) {
+                    .Some(lit) => {
+                        let head = sch[0u64..sch.len() - 1u64].clone()
+                        "${head}, \"default\": ${lit}}"
+                    },
+                    .None => sch.clone(),
+                }
+            }
+        },
+        .None => sch.clone(),
+    }
+}
+
+pub fn tool_schema_maybe(inner: str, depth: u64) -> str {
+    let d0 = tool_sp(depth)
+    let d1 = tool_sp(depth + 1u64)
+    let d2 = tool_sp(depth + 2u64)
+    "{\n${d1}\"oneOf\": [\n${d2}${inner},\n${d2}{\"type\": \"null\"}\n${d1}]\n${d0}}"
+}
+
+pub fn tool_fields_schema(ctx: ToolSchemaCtx, items: Vec<(str, TypeExpr, Option<Expr>, bool)>, depth: u64, rec: u64) -> str fails { Raised } {
+    let d0 = tool_sp(depth)
+    let d1 = tool_sp(depth + 1u64)
+    let d2 = tool_sp(depth + 2u64)
+    let props = ""
+    let req = ""
+    let i = 0u64
+    while i < items.len() {
+        let it = items[i].clone()
+        let sch = tool_ty_schema(ctx.clone(), it.1.clone(), depth + 2u64, rec, it.0.clone())?
+        let sch2 = tool_apply_default(sch, it.2.clone())
+        if i > 0u64 {
+            props = "${props},\n"
+        }
+        props = "${props}${d2}${tool_json_str(it.0.clone())}: ${sch2}"
+        if it.3 {
+            if req != "" {
+                req = "${req}, "
+            }
+            req = "${req}${tool_json_str(it.0.clone())}"
+        }
+        i = i + 1u64
+    }
+    let props_block = "{}"
+    if items.len() > 0u64 {
+        props_block = "{\n${props}\n${d1}}"
+    }
+    "{\n${d1}\"type\": \"object\",\n${d1}\"properties\": ${props_block},\n${d1}\"required\": [${req}]\n${d0}}"
+}
+
+pub fn tool_ty_schema(ctx: ToolSchemaCtx, te: TypeExpr, depth: u64, rec: u64, where: str) -> str fails { Raised } {
+    match te {
+        .Fn { line, col, .. } => {
+            fail tool_err(ctx, "type 'fn' is not allowed in a tool schema (${where})", line, col)
+        },
+        .Record { fields, .. } => {
+            let items: Vec<(str, TypeExpr, Option<Expr>, bool)> = Vec.new()
+            let i = 0u64
+            while i < fields.len() {
+                let f = fields[i].clone()
+                let none_def: Option<Expr> = .None
+                items.push((f.0.clone(), f.1.clone(), none_def, true))
+                i = i + 1u64
+            }
+            tool_fields_schema(ctx, items, depth, rec)?
+        },
+        .Named { name, args, line, col } => {
+            let arity = args.len()
+            if name == "int" {
+                if arity != 0u64 {
+                    fail tool_err(ctx, "type 'int' does not take type arguments (${where})", line, col)
+                }
+                return "{\"type\": \"integer\"}"
+            }
+            if name == "uint" {
+                if arity != 0u64 {
+                    fail tool_err(ctx, "type 'uint' does not take type arguments (${where})", line, col)
+                }
+                return "{\"type\": \"integer\", \"minimum\": 0}"
+            }
+            if name == "float" {
+                if arity != 0u64 {
+                    fail tool_err(ctx, "type 'float' does not take type arguments (${where})", line, col)
+                }
+                return "{\"type\": \"number\"}"
+            }
+            if name == "bool" {
+                if arity != 0u64 {
+                    fail tool_err(ctx, "type 'bool' does not take type arguments (${where})", line, col)
+                }
+                return "{\"type\": \"boolean\"}"
+            }
+            if name == "text" {
+                if arity != 0u64 {
+                    fail tool_err(ctx, "type 'text' does not take type arguments (${where})", line, col)
+                }
+                return "{\"type\": \"string\"}"
+            }
+            if name == "duration" {
+                if arity != 0u64 {
+                    fail tool_err(ctx, "type 'duration' does not take type arguments (${where})", line, col)
+                }
+                return "{\"type\": \"string\", \"format\": \"duration\"}"
+            }
+            if name == "bytes" {
+                if arity != 0u64 {
+                    fail tool_err(ctx, "type 'bytes' does not take type arguments (${where})", line, col)
+                }
+                return "{\"type\": \"string\", \"format\": \"byte\"}"
+            }
+            if name == "unit" {
+                if arity != 0u64 {
+                    fail tool_err(ctx, "type 'unit' does not take type arguments (${where})", line, col)
+                }
+                return "{\"type\": \"null\"}"
+            }
+            if name == "Outcome" {
+                fail tool_err(ctx, "input/output cannot contain Outcome (${where})", line, col)
+            }
+            if name == "fn" || name == "Tool" || name == "Task" || name == "Channel" || name == "Stream" || name == "Agent" || name == "Memory" || name == "any" {
+                fail tool_err(ctx, "type '${name}' is not allowed in a tool schema (${where})", line, col)
+            }
+            if name == "maybe" {
+                if arity != 1u64 {
+                    fail tool_err(ctx, "type 'maybe' takes 1 type argument (${where})", line, col)
+                }
+                let inner = tool_ty_schema(ctx.clone(), args[0u64].clone(), depth + 2u64, rec, where.clone())?
+                return tool_schema_maybe(inner, depth)
+            }
+            if name == "list" {
+                if arity != 1u64 {
+                    fail tool_err(ctx, "type 'list' takes 1 type argument (${where})", line, col)
+                }
+                let d0 = tool_sp(depth)
+                let d1 = tool_sp(depth + 1u64)
+                let inner = tool_ty_schema(ctx.clone(), args[0u64].clone(), depth + 1u64, rec, where.clone())?
+                return "{\n${d1}\"type\": \"array\",\n${d1}\"items\": ${inner}\n${d0}}"
+            }
+            if name == "map" {
+                if arity != 2u64 {
+                    fail tool_err(ctx, "type 'map' takes 2 type arguments (${where})", line, col)
+                }
+                let d0 = tool_sp(depth)
+                let d1 = tool_sp(depth + 1u64)
+                let key_s = tool_ty_schema(ctx.clone(), args[0u64].clone(), depth + 1u64, rec, where.clone())?
+                let _ = key_s
+                let val_s = tool_ty_schema(ctx.clone(), args[1u64].clone(), depth + 1u64, rec, where.clone())?
+                return "{\n${d1}\"type\": \"object\",\n${d1}\"additionalProperties\": ${val_s}\n${d0}}"
+            }
+            // Aliases
+            let aliases = ctx.aliases.clone()
+            let ai = 0u64
+            while ai < aliases.len() {
+                let al = aliases[ai].clone()
+                if al.name == name {
+                    if arity != 0u64 {
+                        fail tool_err(ctx, "type alias '${name}' does not take type arguments (${where})", line, col)
+                    }
+                    if rec > 24u64 {
+                        fail tool_err(ctx, "type '${name}' is recursive and cannot be expanded in a tool schema (${where})", line, col)
+                    }
+                    return tool_ty_schema(ctx.clone(), al.ty.clone(), depth, rec + 1u64, where.clone())?
+                }
+                ai = ai + 1u64
+            }
+            // Records
+            let records = ctx.records.clone()
+            let ri = 0u64
+            while ri < records.len() {
+                let r = records[ri].clone()
+                if r.name == name {
+                    if r.type_params.len() > 0u64 {
+                        fail tool_err(ctx, "generic record '${name}' is not supported in a tool schema (${where})", line, col)
+                    }
+                    if arity != 0u64 {
+                        fail tool_err(ctx, "type '${name}' does not take type arguments (${where})", line, col)
+                    }
+                    if rec > 24u64 {
+                        fail tool_err(ctx, "type '${name}' is recursive and cannot be expanded in a tool schema (${where})", line, col)
+                    }
+                    let items: Vec<(str, TypeExpr, Option<Expr>, bool)> = Vec.new()
+                    let fi = 0u64
+                    while fi < r.fields.len() {
+                        let f = r.fields[fi].clone()
+                        let is_req = match f.default.clone() {
+                            .Some(_) => false,
+                            .None => true,
+                        }
+                        items.push((f.name.clone(), f.ty.clone(), f.default.clone(), is_req))
+                        fi = fi + 1u64
+                    }
+                    return tool_fields_schema(ctx.clone(), items, depth, rec + 1u64)?
+                }
+                ri = ri + 1u64
+            }
+            // Enums
+            let enums = ctx.enums.clone()
+            let ei = 0u64
+            while ei < enums.len() {
+                let en = enums[ei].clone()
+                if en.name == name {
+                    if en.type_params.len() > 0u64 {
+                        fail tool_err(ctx, "generic enum '${name}' is not supported in a tool schema (${where})", line, col)
+                    }
+                    if arity != 0u64 {
+                        fail tool_err(ctx, "type '${name}' does not take type arguments (${where})", line, col)
+                    }
+                    if rec > 24u64 {
+                        fail tool_err(ctx, "type '${name}' is recursive and cannot be expanded in a tool schema (${where})", line, col)
+                    }
+                    return tool_enum_schema(ctx.clone(), en, depth, rec + 1u64, where.clone())?
+                }
+                ei = ei + 1u64
+            }
+            fail tool_err(ctx, "unknown type '${name}' (${where})", line, col)
+        },
+    }
+}
+
+pub fn tool_enum_schema(ctx: ToolSchemaCtx, en: EnumDecl, depth: u64, rec: u64, where: str) -> str fails { Raised } {
+    let all_unit = true
+    let i = 0u64
+    while i < en.cases.len() {
+        let c = en.cases[i].clone()
+        if c.positional.len() > 0u64 || c.named.len() > 0u64 {
+            all_unit = false
+        }
+        i = i + 1u64
+    }
+    if all_unit {
+        let names = ""
+        let i = 0u64
+        while i < en.cases.len() {
+            if i > 0u64 {
+                names = "${names}, "
+            }
+            names = "${names}${tool_json_str(en.cases[i].name.clone())}"
+            i = i + 1u64
+        }
+        return "{\"type\": \"string\", \"enum\": [${names}]}"
+    }
+    let d0 = tool_sp(depth)
+    let d1 = tool_sp(depth + 1u64)
+    let d2 = tool_sp(depth + 2u64)
+    let d3 = tool_sp(depth + 3u64)
+    let d4 = tool_sp(depth + 4u64)
+    let parts = ""
+    let i = 0u64
+    while i < en.cases.len() {
+        let c = en.cases[i].clone()
+        let props = "${d4}\"case\": {\"const\": ${tool_json_str(c.name.clone())}}"
+        let req = "\"case\""
+        let k = 0u64
+        while k < c.positional.len() {
+            let sch = tool_ty_schema(ctx.clone(), c.positional[k].clone(), depth + 4u64, rec, where.clone())?
+            props = "${props},\n${d4}\"arg${k}\": ${sch}"
+            req = "${req}, \"arg${k}\""
+            k = k + 1u64
+        }
+        let k = 0u64
+        while k < c.named.len() {
+            let nf = c.named[k].clone()
+            let sch = tool_ty_schema(ctx.clone(), nf.1.clone(), depth + 4u64, rec, where.clone())?
+            props = "${props},\n${d4}${tool_json_str(nf.0.clone())}: ${sch}"
+            req = "${req}, ${tool_json_str(nf.0.clone())}"
+            k = k + 1u64
+        }
+        let case_obj = "{\n${d3}\"type\": \"object\",\n${d3}\"properties\": {\n${props}\n${d3}},\n${d3}\"required\": [${req}]\n${d2}}"
+        if i > 0u64 {
+            parts = "${parts},\n"
+        }
+        parts = "${parts}${d2}${case_obj}"
+        i = i + 1u64
+    }
+    "{\n${d1}\"oneOf\": [\n${parts}\n${d1}]\n${d0}}"
+}
+
+pub fn tool_is_maybe_type(te: TypeExpr) -> bool {
+    match te {
+        .Named { name, .. } => name == "maybe",
+        _ => false,
+    }
+}
+
+pub fn tool_params_schema(ctx: ToolSchemaCtx, params: Vec<Param>, depth: u64) -> str fails { Raised } {
+    let items: Vec<(str, TypeExpr, Option<Expr>, bool)> = Vec.new()
+    let i = 0u64
+    while i < params.len() {
+        let p = params[i].clone()
+        let has_def = match p.default.clone() {
+            .Some(_) => true,
+            .None => false,
+        }
+        let req = !has_def && !tool_is_maybe_type(p.ty.clone())
+        items.push((p.name.clone(), p.ty.clone(), p.default.clone(), req))
+        i = i + 1u64
+    }
+    tool_fields_schema(ctx, items, depth, 0u64)?
+}
+
+pub fn tool_find_tool(program: Program, tool_name: str) -> Option<FnDecl> {
+    let found: Option<FnDecl> = .None
+    let i = 0u64
+    while i < program.fns.len() {
+        let d = program.fns[i].clone()
+        if d.kind == "tool" && d.name == tool_name {
+            if match found { .Some(_) => false, .None => true } {
+                found = .Some(d)
+            }
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn tool_raises_label(d: FnDecl) -> str {
+    if d.raises_never {
+        return "never"
+    }
+    match d.raises.clone() {
+        .Some(te) => match te {
+            .Named { name, .. } => name,
+            _ => "Failure".clone(),
+        },
+        .None => "Failure".clone(),
+    }
+}
+
+pub fn tool_uses_json(uses: Vec<str>) -> str {
+    let out = "["
+    let i = 0u64
+    while i < uses.len() {
+        if i > 0u64 {
+            out = "${out}, "
+        }
+        out = "${out}${tool_json_str(uses[i].clone())}"
+        i = i + 1u64
+    }
+    "${out}]"
+}
+
+pub fn tool_schema_ctx(program: Program, tool_name: str) -> ToolSchemaCtx {
+    ToolSchemaCtx {
+        tool_name: tool_name.clone(),
+        records: program.records.clone(),
+        enums: program.enums.clone(),
+        aliases: program.aliases.clone(),
+    }
+}
+
+pub fn tool_schema_input_impl(program: Program, tool_name: str) -> str fails { Raised } {
+    let d = match tool_find_tool(program.clone(), tool_name.clone()) {
+        .Some(x) => x,
+        .None => fail mkerr("E_TOOL", "unknown tool '${tool_name}'", 1u64, 1u64),
+    }
+    let ctx = tool_schema_ctx(program, tool_name)
+    tool_params_schema(ctx, d.params.clone(), 0u64)?
+}
+
+pub fn tool_schema_output_impl(program: Program, tool_name: str) -> str fails { Raised } {
+    let d = match tool_find_tool(program.clone(), tool_name.clone()) {
+        .Some(x) => x,
+        .None => fail mkerr("E_TOOL", "unknown tool '${tool_name}'", 1u64, 1u64),
+    }
+    let ctx = tool_schema_ctx(program, tool_name)
+    let te = match d.ret.clone() {
+        .Some(t) => t,
+        .None => TypeExpr.Named { name: "unit", args: Vec.new(), line: d.line, col: d.col },
+    }
+    tool_ty_schema(ctx, te, 0u64, 0u64, "output".clone())?
+}
+
+pub fn tool_plain_name(name: str) -> str {
+    let idx: Option<u64> = .None
+    let q = 0u64
+    while q + 1u64 < name.len() && idx.is_none() {
+        if name.byte(q) == 95u8 && name.byte(q + 1u64) == 95u8 {
+            idx = .Some(q)
+        }
+        q = q + 1u64
+    }
+    match idx {
+        .Some(i) => {
+            if i > 1u64 && name.byte(0u64) == 109u8 {
+                let digits = true
+                let k = 1u64
+                while k < i && digits {
+                    let b = name.byte(k)
+                    if b < 48u8 || b > 57u8 {
+                        digits = false
+                    }
+                    k = k + 1u64
+                }
+                if digits {
+                    return name[i + 2u64..name.len()].clone()
+                }
+            }
+            name.clone()
+        },
+        .None => name.clone(),
+    }
+}
+
+pub fn tool_schema_doc(program: Program, tool_name: str, depth: u64) -> str fails { Raised } {
+    let d = match tool_find_tool(program.clone(), tool_name.clone()) {
+        .Some(x) => x,
+        .None => fail mkerr("E_TOOL", "unknown tool '${tool_name}'", 1u64, 1u64),
+    }
+    let ctx = tool_schema_ctx(program.clone(), tool_name.clone())
+    let inp = tool_params_schema(ctx.clone(), d.params.clone(), depth + 1u64)?
+    let te = match d.ret.clone() {
+        .Some(t) => t,
+        .None => TypeExpr.Named { name: "unit", args: Vec.new(), line: d.line, col: d.col },
+    }
+    let outp = tool_ty_schema(ctx, te, depth + 1u64, 0u64, "output".clone())?
+    let d0 = tool_sp(depth)
+    let d1 = tool_sp(depth + 1u64)
+    let raises = tool_raises_label(d.clone())
+    "{\n${d1}\"name\": ${tool_json_str(tool_plain_name(d.name.clone()))},\n${d1}\"version\": ${tool_json_str(d.version)},\n${d1}\"purpose\": ${tool_json_str(d.purpose)},\n${d1}\"input\": ${inp},\n${d1}\"output\": ${outp},\n${d1}\"uses\": ${tool_uses_json(d.uses)},\n${d1}\"raises\": ${tool_json_str(raises)}\n${d0}}"
+}
+
+pub fn tool_schema_json_impl(program: Program, tool_name: str) -> str fails { Raised } {
+    tool_schema_doc(program, tool_name, 0u64)?
+}
+
+/// JSON Schema document for one tool: name, version, purpose, input, output,
+/// uses, and raises.
+pub fn tool_schema_json(program: Program, tool_name: str) -> Result<str, Raised> {
+    try tool_schema_json_impl(program, tool_name)
+}
+
+/// JSON Schema for the tool input object only.
+pub fn tool_schema_input(program: Program, tool_name: str) -> Result<str, Raised> {
+    try tool_schema_input_impl(program, tool_name)
+}
+
+/// JSON Schema for the tool output only.
+pub fn tool_schema_output(program: Program, tool_name: str) -> Result<str, Raised> {
+    try tool_schema_output_impl(program, tool_name)
+}
+
+pub fn tool_names(program: Program) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < program.fns.len() {
+        let d = program.fns[i].clone()
+        if d.kind == "tool" {
+            out.push(d.name.clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn tool_schemas_all(program: Program) -> Result<Vec<(str, str)>, Raised> {
+    try tool_schemas_all_impl(program)
+}
+
+pub fn tool_schemas_all_impl(program: Program) -> Vec<(str, str)> fails { Raised } {
+    let out: Vec<(str, str)> = Vec.new()
+    let names = tool_names(program.clone())
+    let i = 0u64
+    while i < names.len() {
+        let n = names[i].clone()
+        let j = tool_schema_json_impl(program.clone(), n.clone())?
+        out.push((n, j))
+        i = i + 1u64
+    }
+    out
+}
