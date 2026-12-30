@@ -1,0 +1,281 @@
+# 3. Grammar definition
+
+Status: design specification for Tempo 0.1. Stage 1 implements a declared subset
+of this grammar in Blood (`proof/`, see `proof/README.md`). Where the proof
+subset ends is marked in `13-roadmap.md`.
+
+## 3.1 Source text and lexical rules
+
+- Encoding: UTF-8. Line endings: LF or CRLF (both accepted, treated as LF).
+- A file is a sequence of top-level items separated by newlines. Inside `(...)`
+  and `[...]`, newlines are whitespace. Inside `{...}`, newlines separate
+  statements unless a token cannot end a statement (`,`, `=`, `:`, `->`, `=>`,
+  a binary operator, `(`, `[`).
+- Comments: `#` to end of line. `##` is a doc comment and attaches to the next
+  declaration. There are no block comments (a lexer never has to track nesting).
+- No semicolons are required. A `;` is accepted as an explicit statement
+  separator for one-line blocks.
+- Identifiers: start with a letter or `_`, then letters, digits, `_`.
+  Convention: `snake_case` for values, functions, tools, agents, memories,
+  modules, fields; `UpperCamelCase` for types, enum cases, and type
+  parameters; `SCREAMING_SNAKE_CASE` for constants. `_` alone is the wildcard.
+- Literals:
+  - integers: `0`, `1_000`, `0x1F`, `0b1010`, `0o755`
+  - floats: `1.5`, `1e9`, `2.5e-3`
+  - durations (no space before the unit): `250ms`, `10s`, `2m`, `1h`, `7d`,
+    `500us`, `100ns`
+  - text: `"..."` with escapes `\n \r \t \\ \" \0 \$`; interpolation
+    `${ expr }` inserts the text form of any value; `r"..."` is raw (no
+    escapes, no interpolation)
+  - booleans `true`, `false`; optional empty `none`
+- Operators and punctuation:
+  `+ - * / % == != < <= > >= && ||` are **not** used for logic; logic is
+  `and or not`. Symbols: `+ - * / % == != < <= > >= = : , . -> => ? ?? ( ) [ ] { }`.
+  `&&` and `||` are reserved and rejected (one way to write each operation).
+- Reserved keywords (cannot be identifiers):
+  `agent all and as await break cancel const continue else enum false fn for
+  from if import in is let memory module none not or parallel pub race raise
+  record requires return revise raises sequence session spawn task test then
+  timeout to tool true type uses verified verify when while with workflow`.
+- Contextual keywords (keywords only inside their clause or declaration, usable
+  as field and argument names elsewhere): `allow bench candidate current
+  default delete gate idle keep keyed kind limit max messages model namespace
+  persist promote purpose query read rollback scope version write`.
+
+## 3.2 Grammar (EBNF)
+
+`NL` is a newline token; `{ X }` is zero or more; `[ X ]` is optional; `|` is
+alternation; `UPPER` names are terminals or lexical classes.
+
+```ebnf
+file          = { NL } { top_item } ;
+top_item      = declaration | statement ;
+declaration   = [ "pub" ] ( module_decl | import_decl | record_decl | enum_decl
+              | type_decl | const_decl | fn_decl | tool_decl | workflow_decl
+              | agent_decl | memory_decl | session_decl | revise_decl
+              | test_decl ) ;
+
+(* ---------- modules ---------- *)
+module_decl   = "module" dotted_name NL ;
+import_decl   = "import" dotted_name [ "as" IDENT ] NL ;
+dotted_name   = IDENT { "." IDENT } ;
+
+(* ---------- functions, tools, workflows ---------- *)
+fn_decl       = "fn" IDENT [ type_params ] "(" [ params ] ")" [ "->" type ]
+                { clause } block ;
+workflow_decl = "workflow" IDENT "(" [ params ] ") [ "->" type ]
+                { clause } block ;
+tool_decl     = "tool" IDENT "(" [ params ] ")" [ "->" type ]
+                { tool_clause } block ;
+params        = param { "," param } [ "," ] ;
+param         = [ "move" ] IDENT ":" type [ "=" expr ] ;
+type_params   = "<" IDENT { "," IDENT } ">" ;
+clause        = uses_clause | raises_clause | requires_clause | ensures_clause ;
+tool_clause   = clause
+              | "purpose" STRING
+              | "version" SEMVER ;
+uses_clause   = "uses" cap { "," cap } ;
+cap           = dotted_name [ "(" [ args ] ")" ] ;
+raises_clause = "raises" ( type | "never" ) ;
+requires_clause = "requires" expr ;
+ensures_clause  = "ensures" expr ;          (* `result` names the return value *)
+
+(* ---------- agents ---------- *)
+agent_decl    = "agent" IDENT { agent_clause } "{" { NL | agent_member } "}" ;
+agent_clause  = "purpose" STRING
+              | "model" ( "none" | STRING )
+              | "messages" type
+              | uses_clause | raises_clause ;
+agent_member  = fn_member | task_decl ;
+fn_member     = "fn" IDENT "(" [ params ] ")" [ "->" type ] { clause } block ;
+task_decl     = "task" IDENT "(" [ params ] ")" [ "->" type ] { clause } block ;
+
+(* ---------- memory ---------- *)
+memory_decl   = "memory" IDENT { memory_clause } ;
+memory_clause = "kind" ( "kv" | "table" ) "of" type "keyed" "by" ( IDENT | "text" )
+                [ "version" INT ]
+              | "namespace" STRING
+              | "ttl" [ "default" | "max" ] DURATION
+              | "allow" mem_op "{" IDENT { "," IDENT } "}" ;
+mem_op        = "read" | "write" | "delete" | "query" ;
+session_decl  = "session" "memory" IDENT { session_clause } ;
+session_clause = "scope" ( "run" | "agent" | "workflow" )
+               | "ttl" [ "idle" ] DURATION
+               | "persist" BOOL
+               | "namespace" STRING
+               | "allow" mem_op "{" IDENT { "," IDENT } "}" ;
+
+(* ---------- data types ---------- *)
+record_decl   = "record" IDENT [ type_params ] "{" { NL | field [ "," ] } "}" ;
+field         = IDENT ":" type [ "=" expr ] ;
+enum_decl     = "enum" IDENT [ type_params ] "{" { NL | case [ "," ] } "}" ;
+case          = IDENT [ "(" type { "," type } ")" | "{" { field } "}" ] ;
+type_decl     = "type" IDENT "=" type NL ;
+const_decl    = "const" IDENT ":" type "=" expr NL ;
+
+(* ---------- tool evolution ---------- *)
+revise_decl   = "revise" IDENT "{" { NL | revise_item } "}" ;
+revise_item   = "candidate" IDENT "from" STRING "as" SEMVER NL
+              | "gate" expr NL
+              | "promote" SEMVER "when" expr NL
+              | "else" "keep" "current" NL
+              | "rollback" "to" SEMVER "when" expr NL ;
+
+(* ---------- tests ---------- *)
+test_decl     = "test" [ IDENT ] STRING block ;
+
+(* ---------- statements ---------- *)
+block         = "{" { NL | ";" | statement } "}" ;
+statement     = let_stmt | assign_stmt | return_stmt | raise_stmt | verify_stmt
+              | for_stmt | while_stmt | break_stmt | continue_stmt | expr_stmt ;
+let_stmt      = "let" pattern [ ":" type ] "=" expr NL ;
+assign_stmt   = place ( "=" | "+=" | "-=" ) expr NL ;
+place         = IDENT { "." IDENT | "[" expr "]" } ;
+return_stmt   = "return" [ expr ] NL ;
+raise_stmt    = "raise" expr NL ;
+verify_stmt   = "verify" expr [ "else" ( raise_stmt | block ) ] NL ;
+for_stmt      = "for" pattern "in" expr block ;
+while_stmt    = "while" expr block ;
+break_stmt    = "break" NL ;
+continue_stmt = "continue" NL ;
+expr_stmt     = expr NL ;
+
+(* ---------- expressions ---------- *)
+expr          = await_expr ;
+await_expr    = "await" expr | or_expr ;
+or_expr       = and_expr { "or" and_expr } ;
+and_expr      = not_expr { "and" not_expr } ;
+not_expr      = "not" not_expr | compare ;
+compare       = add { ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) add
+                    | "is" test_pattern } ;
+add           = mul { ( "+" | "-" ) mul } ;
+mul           = unary { ( "*" | "/" | "%" ) unary } ;
+unary         = "-" unary | postfix ;
+postfix       = primary { call_suffix | "." IDENT | "[" expr "]" | "?" } ;
+call_suffix   = [ type_args ] "(" [ args ] ")" ;
+type_args     = "<" type { "," type } ">" ;
+args          = arg { "," arg } [ "," ] ;
+arg           = [ IDENT ":" ] expr ;
+primary       = INT | FLOAT | DURATION | STRING | RAW_STRING | "true" | "false"
+              | "none" | IDENT | "(" expr ")"
+              | "[" [ expr { "," expr } [ "," ] ] "]"
+              | record_literal
+              | if_expr | when_expr
+              | parallel_expr | all_expr | race_expr | sequence_expr
+              | timeout_expr | verified_expr
+              | spawn_expr | cancel_expr | with_expr ;
+record_literal = [ IDENT ] "{" [ field_init { "," field_init } [ "," ] ] "}" ;
+field_init    = IDENT [ ":" expr ] ;
+if_expr       = "if" expr block [ "else" ( if_expr | block ) ] ;
+when_expr     = "when" expr "{" { NL | arm } "}" ;
+arm           = pattern [ "if" expr ] "=>" ( expr | block ) [ "," | NL ] ;
+parallel_expr = "parallel" [ "(" "limit" ":" expr ")" ] "{" entries "}" ;
+all_expr      = "all" "{" entries "}" ;
+race_expr     = "race" "{" { NL | race_entry [ "," ] } "}" ;
+sequence_expr = "sequence" block ;
+timeout_expr  = "timeout" "(" expr ")" block ;
+verified_expr = "verified" block ;
+spawn_expr    = "spawn" expr ;
+cancel_expr   = "cancel" expr ;
+with_expr     = "with" expr block ;          (* scoped test double or narrowed context *)
+entries       = [ NL | entry { ( "," | NL ) entry } [ "," | NL ] ] ;
+entry         = IDENT ":" expr ;
+race_entry    = [ IDENT ":" ] expr ;
+
+(* ---------- patterns ---------- *)
+pattern       = "_" | IDENT | literal
+              | "some" "(" pattern ")" | "none"
+              | "ok" "(" pattern ")" | "err" "(" pattern ")"
+              | IDENT "(" pattern { "," pattern } ")"
+              | record_pattern ;
+record_pattern = [ IDENT ] "{" [ field_pattern { "," field_pattern } [ "," ] ] "}" ;
+field_pattern = IDENT [ ":" pattern ] ;
+test_pattern  = "_" | literal | "none"
+              | "some" "(" test_pattern ")" | "ok" "(" test_pattern ")"
+              | "err" "(" test_pattern ")"
+              | "(" test_pattern { "|" test_pattern } ")"
+              | IDENT [ "(" [ test_pattern { "," test_pattern } ] ")" ] ;
+literal       = INT | FLOAT | DURATION | STRING | "-" INT | "true" | "false" ;
+
+(* ---------- types ---------- *)
+type          = "bool" | "int" | "uint" | "float" | "text" | "bytes" | "duration"
+              | "unit"
+              | "maybe" "<" type ">"
+              | "list" "<" type ">"
+              | "map" "<" type "," type ">"
+              | "Outcome" "<" type [ "," type ] ">"
+              | "Task" "<" type [ "," type ] ">"
+              | "Channel" "<" type ">"
+              | "Stream" "<" type ">"
+              | "Tool" "<" type "," type ">"
+              | "fn" "(" [ type { "," type } ] ")" [ "->" type ]
+              | "{" [ field_type { "," field_type } [ "," ] ] "}"
+              | dotted_name [ "<" type { "," type } ">" ] ;
+field_type    = IDENT ":" type ;
+```
+
+`SEMVER = INT "." INT "." INT [ "-" IDENT { "." IDENT } ]` and
+`BOOL = "true" | "false"`.
+
+## 3.3 Parsing notes (the reasons for the awkward parts)
+
+1. **`parallel`/`all`/`race` arms are named entries** (`name: expr`). A named
+   entry gives the result a statically known record field and a stable trace
+   name. `race` arm names are optional because only the winner's value is
+   returned.
+2. **Brace ambiguity is resolved by position.** After `if`, `for`, `while`,
+   `fn`, `tool`, `sequence`, `verified`, `timeout(...)`, `else`, and arm arrows,
+   `{` starts a block. After `=`, `(`, `[`, `,`, `return`, `raise`, `=>`, and
+   binary operators, `{` starts a record literal. A record literal cannot be a
+   bare statement.
+3. **Type arguments versus less-than.** In `call_suffix`, `<` begins type
+   arguments only when the identifier names a generic function or when the
+   tokens parse as types and end with `>(`. The formatter always prints
+   `f<Type>(x)` without a space; `a < b` with spaces is always comparison.
+4. **Durations are literals, not suffixes on expressions.** `timeout(2s)` takes
+   a `duration` value; `2s + 500ms` is a duration addition.
+5. **`when` is the only pattern-matching form.** There is no `match` keyword,
+   no `case ... break`, and no `switch` fallthrough. `x is pattern` is a
+   non-binding test; `when` binds.
+6. **`verified { ... }` is an expression.** It evaluates to an `Outcome` with
+   an attached report (`outcome.report`). It is not a statement, so reports can
+   be stored, returned, compared, or passed to a tool.
+7. **Clauses are ordered-free before the body.** `uses`, `raises`, `requires`,
+   `ensures`, `purpose`, `version` can appear in any order before `{`; the
+   formatter prints them in the canonical order above.
+8. **Agent members are `fn` (private helper) and `task` (delegable).** A task
+   is the unit another agent or coordinator calls; helpers are not reachable
+   through the agent handle.
+9. **Memory declarations have no body.** They declare schema, namespace, TTL,
+   and access policy. Operations (`get`, `put`, `find`, ...) are methods on the
+   declared name, checked against the declaration.
+10. **`revise` is declarative.** Gates are ordinary expressions over built-in
+    gate values (`tests(...)`, `bench(...)`, `permissions(...)`,
+    `verified(...)`, `review_approved`). The runtime evaluates gates, never the
+    candidate, during the permission and test phases.
+11. **`with expr block` installs a scoped layer for the block.** It is used for
+    test doubles (`with net.stub(...) { ... }`) and for narrowing a capability
+    context. The layer ends when the block ends; it can only replace or narrow
+    authority in tests or by host policy, never widen a production grant.
+
+## 3.4 Proof subset (implemented in Blood in stage 1)
+
+The vertical slice in `proof/` implements this subset with the same syntax:
+
+- comments, integers, durations (`ms`, `s`, `m`), text with `${}` interpolation,
+  raw strings, `true`/`false`
+- `fn` and `tool` declarations with typed parameters, return type, and skipped
+  clauses (`uses`, `raises`, `requires`, `ensures`, `purpose`, `version`)
+- top-level `let` and expression statements (scripts), `let`, `verify ... else
+  raise ...`, `raise`, `return` (top level of a function body), `if`/`else`
+- expressions: calls (built-ins and user functions/tools), arithmetic and
+  comparison, `and`/`or`/`not`, text concatenation with `+`, lists, field
+  access, `?` unwrapping, record literals, `if` expressions
+- concurrency: `parallel { ... }`, `all { ... }`, `race { ... }` (two arms),
+  `timeout(d) { ... }`, `sequence { ... }`
+- built-ins: `print`, `sleep`, `len`, `str`
+
+Not in the proof subset: modules/imports, the static type checker, records and
+enums as declarations, `when`, loops, `with`, agents, memory, `revise`, `test`
+declarations, `spawn`/`await`/`cancel`, `verified` blocks, `is` patterns.
+Those are specified here and scheduled in `13-roadmap.md`.
