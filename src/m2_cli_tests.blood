@@ -231,7 +231,7 @@ test "m2 cli: tool schema from a single file and argument parsing" {
     }
     match parse_args(["tool".clone(), "schema".clone(), "."]) {
         .Ok(_) => assert false,
-        .Err(e) => e.contains("usage: tempo tool schema"),
+        .Err(e) => assert e.contains("usage: tempo tool schema"),
     }
     match parse_args(["pkg".clone(), "lock".clone()]) {
         .Ok(Command.PkgLock) => {},
@@ -259,11 +259,11 @@ test "m2 cli: tool schema from a single file and argument parsing" {
     }
     match parse_args(["pkg".clone(), "add".clone(), "util".clone()]) {
         .Ok(_) => assert false,
-        .Err(e) => e.contains("usage: tempo pkg add"),
+        .Err(e) => assert e.contains("usage: tempo pkg add"),
     }
     match parse_args(["pkg".clone(), "wat".clone()]) {
         .Ok(_) => assert false,
-        .Err(e) => e.contains("unknown pkg command"),
+        .Err(e) => assert e.contains("unknown pkg command"),
     }
 }
 
@@ -273,4 +273,3 @@ test "m2 cli: display helpers" {
     assert pcmd_display_target("m12__x__y".clone()) == "x__y"
     assert pcmd_display_target("m__x".clone()) == "m__x"
 }
-
