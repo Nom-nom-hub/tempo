@@ -294,7 +294,7 @@ test "m5 real: forced kill mid-run and resume skips committed steps" {
         m5_sh("rm -rf /tmp/m5rt/killstate /tmp/m5rt/killmem /tmp/m5rt/kill1.log /tmp/m5rt/wl1.txt /tmp/m5rt/ws1.txt /tmp/m5rt/killpkg && mkdir -p /tmp/m5rt/killpkg".clone(), base.clone())
         m5_pkg_files("/tmp/m5rt/killpkg".clone(), m5_demo_pkg(), m5_demo_src())
         let kill_py = r#"import os, subprocess, time, tempfile
-root = tempfile.gettempdir()
+root = os.environ.get('M5_TMP', tempfile.gettempdir())
 exe = os.path.join(root, 'tempo-bin.exe')
 pkg = os.path.join(root, 'm5rt', 'killpkg')
 log = open(os.path.join(root, 'm5rt', 'kill1.log'), 'wb')
@@ -302,6 +302,8 @@ env = os.environ.copy()
 env['TEMPO_STATE_DIR'] = os.path.join(root, 'm5rt', 'killstate')
 env['TEMPO_MEMORY_DIR'] = os.path.join(root, 'm5rt', 'killmem')
 env['HOME'] = root
+env['TEMP'] = root
+env['TMP'] = root
 p = subprocess.Popen([exe, 'run', pkg], env=env, stdout=log, stderr=subprocess.STDOUT)
 journal = os.path.join(root, 'm5rt', 'killstate', 'journal-default.txt')
 for _ in range(200):
@@ -320,7 +322,7 @@ log.close()
         let _kp = std.sys.write_text("/tmp/m5rt/kill_run.py".clone(), kill_py.clone()) ?? ()
         let killer = r#"case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
-    python /tmp/m5rt/kill_run.py
+    M5_TMP="$(cygpath -w /tmp)" python /tmp/m5rt/kill_run.py > /tmp/m5rt/kill_py.log 2>&1 || true
     ;;
   *)
     (
@@ -339,6 +341,7 @@ log.close()
 esac
 sleep 0.1
 TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin workflow list > /tmp/m5rt/wl1.txt 2>&1
+cat /tmp/m5rt/kill_py.log >> /tmp/m5rt/wl1.txt 2>/dev/null || true
 TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin workflow show flow > /tmp/m5rt/ws1.txt 2>&1
 echo killed-ok
 "#
