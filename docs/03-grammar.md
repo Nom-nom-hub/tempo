@@ -63,7 +63,7 @@ dotted_name   = IDENT { "." IDENT } ;
 (* ---------- functions, tools, workflows ---------- *)
 fn_decl       = "fn" IDENT [ type_params ] "(" [ params ] ")" [ "->" type ]
                 { clause } block ;
-workflow_decl = "workflow" IDENT "(" [ params ] ") [ "->" type ]
+workflow_decl = "workflow" IDENT "(" [ params ] ")" [ "->" type ]
                 { clause } block ;
 tool_decl     = "tool" IDENT "(" [ params ] ")" [ "->" type ]
                 { tool_clause } block ;
@@ -237,7 +237,7 @@ field_type    = IDENT ":" type ;
 5. **`when` is the only pattern-matching form.** There is no `match` keyword,
    no `case ... break`, and no `switch` fallthrough. `x is pattern` is a
    non-binding test; `when` binds.
-6. **`verified { ... }` is an expression.** It evaluates to an `Outcome` with
+6. **`verified { ... }` is an expression** that evaluates to an `Outcome` with
    an attached report (`outcome.report`). It is not a statement, so reports can
    be stored, returned, compared, or passed to a tool.
 7. **Clauses are ordered-free before the body.** `uses`, `raises`, `requires`,
