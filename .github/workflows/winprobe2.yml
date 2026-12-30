@@ -52,30 +52,16 @@ jobs:
           awk '/^tempo\./ {name=$0} /fail cases|timeout cases/ {print "FAILED: " name}' "$RUNNER_TEMP/n.log" | head -20
           echo "---DETAIL---"
           grep -n -A4 -B1 -E 'fail cases|timeout cases' "$RUNNER_TEMP/n.log" | head -60
+          echo "---SKIP---"
+          grep -n -i 'skipped tempo' "$RUNNER_TEMP/n.log" | head -10
 
       - name: diag
         if: always()
         shell: bash
         run: |
           set +e
-          echo "--- m3 marker"; ls -la /tmp/m3w 2>&1 | head -8; cat /tmp/m3w/marker.txt 2>&1
-          echo "--- m4 marks"; ls -la /tmp/m4_flaky_mark /tmp/m4_flaky_done 2>&1
-          echo "--- m5 files"; for f in /tmp/m5rt/kill.pid /tmp/m5rt/kill1.log /tmp/m5rt/wl1.txt /tmp/m5rt/ws1.txt; do echo "-- $f"; cat "$f" 2>&1 | tail -15; done
-          echo "--- m5 resume"; TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem HOME=/tmp /tmp/tempo-bin run /tmp/m5rt/killpkg 2>&1 | tail -20
-          echo "--- m5 show"; TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem HOME=/tmp /tmp/tempo-bin workflow show flow 2>&1 | tail -12
-          echo "--- m7 sym"; ls -la /tmp/m7rt/sym/root 2>&1; readlink /tmp/m7rt/sym/root/link 2>&1; head -c 30 /tmp/m7rt/sym/root/link 2>&1
-          MSYS=winsymlinks:nativestrict ln -s ../secret.txt /tmp/m7rt/sym/root/linkmsys 2>&1; python -c "import os; os.symlink(r'../secret.txt', r'/tmp/m7rt/sym/root/linkpy')" 2>&1
-          ls -la /tmp/m7rt/sym/root 2>&1; readlink /tmp/m7rt/sym/root/linkmsys 2>&1; readlink /tmp/m7rt/sym/root/linkpy 2>&1
-          echo "--- native spawn diag"
-          cat > /tmp/killtest.py <<'PY'
-          import os, subprocess, sys
-          if len(sys.argv) > 2 and sys.argv[1] == 'child':
-              p = subprocess.run([r'C:\Program Files\Git\usr\bin\sh.exe', '-c', sys.argv[2]], capture_output=True, text=True)
-              print('SH', p.stdout.strip().replace('\n', ' | '), p.stderr.strip()[:80])
-              sys.exit(0)
-          print('PYID', os.getpid())
-          for cmd in ['kill -9 $PPID', 'p=$(cat /proc/$PPID/winpid 2>/dev/null || echo $PPID); echo p=$p; kill -f -9 $p', 'p=$(cat /proc/$PPID/winpid 2>/dev/null || echo $PPID); /c/Windows/System32/taskkill.exe //F //PID $p', 'python -c "import os,signal; os.kill(os.getppid(), signal.SIGTERM)"']:
-              r = subprocess.run([sys.executable, __file__, 'child', cmd], capture_output=True, text=True, timeout=15)
-              print('CAND', cmd[:60], 'RC', r.returncode, r.stdout.strip()[:220])
-          PY
-          python /tmp/killtest.py 2>&1 | head -20
+          echo "--- m3"; cat /tmp/m3w/out_debug.txt 2>&1; echo; ls -la /tmp/m3w 2>&1 | head -8
+          echo "--- m4"; cat /tmp/m4_real_dbg.txt 2>&1; echo; ls -la /tmp/m4_flaky_mark /tmp/m4_flaky_done 2>&1
+          echo "--- m5 files"; for f in /tmp/m5rt/kill.pid /tmp/m5rt/kill1.log /tmp/m5rt/wl1.txt /tmp/m5rt/ws1.txt; do echo "-- $f"; cat "$f" 2>&1 | tail -12; done
+          echo "--- m5 out2"; cat /tmp/m5rt/out2_debug.txt 2>&1 | tail -30
+          echo "--- m7 sym"; ls -la /tmp/m7rt/sym/root 2>&1
