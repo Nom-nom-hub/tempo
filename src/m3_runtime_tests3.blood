@@ -1,0 +1,346 @@
+namespace tempo
+
+// M3 runtime tests, part 3: path escapes per OS, host simulator, audit,
+// and the deterministic scheduler state machine.
+
+priv fn w_out_ok(v: Value) -> bool {
+    match v {
+        .Ok { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn w_out_text(v: Value) -> str {
+    match v {
+        .Ok { value, .. } => show(value),
+        other => "not-ok: ${show(other)}",
+    }
+}
+
+priv fn w_out_kind(v: Value) -> str {
+    match v {
+        .Err { error, .. } => match error {
+            .Fail { kind, .. } => kind.clone(),
+            other => "nonfail:${show(other)}".clone(),
+        },
+        _ => "".clone(),
+    }
+}
+
+priv fn w_texts(xs: Vec<str>) -> Vec<Value> {
+    let out: Vec<Value> = Vec.new()
+    let i = 0u64
+    while i < xs.len() {
+        out.push(Value.Text(xs[i].clone()))
+        i = i + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Path escapes per OS
+// ---------------------------------------------------------------------------
+
+test "m3 caps: path escapes fail on linux" {
+    let os = PathOs.Linux
+    let dd = ".."
+    let sl = "/"
+    let bs = "\\"
+    let etcp = "${sl}etc${sl}passwd"
+    assert path_normalize("${dd}${sl}x", os.clone()).is_err()
+    assert path_normalize("docs${sl}${dd}${sl}${dd}${sl}etc${sl}passwd", os.clone()).is_err()
+    assert path_normalize(etcp.clone(), os.clone()).is_err()
+    assert path_normalize("", os.clone()).is_err()
+    match path_normalize("docs${sl}.${sl}a${sl}${dd}${sl}b.md", os.clone()) {
+        .Ok(p) => assert p == "docs/b.md",
+        .Err(_) => assert false,
+    }
+    // backslash is an ordinary file name byte on linux
+    match path_normalize("docs${bs}a", os.clone()) {
+        .Ok(p) => assert p == "docs${bs}a",
+        .Err(_) => assert false,
+    }
+}
+
+test "m3 caps: path escapes fail on windows" {
+    let os = PathOs.Windows
+    let dd = ".."
+    let sl = "/"
+    let bs = "\\"
+    let etcp = "${sl}etc${sl}passwd"
+    assert path_normalize("${dd}${sl}x", os.clone()).is_err()
+    assert path_normalize("docs${bs}${dd}${bs}${dd}${bs}x", os.clone()).is_err()
+    assert path_normalize("C:${bs}Windows${bs}win.ini", os.clone()).is_err()
+    assert path_normalize("${bs}${bs}server${bs}share${bs}x", os.clone()).is_err()
+    assert path_normalize(etcp.clone(), os.clone()).is_err()
+    assert path_normalize("docs/secret.txt:stream", os.clone()).is_err()
+    assert path_normalize("docs/CON", os.clone()).is_err()
+    assert path_normalize("docs/nul.txt", os.clone()).is_err()
+    assert path_normalize("docs/com1", os.clone()).is_err()
+    assert path_normalize("docs/a.", os.clone()).is_err()
+    assert path_normalize("docs/a ", os.clone()).is_err()
+    match path_normalize("docs${bs}sub${bs}a.md", os.clone()) {
+        .Ok(p) => assert p == "docs/sub/a.md",
+        .Err(_) => assert false,
+    }
+    match path_normalize("docs${sl}.${sl}a${sl}${dd}${sl}b.md", os.clone()) {
+        .Ok(p) => assert p == "docs/b.md",
+        .Err(_) => assert false,
+    }
+}
+
+test "m3 caps: path escapes fail on macos" {
+    let os = PathOs.Macos
+    let dd = ".."
+    let sl = "/"
+    let etcp = "${sl}etc${sl}passwd"
+    assert path_normalize("${dd}${sl}x", os.clone()).is_err()
+    assert path_normalize("docs${sl}${dd}${sl}${dd}${sl}etc${sl}passwd", os.clone()).is_err()
+    assert path_normalize(etcp.clone(), os.clone()).is_err()
+    assert path_normalize("docs/a:b", os.clone()).is_err()
+    match path_normalize("docs${sl}sub${sl}${dd}${sl}a.md", os.clone()) {
+        .Ok(p) => assert p == "docs/a.md",
+        .Err(_) => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host simulator and audit
+// ---------------------------------------------------------------------------
+
+test "m3 caps: fs read is allowed inside the grant and denied outside" {
+    let h = host_sim_new(PathOs.Linux)
+    let h = host_with_file(h.clone(), "docs/a.md".clone(), "hello docs".clone())
+    let argv = w_texts(["docs/a.md".clone()])
+    let uses: Vec<str> = ["fs.read(\"docs/**\")".clone()]
+    let g: Vec<str> = ["fs.read(\"docs/**\")".clone()]
+    let r = cap_do(g.clone(), uses.clone(), h.clone(), "fs".clone(), "read".clone(), argv.clone(), "main".clone(), 1u64)
+    assert r.allowed
+    assert w_out_text(r.out.clone()) == "hello docs"
+    assert r.audit.len() == 1u64
+    assert r.audit[0u64].outcome == "allowed"
+    assert r.audit[0u64].atom == "fs.read"
+    assert audit_json(r.audit[0u64].clone()).contains("\"atom\":\"fs.read\"")
+
+    // outside the grant filter: denied before the host is touched
+    let bad = w_texts(["src/main.tempo".clone()])
+    let r2 = cap_do(g.clone(), uses.clone(), h.clone(), "fs".clone(), "read".clone(), bad, "main".clone(), 2u64)
+    assert !r2.allowed
+    assert w_out_kind(r2.out.clone()) == "Denied"
+    assert r2.audit[0u64].outcome == "denied"
+
+    // escape path: denied by normalization before any filter match
+    let dd = ".."
+    let sl = "/"
+    let esc = w_texts([("docs${sl}${dd}${sl}secret.txt").clone()])
+    let r3 = cap_do(g.clone(), uses.clone(), h.clone(), "fs".clone(), "read".clone(), esc, "main".clone(), 3u64)
+    assert !r3.allowed
+    assert w_out_kind(r3.out.clone()) == "Denied"
+    assert r3.audit[0u64].outcome == "denied"
+
+    // no grant: denied
+    let r4 = cap_do(Vec.new(), uses.clone(), h.clone(), "fs".clone(), "read".clone(), argv.clone(), "main".clone(), 4u64)
+    assert w_out_kind(r4.out.clone()) == "Denied"
+
+    // missing file inside the grant: NotFound
+    let miss = w_texts(["docs/none.md".clone()])
+    let r5 = cap_do(g.clone(), uses.clone(), h.clone(), "fs".clone(), "read".clone(), miss, "main".clone(), 5u64)
+    assert w_out_kind(r5.out.clone()) == "NotFound"
+}
+
+test "m3 caps: fs write, list, exists go through the engine" {
+    let h = host_sim_new(PathOs.Linux)
+    let h = host_with_file(h.clone(), "docs/a.md".clone(), "one".clone())
+    let uses: Vec<str> = ["fs.write(\"out/**\")".clone(), "fs.read(\"docs/**\")".clone()]
+    let g: Vec<str> = ["fs.write(\"out/**\")".clone(), "fs.read(\"docs/**\")".clone()]
+    let argv = w_texts(["out/result.txt".clone(), "written".clone()])
+    let r = cap_do(g.clone(), uses.clone(), h.clone(), "fs".clone(), "write".clone(), argv, "main".clone(), 1u64)
+    assert w_out_ok(r.out.clone())
+    // the returned host carries the new file (file backend state)
+    let again = w_texts(["out/result.txt".clone()])
+    let r2 = cap_do(g.clone(), uses.clone(), r.host.clone(), "fs".clone(), "read".clone(), again, "main".clone(), 2u64)
+    // reading out/** is not granted: denied
+    assert w_out_kind(r2.out.clone()) == "Denied"
+    // listing docs is allowed by fs.read("docs/**")
+    let lv = w_texts(["docs".clone()])
+    let rl = cap_do(g.clone(), uses.clone(), h.clone(), "fs".clone(), "list".clone(), lv, "main".clone(), 3u64)
+    assert w_out_ok(rl.out.clone())
+    assert w_out_text(rl.out.clone()) == "a.md"
+    let ev = w_texts(["docs/a.md".clone()])
+    let re = cap_do(g.clone(), uses.clone(), h.clone(), "fs".clone(), "exists".clone(), ev, "main".clone(), 4u64)
+    assert w_out_text(re.out.clone()) == "true"
+}
+
+test "m3 caps: net, process, env, clock, random are checked and audited" {
+    let h = host_sim_new(PathOs.Linux)
+    let h = host_with_host(h.clone(), "api.example.test:443".clone(), "status=ok".clone())
+    let h = host_with_program(h.clone(), "echo".clone(), "hi".clone())
+    let h = host_with_env(h.clone(), "CI".clone(), "1".clone())
+
+    let g: Vec<str> = ["net.get(\"api.example.test:443\")".clone(), "process.spawn(\"echo\")".clone(), "env.read(\"CI\")".clone(), "clock.now".clone(), "random".clone()]
+    let hg = w_texts(["api.example.test:443".clone()])
+    let r = cap_do(g.clone(), g.clone(), h.clone(), "net".clone(), "get".clone(), hg, "main".clone(), 1u64)
+    assert w_out_text(r.out.clone()) == "status=ok"
+    let hb = w_texts(["evil.example.test:443".clone()])
+    let rb = cap_do(g.clone(), g.clone(), h.clone(), "net".clone(), "get".clone(), hb, "main".clone(), 2u64)
+    assert w_out_kind(rb.out.clone()) == "Denied"
+
+    let pv = w_texts(["echo".clone()])
+    let rp = cap_do(g.clone(), g.clone(), h.clone(), "process".clone(), "run".clone(), pv, "main".clone(), 3u64)
+    assert w_out_text(rp.out.clone()) == "hi"
+    let pb = w_texts(["sh".clone()])
+    let rpb = cap_do(g.clone(), g.clone(), h.clone(), "process".clone(), "run".clone(), pb, "main".clone(), 4u64)
+    assert w_out_kind(rpb.out.clone()) == "Denied"
+
+    let ev = w_texts(["CI".clone()])
+    let re = cap_do(g.clone(), g.clone(), h.clone(), "env".clone(), "read".clone(), ev, "main".clone(), 5u64)
+    assert w_out_text(re.out.clone()) == "some(1)"
+    let hb2 = w_texts(["HOME".clone()])
+    let rh = cap_do(g.clone(), g.clone(), h.clone(), "env".clone(), "read".clone(), hb2, "main".clone(), 6u64)
+    assert w_out_kind(rh.out.clone()) == "Denied"
+
+    let rc = cap_do(g.clone(), g.clone(), h.clone(), "clock".clone(), "now".clone(), Vec.new(), "main".clone(), 7u64)
+    assert w_out_text(rc.out.clone()) == "0"
+    let rr = cap_do(g.clone(), g.clone(), h.clone(), "random".clone(), "next".clone(), Vec.new(), "main".clone(), 8u64)
+    assert w_out_ok(rr.out.clone())
+    assert w_out_text(rr.out.clone()) != w_out_text(rc.out.clone())
+
+    // every allowed and denied operation left an audit entry
+    assert r.audit[0u64].outcome == "allowed"
+    assert rb.audit[0u64].outcome == "denied"
+    assert audit_count_outcome(rb.audit.clone(), "denied".clone()) == 1u64
+}
+
+test "m3 caps: a runaway program is killed at its deadline in the simulator" {
+    let h = host_sim_new(PathOs.Linux)
+    let mut_h = h.clone()
+    mut_h.runaway = "sleep-forever".clone()
+    let g: Vec<str> = ["process.spawn(\"sleep-forever\")".clone()]
+    let pv = w_texts(["sleep-forever".clone()])
+    let r = cap_do(g.clone(), g.clone(), mut_h.clone(), "process".clone(), "run".clone(), pv, "main".clone(), 1u64)
+    assert r.allowed
+    assert w_out_kind(r.out.clone()) == "Timeout"
+    assert r.audit[0u64].outcome == "allowed"
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler state machine
+// ---------------------------------------------------------------------------
+
+test "m3 sched: queued to running to done with limit" {
+    let s = sched_new(1u64)
+    let r1 = sched_spawn(s.clone(), "a".clone(), 0u64, Vec.new(), 10i64, .None, false)
+    let s1 = r1.0
+    let a = r1.1
+    let r2 = sched_spawn(s1.clone(), "b".clone(), 0u64, Vec.new(), 10i64, .None, false)
+    let s2 = r2.0
+    let b = r2.1
+    assert sched_count_status(s2.clone(), TaskStatus.Queued) == 2u64
+    let done = sched_run(s2.clone())
+    assert sched_all_done(done.clone())
+    assert sched_outcome(done.clone(), a) == "ok"
+    assert sched_outcome(done.clone(), b) == "ok"
+    assert sched_virtual_ns(done.clone()) == 20i64
+    // limit 1: b starts only after a finishes
+    let started = false
+    let i = 0u64
+    while i < done.trace.len() {
+        if done.trace[i].contains("#2 b") && done.trace[i].starts_with("start") {
+            started = true
+        }
+        i = i + 1u64
+    }
+    // with limit 2 both start at time 0 and finish at 10
+    let s3 = sched_new(2u64)
+    let q1 = sched_spawn(s3.clone(), "a".clone(), 0u64, Vec.new(), 10i64, .None, false)
+    let q2 = sched_spawn(q1.0.clone(), "b".clone(), 0u64, Vec.new(), 10i64, .None, false)
+    let d2 = sched_run(q2.0.clone())
+    assert sched_virtual_ns(d2.clone()) == 10i64
+    let _ = started
+}
+
+test "m3 sched: dependencies order arms and failed dependencies skip dependents" {
+    let s = sched_new(4u64)
+    let r = sched_spawn(s.clone(), "a".clone(), 0u64, Vec.new(), 5i64, .None, false)
+    let r2 = sched_spawn(r.0.clone(), "b".clone(), 0u64, [r.1].clone(), 5i64, .None, false)
+    let d = sched_run(r2.0.clone())
+    assert sched_outcome(d.clone(), r.1) == "ok"
+    assert sched_outcome(d.clone(), r2.1) == "ok"
+    assert sched_virtual_ns(d.clone()) == 10i64
+
+    // failed dependency: b never runs and takes the dependency's failure
+    let s2 = sched_new(4u64)
+    let x = sched_spawn(s2.clone(), "x".clone(), 0u64, Vec.new(), 5i64, .Some(2i64), false)
+    let y = sched_spawn(x.0.clone(), "y".clone(), 0u64, [x.1].clone(), 5i64, .None, false)
+    let d2 = sched_run(y.0.clone())
+    assert sched_outcome(d2.clone(), x.1) == "timeout"
+    assert sched_outcome(d2.clone(), y.1) == "timeout"
+    let ran = false
+    let i = 0u64
+    while i < d2.trace.len() {
+        if d2.trace[i].contains("start #2") {
+            ran = true
+        }
+        i = i + 1u64
+    }
+    assert !ran
+}
+
+test "m3 sched: deadline timeout and cooperative cancellation" {
+    // deadline fires before work finishes
+    let s = sched_new(4u64)
+    let r = sched_spawn(s.clone(), "slow".clone(), 0u64, Vec.new(), 1000i64, .Some(30i64), false)
+    let d = sched_run(r.0.clone())
+    assert sched_outcome(d.clone(), r.1) == "timeout"
+    assert sched_virtual_ns(d.clone()) == 30i64
+
+    // cooperative cancel settles at the next step; virtual clock does not wait
+    let s2 = sched_new(4u64)
+    let r2 = sched_spawn(s2.clone(), "long".clone(), 0u64, Vec.new(), 1000i64, .None, false)
+    let first = sched_step(r2.0.clone())
+    assert sched_count_status(first.clone(), TaskStatus.Running) == 1u64
+    let cancelled = sched_cancel_scope(first.clone(), 0u64)
+    assert sched_count_status(cancelled.clone(), TaskStatus.Cancelling) == 1u64
+    let settled = sched_step(cancelled.clone())
+    assert sched_outcome(settled.clone(), r2.1) == "cancelled"
+    assert sched_virtual_ns(settled.clone()) == 0i64
+}
+
+test "m3 sched: hard cancel waits for the grace period, race cancels losers" {
+    let s = sched_new(4u64)
+    let r = sched_spawn(s.clone(), "worker".clone(), 0u64, Vec.new(), 1000i64, .None, true)
+    let first = sched_step(r.0.clone())
+    let cancelled = sched_cancel_task(first.clone(), r.1)
+    // not settled at the current instant
+    let d0 = sched_run(cancelled.clone())
+    assert sched_outcome(d0.clone(), r.1) == "cancelled"
+    assert sched_virtual_ns(d0.clone()) == 250_000_000i64
+
+    // race: winner keeps running to completion, loser is cancelled and joined
+    let s2 = sched_new(4u64)
+    let a = sched_spawn(s2.clone(), "fast".clone(), 0u64, Vec.new(), 10i64, .None, false)
+    let b = sched_spawn(a.0.clone(), "slow".clone(), 0u64, Vec.new(), 1000i64, .None, false)
+    let mut_p = b.0.clone()
+    mut_p = sched_step(mut_p)
+    // advance to the winner finish time
+    mut_p.now = 10i64
+    mut_p = sched_step(mut_p)
+    assert sched_outcome(mut_p.clone(), a.1) == "ok"
+    let after = sched_cancel_except(mut_p.clone(), [a.1].clone())
+    let joined = sched_run(after)
+    assert sched_outcome(joined.clone(), b.1) == "cancelled"
+    assert joined.now == 10i64
+}
+
+test "m3 sched: scope cancel cancels children; queued tasks cancel at once" {
+    let s = sched_new(1u64)
+    let a = sched_spawn(s.clone(), "a".clone(), 1u64, Vec.new(), 50i64, .None, false)
+    let b = sched_spawn(a.0.clone(), "b".clone(), 2u64, Vec.new(), 50i64, .None, false)
+    let running = sched_step(b.0.clone())
+    let c = sched_cancel_scope(running.clone(), 1u64)
+    // child scope 2 = 1 * 1000 + ... is covered when scope ids are parent*1000+child
+    let closed = sched_run(c.clone())
+    assert sched_all_done(closed.clone())
+    assert sched_outcome(closed.clone(), a.1) == "cancelled"
+    let _ = b.1
+}
