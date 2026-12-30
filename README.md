@@ -4,25 +4,42 @@ A scripting language engineered for AI agents: native primitives for parallel
 work, tools, agent coordination, persistent memory, verified results, and
 capability-scoped system access. Implemented in [Blood](https://github.com/anomalyco/blood).
 
-Status: **M6 tool evolution, verification polish, and optional models** on top of **M5 workflows, agents, and durable memory**, **M4 tool system and on-disk registry**, **M3 runtime engine, scheduler, capabilities, workers (model), memory (model), and reports**, **M2 types, modules, packages, and tools as declarations**, and **M1 grammar/checker/evaluator**. The Blood package in `src/` contains the grammar, checker, evaluator,
+Status: **M7 hardening, security review, and 0.1.0 release** on top of **M6 tool evolution, verification polish, and optional models**, **M5 workflows, agents, and durable memory**, **M4 tool system and on-disk registry**, **M3 runtime engine, scheduler, capabilities, workers (model), memory (model), and reports**, **M2 types, modules, packages, and tools as declarations**, and **M1 grammar/checker/evaluator**. The Blood package in `src/` contains the grammar, checker, evaluator,
 modules, packages, tools registry and pipeline, workflow journal, agents,
 durable memory (table/session, migrations, optimistic concurrency), MCP
 server, gated tool revision (`revise` with tests/bench/verified/permissions/
 review/canary gates, audit log, rollback), the `model.ask` adapter, `verified`
-check reports, retry helpers, and the `tempo` CLI. M0 research, specs, the proof slice, and the
-original syntax samples are still in `docs/` and `proof/`.
+check reports, retry helpers, the `tempo doctor` toolchain check, the M7
+security fixes, and the `tempo` CLI. M0 research, specs, the proof slice, and
+the original syntax samples are still in `docs/` and `proof/`.
 
 ## Layout
 
 | Path | What it is |
 | --- | --- |
-| `src/` | Blood package `tempo`: lexer, parser, checker, evaluator, modules, packages, tools, CLI, tests |
+| `src/` | Blood package `tempo`: lexer, parser, checker, evaluator, modules, packages, tools, CLI, `doctor`, tests |
 | `examples/` | Five runnable M1 programs (`tool`, `parallel`, `agent`, `memory`, `verify`), `package/` (M2), `toolpkg/` and `tooluser/` (M4), `m5/` (M5 workflow + agents + durable memory), `m6/` (M6 revise + rollback + model.ask) |
 | `tests/` | Fixtures for checker accept/reject cases, packages, and tool schema snapshots |
-| `docs/` | 13 spec documents (grammar, semantics, types, parallel, tools, agents, memory, security, runtime, platform, roadmap) |
+| `docs/` | 14 spec and review documents (grammar, semantics, types, parallel, tools, agents, memory, security, runtime, platform, roadmap, M7 security review) plus `CHANGELOG.md` |
 | `docs/samples/` | The five original stage 1 syntax samples, unchanged (target design for M2+) |
 | `proof/` | Stage 1 proof slice with its own 14 tests (still green) |
+| `site/` | Small static documentation site, deployed to GitHub Pages at https://nom-nom-hub.github.io/tempo/ |
+| `.github/workflows/` | CI matrix (Linux, macOS arm64, Windows), docs site publish, and `v*` release archives |
 | `LICENSE` | MIT |
+
+## Install 0.1.0
+
+Prebuilt archives contain the native `tempo` binary:
+
+```sh
+# Linux x86-64
+mkdir -p ~/.local/bin && curl -fsSL https://github.com/Nom-nom-hub/tempo/releases/download/v0.1.0/tempo-0.1.0-linux-x86_64.tar.gz | tar -xz -C ~/.local/bin
+# macOS arm64
+mkdir -p ~/.local/bin && curl -fsSL https://github.com/Nom-nom-hub/tempo/releases/download/v0.1.0/tempo-0.1.0-macos-arm64.tar.gz | tar -xz -C ~/.local/bin
+# Windows x86-64 (PowerShell)
+Invoke-WebRequest https://github.com/Nom-nom-hub/tempo/releases/download/v0.1.0/tempo-0.1.0-windows-x86_64.zip -OutFile "$env:TEMP\tempo.zip"; Expand-Archive "$env:TEMP\tempo.zip" -DestinationPath "$env:USERPROFILE\bin" -Force
+```
+Put `~/.local/bin` or `%USERPROFILE%\bin` on `PATH`. Release notes are in `docs/CHANGELOG.md`; the docs site is https://nom-nom-hub.github.io/tempo/.
 
 ## Quickstart
 
@@ -31,8 +48,8 @@ Requires Blood 0.0.26 or newer (`blood --version`).
 ```sh
 cd src
 blood check                  # type, ownership, effect, and service checks
-blood test --engine vm       # 191 picked, 166 executed, 166 passed, 25 native-only refused
-blood test --engine native   # with Clang 16+: 191 picked, 134 executed, 134 passed, 57 VM-fiber refused
+blood test --engine vm       # 202 picked, 170 executed, 170 passed, 32 refused
+blood test --engine native   # with Clang 16+: 202 picked, 145 executed, 145 passed, 57 refused
 ```
 
 The VM test run needs no Clang. It covers the lexer, parser errors, checker
@@ -42,11 +59,12 @@ package linking, manifest and lock integrity, tool JSON Schema snapshots,
 the declared-state registry and pipeline, tool tests with stub capabilities,
 the test runner, CLI pure functions, packages, M4 tools/MCP builders, M5
 workflow/agent/mailbox/memory unit tests, M6 revise-gate/model/retry unit
-tests, and all five M1 examples (checked, run, and compared with their
-documented output). The native run adds real files, locks, workers, workflow
-kill/resume, durable memory migrations and concurrency, inspect commands, live
-MCP streaming, M6 revise/approve/canary/rollback with audit, and candidate
-memory isolation.
+tests, M7 doctor and security unit tests, and all five M1 examples (checked,
+run, and compared with their documented output). The native run adds real
+files, locks, workers, workflow kill/resume, durable memory migrations and
+concurrency, inspect commands, live MCP streaming, M6 revise/approve/canary/
+rollback with audit, candidate memory isolation, the M7 security tests, and
+`tempo doctor`.
 
 ### Run the CLI
 
@@ -58,6 +76,7 @@ cd src
 blood run tempo.main -- run ../examples/tool.tempo
 blood run tempo.main -- check ../examples/tool.tempo
 blood run tempo.main -- test ../examples/verify.tempo
+blood run tempo.main -- doctor
 blood run tempo.main -- help
 ```
 
@@ -71,6 +90,7 @@ CLI verbs:
 | --- | --- |
 | `tempo run <file|dir>` | Parse, check, and run a program or package; prints program output |
 | `tempo check <file|dir>` | Parse and type-check a file or package |
+| `tempo doctor` | Check Blood version, Clang, native build path, registry health, memory store writability, and model provider configuration; exits 1 on a failed required check |
 | `tempo test <file|dir>` | Run `test` blocks in a file, a directory of `*.tempo` files, or a package |
 | `tempo tool schema <file|dir> <tool>` | Print the JSON Schema for a tool declaration |
 | `tempo tool register|list|show|activate|call|test|bench|schema` | M4 registry, pipeline, test, benchmark, and schema commands |
@@ -90,15 +110,24 @@ CLI verbs:
 | `tempo help` | Print usage |
 
 `tempo pkg add/fetch/lock` run in the package directory (the one with
-`tempo.pkg`). `path:` dependencies are supported in M2; `github:` sources
-parse and lock but fetching them fails with a clear `E_PKG` message.
+`tempo.pkg`). `path:` and `github:owner/repo@tag` dependencies are fetched;
+M7 validates repository and tag names and passes them to `git` without a
+shell.
 
 Exit codes: 0 success, 1 unhandled failure or failing test, 2 usage, parse, or
 check error. Diagnostics are plain text:
 `path:line:col: error[CODE]: message`.
 
-Native build and tests were run on Linux x86_64 (Blood 0.0.26, Clang 16+)
-for M3–M6. Windows and macOS native builds were not tested here.
+The M7 GitHub Actions matrix runs `blood check`, the VM suite, the native
+build, and the native suite on Ubuntu (Linux x86-64), macOS 15 (arm64), and
+Windows Server 2025 (x86-64). Linux and macOS pass the full suite (202 picked,
+170 VM passed, 145 native passed). Windows passes check, the VM suite
+(170/170), and the native build (`tempo 0.1.0`); 31 native tests fail there
+because their fixtures use POSIX `/bin/sh`, `/tmp`, `ps`, or signals; the
+exact list is in `docs/12-platform.md`. The Windows build was tested only on
+a GitHub-hosted runner, not on a physical Windows machine. To build or test on
+Windows, install Blood 0.0.26 and Clang 16+ (LLVM) and set `BLOOD_CC=clang`
+if Clang is not on `PATH`.
 
 ### M2 package quickstart
 
@@ -293,6 +322,36 @@ persistent worker call 8,122,681 (~8.1 ms), fresh worker call 14,937,164
 See `docs/13-roadmap.md` M4 status. Not tested: Windows/macOS native builds,
 interactive MCP, non-GitHub dependency hosts.
 
+## What M7 adds
+
+- **Security review.** Claim-by-claim review of `docs/10-security.md` in `docs/14-security-review.md`. Fixed findings: symlink escape from a granted filesystem root (F1), `fs.delete` authorized as `fs.write` (F2), MCP `tools/call` using the tool's own `uses` as caller grants (F3), unbounded MCP request lines (F4, now capped at 1,048,576 bytes with a JSON-RPC error and exit 1), shell injection in `github:` dependency fetch (F5), and `process.run` inheriting the full environment (F6, now `PATH` only). Real host call sites now pick path rules from the current target OS (P1). `pkg/tls` is not imported or used; no TLS transport exists. Open items O1–O11 (no HTTPS/DNS/redirects, no OS confinement, missing resource caps, stub secrets, FNV-1a fingerprints, in-memory audit log, CLI `tool call` default grants, path case handling, no grant files/profiles, fake-only model provider, unlocked registry state) are listed with mitigations in `docs/14-security-review.md` §14.4.
+- **`tempo doctor`.** Six one-line checks with pass/fail and a next step when a check fails: Blood version (0.0.26+), Clang, native build path (`src/package.blood`, entry `tempo.main`), registry health, memory store writability, and model provider configuration. It exits 1 on a failed required check. Real output on the Linux test host:
+
+  ```
+  [PASS] blood: blood 0.0.26 (#9278c48e, store vintage #33f2e756)
+  [PASS] clang: /tmp/zigbin/clang: clang version 22.1.8
+  [PASS] native: build path ok: src/package.blood, entry tempo.main
+  [PASS] registry: not created yet (/workspace/homes/a8b661c8b75cb683cb72b080/.tempo/registry/registry-v1.txt)
+  [PASS] memory: writable (/tmp/tempo-m3-memory)
+  [PASS] model: local fake provider ready; remote off
+  ```
+- **Cross-platform CI.** GitHub Actions run `52758173519` on commit `5e205d666b56dd904ca0ac7588da2b2ef900ebf6`: [actions/runs/52758173519](https://github.com/Nom-nom-hub/tempo/actions/runs/52758173519). Ubuntu-latest and macOS-15 pass check, VM (202 picked, 170 passed, 32 refused), build (`tempo 0.1.0`), and native (202 picked, 145 passed, 57 refused). Windows-latest passes check, VM (202 picked, 170 passed, 32 refused), and build; its native leg runs 202 picked, 145 executed, 114 passed, 31 failed, 57 refused. Those 31 are documented POSIX-fixture failures (listed in `docs/12-platform.md`) and the Windows job reports them as known in its summary instead of hiding them; check, VM, and build are required to pass. Portable kill scripts (`ps -A`, `ps -o stat=` zombie fallback) and `path_os_current()` fixed the macOS native leg. The M5 mailbox receive was also fixed to release the shared state lock between polls instead of holding it for the whole wait.
+- **Release 0.1.0.** `tempo version` prints `tempo 0.1.0`. `docs/CHANGELOG.md` has the milestone history. Tag `v0.1.0` builds `tempo-0.1.0-linux-x86_64.tar.gz`, `tempo-0.1.0-macos-arm64.tar.gz`, and `tempo-0.1.0-windows-x86_64.zip` (plus `.sha256` files) in `.github/workflows/release.yml` and attaches them to the GitHub release. Docs site: https://nom-nom-hub.github.io/tempo/.
+- **Tests.** 4 VM unit tests (`src/m7_tests.blood`) and 7 native tests (`src/m7_real_tests.blood`) cover the fixes and `tempo doctor`. Full runs: VM 202 picked, 170 executed, 170 passed, 0 failed, 32 refused; native 202 picked, 145 executed, 145 passed, 0 failed, 57 refused.
+- **Benchmarks.** Medians of three interleaved runs on the Linux x86-64 host (AMD Ryzen 7 3800X, 2 vCPUs, 3.8 GiB RAM, Blood 0.0.26, Clang 22.1.8), before `4c3760aa` vs after the security fixes `1bd7b2cb` (benchmark code unchanged by later M7 fixes):
+
+  | Metric (`tempo m6-bench`) | Before (ns) | After (ns) |
+  | --- | ---: | ---: |
+  | Gate expression evaluation | 737 | 768 |
+  | Model validation | 2472 | 2482 |
+  | `Outcome` construction | 2602 | 2604 |
+  | Model wrapper overhead | 5084 | 5086 |
+  | Fake provider synthesis | 1830 | 1849 |
+  | Model call total | 6925 | 6936 |
+
+  `tempo tool bench` medians before → after: registry lookup 374 → 355 ns, schema validation 1339 → 1349 ns, in-process tool call 4627 → 4582 ns; worker timings on the shared VM were noisy (persistent ~9.7 ms → ~7.2 ms, fresh ~11.2 ms → ~10.5 ms). Method and CI details are in `docs/13-roadmap.md` M7 status.
+- **Not tested / limits.** No physical Windows machine, no macOS machine outside the GitHub runner, and no real local model provider (fake local provider only). Open security items O1–O11 remain open; see `docs/14-security-review.md`.
+
 ## What M6 adds
 
 - **Gated tool evolution (`revise`).** `revise <tool> { candidate ... from "..." as <version>; gate ...; promote ... when ...; else keep current; rollback to ... when canary("...").metric op n }` is parsed, checked (`E_REVISE`), and run by `tempo tool revise <name> [--dry-run] [--candidate <label>] [path]`. Gates for `tests`, `bench`, `verified`, `permissions(...) within permissions(...)`, `review_approved`, and `canary` evaluate on real evidence: `tests`/`verified` run the candidate's named suite in a child `tempo m6-suite` process, `bench` measures the candidate sandboxed worker against the trusted worker pipeline (warmup + 5 wall-time samples), `permissions` compares declared `uses`, `review_approved` reads an approval bound to name, version, and fingerprint written by `tempo tool approve <name> <version> <reviewer> [reason]`, and `canary` reads signals recorded by `tempo tool canary <name> ok|fail|unverified|latency:<ms>`. `--dry-run` prints candidate, gates, promote/rollback lines and writes nothing.
@@ -416,6 +475,8 @@ engine. See `proof/README.md` for what it covers.
 | `docs/11-runtime.md` | Architecture, PAL, diagnostics, stdlib, packages, performance method |
 | `docs/12-platform.md` | Windows, Linux, macOS abstractions and distribution |
 | `docs/13-roadmap.md` | Milestones M0-M8, risks, deliverables map |
+| `docs/14-security-review.md` | M7 claim-by-claim security review: checked, fixed, open items |
+| `docs/CHANGELOG.md` | Milestone history and 0.1.0 release notes |
 
 ## Roadmap in brief
 
@@ -426,7 +487,8 @@ engine. See `proof/README.md` for what it covers.
 - **M4 (done):** tools, registry, tool pipeline, MCP endpoint.
 - **M5 (done):** workflows with journal/resume, agents, durable memory (session, table migrations, optimistic concurrency), inspect commands, live MCP.
 - **M6 (done):** tool evolution (`revise` with gates, isolation, audit, rollback), verification polish (`verified` checks, retry helpers), optional model adapter.
-- **M7 (next):** security hardening and cross-platform 0.1 release. **M8:** evolution and benchmarks.
+- **M7 (done):** security hardening, `tempo doctor`, cross-platform CI matrix, docs site, and 0.1.0 release archives.
+- **M8 (next):** evolution and benchmarks.
 
 Each milestone ends in a working language you can run; details and exit
 criteria are in `docs/13-roadmap.md`.

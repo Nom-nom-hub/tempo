@@ -310,20 +310,25 @@ prints. It is generated from the declaration; it cannot drift from the code.
   `grants` row covers every `uses` entry of that tool (`E_CAP`) before the
   program runs; tool declarations are also checked against grants. A caller
   can call only enabled tools; the tool's own `uses` still gate its body at
-  runtime. `github:owner/repo@tag` dependencies are fetched with `git clone -q
-  --depth 1 --branch <tag>` into `.tempo/pkg-cache/<dep>/<tag>` and listed in
-  `tempo.lock` with their files excluding `.tempo`.
+  runtime. `github:owner/repo@tag` dependencies are fetched into
+  `.tempo/pkg-cache/<dep>/<tag>` and listed in `tempo.lock` with their files
+  excluding `.tempo`. M7 validates `owner/repo` and tag characters and starts
+  `git clone -q --depth 1 --branch <tag>` with an argument vector (no shell);
+  removal uses `Fs.remove_tree` instead of a shell command.
 - **MCP.** `tempo serve --mcp` reads stdin incrementally (M5, see
   `docs/11-runtime.md`), answers each JSON-RPC 2.0 line as soon as its newline
   arrives, and writes one JSON line per request: `initialize` returns
   protocolVersion `2025-06-18` plus `tools` capability; `notifications/
   initialized` has no reply; `ping` returns `{}`; `tools/list` returns active
   registry tools with `name`, `description`, `x-version`, `x-fingerprint`, and
-  `inputSchema`; `tools/call` runs `m4_pipeline_call` with caller grants defaulting
-  to the tool's uses and returns MCP `content: [{type:"text",text:...}]` and
-  `isError` on failure. Unknown methods return JSON-RPC error `-32601`.
-  Live streaming was added in M5: a request is answered before stdin closes;
-  only these methods are implemented/tested.
+  `inputSchema`; `tools/call` runs `m4_pipeline_call` with caller grants from
+  `TEMPO_MCP_GRANTS` (`;;`-separated, empty by default; the tool's own `uses`
+  are never used as caller grants) and returns MCP
+  `content: [{type:"text",text:...}]` and `isError` on failure. Request lines
+  are capped at `M4_MCP_MAX_LINE` = 1,048,576 bytes; a longer line returns a
+  JSON-RPC `-32600` error response and exits 1. Unknown methods return
+  JSON-RPC error `-32601`. Live streaming was added in M5: a request is
+  answered before stdin closes; only these methods are implemented/tested.
 - **MCP and tool tests.** `src/m4_tests.blood` covers JSON parse/dump, schema
   input/output validation, registry versions/fingerprints/conflicts/activation,
   encode/decode, cards, grants, MCP builders, and diagnostic mapping;
@@ -390,3 +395,20 @@ The M6 implementation covers the single-name, selected-candidate subset of
   candidates are not ranked. Candidate suites must be named and callable from
   a `test` block (use `test <tool> "<suite>"` when the tool has `uses` rows).
   Remote model transport is not implemented.
+
+## 7.11 M7 implementation notes
+
+- `tempo doctor` (`src/m7.blood`, `Command.Doctor` in `src/cli.blood`) checks
+  Blood version, Clang, native build path, registry health, memory store
+  writability, and model provider configuration. `tempo help` and the CLI
+  table in `README.md` list it. See `docs/13-roadmap.md` M7 status for real
+  output.
+- Security fixes F1–F6 and P1 are recorded in `docs/14-security-review.md`:
+  physical path containment for the real filesystem host; separate
+  `fs.delete` authorization; MCP caller grants from `TEMPO_MCP_GRANTS`; 1 MiB
+  MCP line cap; validated `github:` repository/tag names passed to `git`
+  without a shell; `process.run` child environment is `PATH` only; and
+  `path_os_current()` for real host path rules.
+- `tempo tool call` still defaults caller grants to the tool's `uses`
+  (`TEMPO_CALLER_GRANTS` overrides); the MCP server now defaults to empty
+  grants (O7 in the review).

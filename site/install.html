@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install Tempo 0.1.0</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+<a class="brand" href="index.html">Tempo</a>
+<nav aria-label="Site">
+<a href="install.html">Install</a>
+<a href="quickstart.html">Quickstart</a>
+<a href="language.html">Language</a>
+<a href="tools.html">Tools</a>
+<a href="agents.html">Agents</a>
+<a href="security.html">Security</a>
+</nav>
+</header>
+<main>
+<h1>Install Tempo 0.1.0</h1>
+<h2>Use a release archive</h2>
+<p>Download one archive from the <a href="https://github.com/Nom-nom-hub/tempo/releases/tag/v0.1.0">v0.1.0 release</a> and put <code>tempo</code> on your path:</p>
+<pre><code># Linux x86-64
+mkdir -p ~/.local/bin &amp;&amp; curl -fsSL https://github.com/Nom-nom-hub/tempo/releases/download/v0.1.0/tempo-0.1.0-linux-x86_64.tar.gz | tar -xz -C ~/.local/bin
+# macOS arm64
+mkdir -p ~/.local/bin &amp;&amp; curl -fsSL https://github.com/Nom-nom-hub/tempo/releases/download/v0.1.0/tempo-0.1.0-macos-arm64.tar.gz | tar -xz -C ~/.local/bin
+# Windows x86-64 (PowerShell)
+Invoke-WebRequest https://github.com/Nom-nom-hub/tempo/releases/download/v0.1.0/tempo-0.1.0-windows-x86_64.zip -OutFile "$env:TEMP\tempo.zip"; Expand-Archive "$env:TEMP\tempo.zip" -DestinationPath "$env:USERPROFILE\bin" -Force</code></pre>
+<p class="note">Make sure <code>~/.local/bin</code> or <code>%USERPROFILE%\bin</code> is on your <code>PATH</code>. The archives include the native binary only.</p>
+<h2>Build from source</h2>
+<p>To build or test Tempo yourself, install Blood 0.0.26 or newer and Clang 16 or newer. On Windows, also install LLVM and set <code>BLOOD_CC=clang</code> if Clang is not on your path.</p>
+<pre><code>cd src
+blood check
+blood test --engine vm
+blood test --engine native
+blood build -o tempo</code></pre>
+<h2>Check the toolchain</h2>
+<pre><code>tempo doctor</code></pre>
+<p><code>tempo doctor</code> prints one line per check: Blood version, Clang, native build path, registry health, memory store writability, and model provider configuration. It exits with code 1 when a required check fails. Run it from the repository root.</p>
+<h2>Platform notes</h2>
+<ul>
+<li><strong>Linux x86-64:</strong> requires glibc 2.27 or newer. The full native test suite passes in CI.</li>
+<li><strong>macOS arm64:</strong> built from the Blood macOS arm64 release. The full native test suite passes in CI on macOS 15; no physical macOS machine was used.</li>
+<li><strong>Windows x86-64:</strong> native build works with Blood 0.0.26, LLVM/Clang 16+, and the Windows SDK. It was tested on a GitHub-hosted Windows runner, not on a physical Windows machine. Check, VM tests, and the native build pass; 31 native tests fail because their fixtures use POSIX shells, paths, or signals. The exact list is in the <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/12-platform.md">platform notes</a>.</li>
+</ul>
+<h2>More detail</h2>
+<p>See <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/12-platform.md">docs/12-platform.md</a> and <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/README.md">README.md</a>.</p>
+</main>
+<footer><p><a href="index.html">Back to index</a></p></footer>
+</body>
+</html>

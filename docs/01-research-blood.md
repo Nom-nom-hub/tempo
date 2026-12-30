@@ -323,7 +323,7 @@ no Clang 16+ means it was not linked or run.
   (2) cross-compiling to Windows from Linux needs real SDK setup, so the
   owner's Windows PC with Clang + MSVC Build Tools is the simpler path;
   (3) keep pure logic in its own file so tests run without the UI stack.
-- License: MIT. Last commit at research time: `e15337e` (2026-12-29, Teck).
+- License: MIT. Last commit at research time: `e15337e` (2026-12-29).
 
 ## 1.7 Exact path to build on the owner's Windows PC
 
