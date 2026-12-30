@@ -1,147 +1,240 @@
-# 10. Security and trust model
+# 10. Security model
 
-Tempo assumes scripts may be written or edited by an AI agent. The model has
-three tiers and one rule: **authority is granted, never assumed.**
+Tempo assumes that scripts, tools, packages, and messages may come from an
+agent or another untrusted source. The default for untrusted code is **no
+authority**: no files, no network, no processes, no environment, no secrets, no
+memory, no model, and hard resource limits.
 
-## 10.1 Trust tiers
+## 10.1 Threat model
 
-| Tier | Who | Authority |
+| Adversary / input | Example | Primary defenses |
 | --- | --- | --- |
-| 0 — Owner | The human owner of the machine/repo, in their own terminal | Full access via `tempo run --ask`: each grant is shown and approved (interactive) or pre-approved by flags; never granted implicitly |
-| 1 — Untrusted script | Any `.tempo` file not approved by the owner; all agent-written or agent-edited scripts by default | **No authority.** Pure computation only, unless the owner grants specific capabilities |
-| 2 — Trusted tools | Tools registered in the project or a granted package, enabled explicitly | Exactly their declared `uses`, narrowed by the project grants and launch profile |
+| Untrusted script (agent-generated) | code written by a model, pasted by a user | zero ambient authority; explicit grants; sandboxed worker; budgets; audit |
+| Untrusted package or tool | a dependency from Git or a registry | capabilities start empty; explicit enable + grants; fingerprint pinning; candidate testing; no build scripts |
+| Untrusted tool output / network data | a web page, API response, file | schema validation at every boundary; no `eval`; output is data, never authority |
+| Malicious or buggy tool | infinite loop, memory bomb, crash | isolated worker process; wall/step/memory/output limits; kill and replace; trap isolation |
+| Prompt-injected agent | instructions hidden in tool output | tool output is plain data; only declared calls and granted capabilities have effect; every action validated and traced |
+| Local attacker on the same machine | reading memory stores or secrets | OS file permissions on data dir; secrets kept out of source and traces; opt-in key store |
+| Supply chain | tampered package or registry entry | content fingerprints in `tempo.lock`; registry refuses mismatched fingerprints; signatures optional |
 
-- Running a script in a project directory does not make it trusted. Trust is
-  granted to **tools** (declared, tested, inspected) and to **capability sets**
-  for a run, not to files in general.
-- An agent working on Tempo code gets tier 1 by default. It can edit files in
-  its own workspace only through whatever authority its own host gives it;
-  Tempo adds no authority for agents.
-- `tempo run --allow-fs=docs/** --allow-net=api.github.com` is the explicit
-  form of a grant. Grants are recorded in the run report.
+Out of scope for the core: a compromised OS or kernel, a malicious host that
+grants itself capabilities, hardware side channels, and denial of service
+against the host outside Tempo's own resource limits.
 
 ## 10.2 Capability model
 
-- **Atoms:** `fs.read`, `fs.write`, `fs.delete`; `net.get`, `net.socket`;
-  `process`, `process.launch`; `env`; `clock`; `random`; `secret("name")`;
-  `memory.read/write/delete/query("ns")`; `model("provider:name")`;
-  `agent.call("name")`; `mcp.call("server")`; `ffi` (never granted to
-  scripts). Each atom carries a resource filter: paths, hosts/ports, program
-  names, env names, secret slots, namespaces, model names, agent names, MCP
-  servers.
-- **Atomicity of authority:** only `fs.write` permits creating or modifying
-  content; `fs.delete` is separate and can only delete under its roots;
-  `net.socket` is separate from `net.get`; `process.launch` (spawn a named
-  program) is separate from `process` (read-only info).
-- **Deny by default:** a context without an atom denies that operation with
-  `Failure.Denied`. The call is refused before the operation touches the OS.
-- **Attenuation only:** contexts can be narrowed only: intersect atoms,
-  intersect filters, remove atoms. No language feature can add authority.
-  `with caps.narrow(...)` (§4.11) and `tool uses` are the narrowing forms.
-- **Where checks happen:**
-  1. **Static:** the checker rejects a function/task/tool body that uses an
-     operation not covered by its declared `uses` (and the caller's `uses` row
-     propagates through calls).
-  2. **Call time (tool boundary):** the invocation pipeline checks the
-     caller's context against the tool's `uses` before input validation.
-  3. **Operation time (enforcement point):** the single PAL wrapper for each
-     atom checks the current task's context immediately before the OS call.
-     This is the authoritative check; the static check is a fast fail.
-  4. **Result:** denials are `Outcome`-visible and traced (operation, atom,
-     filter, task, time) without exposing secret values.
-- **Task context:** each task inherits a narrowed copy of its parent's
-  context. Capability context is immutable per task; passing a `TaskContext`
-  does not carry capabilities beyond the receiver's own context.
+A **capability** is an unforgeable handle to authority, named by an atom and
+narrowed by filters:
 
-## 10.3 Capability table (v0)
+| Atom | Filters (examples) | Grants |
+| --- | --- | --- |
+| `fs.read` | path glob, relative to a granted root | read files and list directories under the roots |
+| `fs.write` | path glob + mode (create/truncate/append) | write files; atomic rename inside the same root |
+| `fs.delete` | path glob | remove files/directories |
+| `net.get`, `net.post`, `net.http`, `net.listen`, `net.socket` | host, port, scheme | make requests or open listeners to named endpoints |
+| `process.spawn` | executable allowlist, optional argv prefix | start named programs with no shell |
+| `env.read` | variable names | read named environment variables |
+| `clock.now` | — | read wall/monotonic time and sleep (virtual clock in tests) |
+| `random` | — | OS or seeded randomness |
+| `secret` | secret slot names | obtain a redacted handle to a secret value |
+| `memory.read/write/delete/query` | namespace names | operate on declared memory stores |
+| `agent.call` | agent type names | start or address instances of named agent types |
+| `model.use` | model profile names | call a model adapter |
+| `channel` | — | create/use typed channels (always local) |
+| `code.load` | module/package names | load additional code at run time (usually empty) |
 
-| Atom | Filter | Representative operations | Denials |
+Rules:
+- **No ambient authority.** A function with no `uses` has no capabilities.
+  Reading a file, opening a socket, reading an env var, using a secret, or
+  calling a model always requires a declared atom.
+- **Intersection at every call.** Effective authority =
+  `callee.uses ∩ caller context ∩ launch grant ∩ package grant`. Every
+  boundary (tool call, agent task, workflow step, worker RPC) recomputes the
+  intersection; a child can never have more authority than its parent.
+- **Attenuation only narrows.** Passing a context with smaller filters or a
+  subset of atoms is always allowed; widening is impossible.
+- **Unforgeable handles.** Capability contexts are created by the runtime at
+  launch; scripts receive handles, never raw tokens. A capability value cannot
+  be serialized, copied out of the process, or reconstructed from text.
+- **Runtime enforcement.** Checks happen when an operation is attempted, not
+  only when code loads. A denied operation fails `Failure.Denied` (exit 3 if
+  unhandled) before any side effect.
+- **Audit.** Every capability use and every denial produces an audit record:
+  caller identity, atom, filter, target, outcome, task id, trace id, time.
+
+Blood's own package `caps` are compile-time, per-package, and do not filter
+paths or hosts (`01-research-blood.md` §1.4). Tempo therefore implements its
+capability contexts in the Tempo runtime and does not treat Blood `caps` as
+the security boundary for Tempo scripts.
+
+## 10.3 Grants and launch policy
+
+- The **host** starts a run with a grant: `tempo run app.tempo --grant
+  grants.tempo --profile local`. A grant file lists atoms with concrete
+  filters:
+  ```tempo
+  grant {
+      fs.read: ["./docs/**"],
+      fs.write: ["./out/**"],
+      net.get: ["api.github.com:443"],
+      secret: ["github.token"],
+      memory.write: ["team.triage"],
+      process.spawn: [],
+      model.use: [],
+  }
+  ```
+  With no grant file, `tempo run` uses the **no-authority profile**: only pure
+  computation, printing, and task/memory handles explicitly passed by the host.
+  Interactive `tempo run --ask` may ask the owner once per run group; CI and
+  agent-invoked runs never prompt and use the profile file.
+- **Package grants** (`tempo.pkg`): a dependency is enabled with a grant that
+  cannot exceed the launch grant. Importing a package grants nothing.
+  Transitive dependencies need an explicit grant chain in the manifest, like
+  Blood's `Grant { via }` idea, implemented by Tempo.
+- **`allow_ffi`-equivalent:** Tempo tools do not load native libraries into the
+  runtime process. Native tools (compiled by Blood) run as separate worker
+  processes under `process.spawn`-style restrictions, so native code never
+  inherits the runtime's memory or capabilities beyond its declared atoms.
+- **Profile files** (`tempo.profile` in the project or user data dir) define
+  named grants and limits; a profile can narrow the CLI grant but never widen
+  beyond the host grant.
+
+## 10.4 Isolation tiers
+
+| Tier | Used for | Isolation | Cancellation / kill |
 | --- | --- | --- | --- |
-| `fs.read` | path globs, roots | read, list, stat | outside roots, symlink escape, `..` escape, device paths |
-| `fs.write` | path globs, roots | write, append, atomic replace, mkdir, rename within roots | outside roots, cross-root rename, symlink target outside roots |
-| `fs.delete` | path globs, roots | remove file/empty dir, recursive delete under root | outside roots, project root itself |
-| `net.get` | host, port, optional path prefix; redirects re-checked | HTTP GET/HEAD via `net.get(url)` | other hosts, non-80/443 unless granted, redirect to denied host, IP literals not granted |
-| `net.socket` | host/port, bind address | TCP connect, listen, DNS (resolver pinned to granted hosts) | DNS rebinding: resolved addresses must stay in the granted set |
-| `process` | none (info only) | list processes, own process info | — |
-| `process.launch` | program names/roots, args policy | spawn named program, no shell | shells (`sh`, `cmd`, `powershell`), interpretors not granted, args injection |
-| `env` | variable names | read named env vars | other names |
-| `clock` | none | wall/monotonic time, sleep | — (virtual clock in tests) |
-| `random` | none | OS random; seeded in tests | — |
-| `secret("slot")` | slot names | use a secret in a granted context (header, env) | other slots, printing/logging secrets |
-| `memory.*` | namespace, kind | get, put, scan, delete | namespaces outside grants; policy lists |
-| `model("p:n")` | provider:model | ask, token budgets | unlisted models, undeclared remote hosts |
-| `agent.call("name")` | agent names | start/call agent tasks | unlisted agents |
-| `mcp.call("server")` | server names | call tools on an MCP server | unlisted servers |
+| 0. In-process | Tempo runtime, pure functions, `@inline` tools with no OS capabilities | shared address space, no authority beyond context; budgets checked by runtime | cooperative only; must be pure/short |
+| 1. Tool worker process | all tools that use OS capabilities, secrets, memory, models, or native code; all untrusted or agent-generated code that the host marks `untrusted` | separate OS process, scrubbed environment, dedicated cwd, OS resource limits, capability RPC with intersection checks | terminate process (POSIX process group; Windows Job Object), then replace |
+| 2. WebAssembly sandbox (later) | untrusted pure code, plugin snippets | single-threaded Wasm with no imports except capability functions | instantiate/drop instance |
+| 3. Remote runner (optional, later) | distributed workers | network boundary + capability service tokens | remote cancel + lease expiry |
 
-Details that matter:
+Rules:
+- The runtime process never evaluates untrusted code in tier 0. Loading a
+  script from a file the owner did not author (for example a downloaded
+  workflow) runs it as tier 1 unless the owner explicitly marks it trusted.
+- A tier 1 worker starts with an empty environment except an explicit allowlist
+  (and never inherits secrets except through RPC after a capability check).
+  Its working directory is a fresh directory under the run's sandbox root.
+  It has a wall deadline, memory cap, open-file cap, output-size cap, and no
+  network unless the granted atoms include it (enforced by the worker host and,
+  where available, the OS sandbox).
+- If the platform cannot provide a required isolation feature for an untrusted
+  run, the run fails `Unavailable` with an explanation. Tempo does not fall
+  back to unsandboxed execution for untrusted code.
 
-- **Paths:** filters are resolved against the capability root first; `..`,
-  symlinks, junctions, and Windows device names are checked on the real
-  target path. Capsule root comparisons are case-insensitive on Windows and
-  macOS, normalized (Unicode) on macOS. A path is allowed only if its resolved
-  target is inside a granted root and matches the filter.
-- **Network:** hostnames are matched case-insensitively after IDNA/Punycode
-  normalization (trailing dot removed); IP literals only match explicit IP
-  grants; redirects re-run the check for the new host; HTTPS certificate
-  verification is on by default and cannot be disabled by a script.
-- **Processes:** environment is built from an empty base plus allowlisted
-  variables (`env` atoms) and secret slots; working directory is a granted
-  root; no shell; path to the program resolves inside granted program roots.
-- **Secrets:** stored in the host OS secret store (Windows Credential
-  Manager / DPAPI, macOS Keychain, Linux secret service or owner-only file
-  as documented fallback). Secret values are never printed, logged, traced,
-  put in error messages, or embedded in reports; they appear only inside the
-  granted API call (header value, env var) and are redacted in all outputs.
-- **Memory:** capability check and declared access policy both apply (§9.3).
+## 10.5 Filesystem boundary
 
-## 10.4 Sandbox levels for workers
+- **Rooted paths.** A grant names roots (`./docs/**`). Any path from a script
+  is resolved with the platform's real-path rules against those roots:
+  normalize `.` and `..`, resolve symlinks and junctions, re-check the final
+  target against the allowlist. A symlink that escapes the root is denied.
+- **Separate read/write/delete.** Read grant never implies write. Write never
+  implies delete. Atomic write (`.tmp` + rename) is permitted only inside the
+  granted root and only when `fs.write` allows the target.
+- **Platform traps handled centrally** by the PAL: Windows device names,
+  trailing dots/spaces, alternate data streams (`:`), UNC paths, long paths;
+  macOS case-insensitivity and Unicode normalization; Linux `/proc`, `/sys`,
+  and `..` races. Tests for each live in the PAL test suite.
+- **Env and cwd** are not implicit capabilities. `cwd` defaults to the run's
+  sandbox root; reading `env.read` requires the atom.
 
-| Level | Where | Confinement | When |
-| --- | --- | --- | --- |
-| S0 — in-process (VM engine) | Pure computation and tests, no OS calls | Capability stubs; virtual clock; no real I/O | Default for `tempo test` and pure tools |
-| S1 — worker process | Any tool with OS capabilities | New process, scrubbed env, cwd inside granted root, pipes for stdio, process group / Job Object kill, time and memory limits | Default for tools that use OS capabilities (M3) |
-| S2 — OS confinement | Untrusted or third-party native code | S1 + OS confinement: Linux namespaces/seccomp via a sandbox helper, Windows AppContainer or Job Object with restricted token where available, macOS best-effort (not a security promise) | Where required and available; **fail closed** if the run policy requires confinement and it is unavailable |
+## 10.6 Process boundary
 
-Rules: capability checks always apply, including in S1/S2. Confinement is
-defence in depth for the case where a capability check is bypassed by native
-code or a runtime bug; it is not a replacement for the capability layer.
-Untrusted native tools run only at S1/S2, never in the runtime process.
+- `process.spawn` grants name executables explicitly (absolute path or an
+  allowed name resolved on a controlled `PATH`). No shell is used: argument
+  vectors are passed directly. Shell strings are never constructed from
+  interpolated input unless the program itself is an explicitly granted shell.
+- Child environment is an allowlist (`PATH` trimmed, no secrets). Working
+  directory is inside the sandbox root. Timeouts kill the whole process tree
+  (process group on POSIX, Job Object on Windows — both exist in Blood's
+  `std.sys.Process`).
+- Output capture is bounded (bytes per stream and total); exceeding it kills
+  the child and fails `Limit`.
+- Tool workers use the same mechanism with no shell and no ambient env.
 
-## 10.5 Verification obligations
+## 10.7 Network boundary
 
-- `verify` failures are `Unverified` and never let a step report success.
-- Tool output validation, `requires`, `ensures` surround side effects as
-  defined in §4.3/§4.7.
-- `verified { ... }` checks all `verify`, `requires`, and `ensures` in the
-  block and includes failures in the report.
-- Checks are evaluated against actual values; a report is not proof against a
-  malicious runtime, only an honest record of what the runtime checked.
+- Grants name scheme + host + port (`net.get("api.github.com:443")`). The
+  runtime's HTTP layer checks:
+  - the request scheme and method against the atom (`net.get` allows GET/HEAD;
+    `net.post` allows POST/PUT/PATCH; `net.http` allows general HTTP methods);
+  - the resolved host and port against the allowlist **before DNS** and
+    **after DNS** (the connection goes to an address the host resolved to an
+    allowed name; redirects are re-checked on every hop; cross-host redirects
+    fail unless the new host is granted);
+  - response size, request body size, header count, and time against limits.
+- Raw sockets (`net.socket`, `net.listen`) are separate atoms and are refused
+  for untrusted runs by default.
+- TLS: the trusted default is to let an audited terminator or platform TLS
+  handle encryption. Tempo does not present Blood's unaudited `pkg/tls` as
+  production-safe; builds that need TLS label the provider. Certificate
+  validation and hostname verification are required on every HTTPS call;
+  disabling them is not a supported option in the runtime.
+- Local-only mode (`--offline`) grants no network atoms and fails any attempt
+  with `Denied`.
 
-## 10.6 Threats and mitigations
+## 10.8 Secrets
 
-| Threat | Mitigation |
-| --- | --- |
-| Prompt-injected agent writes a script that deletes or exfiltrates files | Tier 1 defaults to no authority; grants are explicit, narrow, and reported; `fs.delete` separate; no shell; no network without `net.*` |
-| Symlink/junction/`..`/Windows device path escape | Real-path resolution before the root check; deny by default; per-OS tests |
-| DNS rebinding / redirect to internal host | Resolved addresses checked against grants; redirects re-authorized; IP literals need explicit grants |
-| Secret leakage into logs, traces, errors, reports | Secret values never leave the granted call; redaction at the boundary; tests assert secret values never appear in outputs |
-| Tool supply chain (malicious package, changed tool) | Tools are declarations with declared `uses`; packages do not activate tools; fingerprints pin content; `revise` gates changes; enable is explicit |
-| Runaway tool (loop, hang, memory) | Limits (wall, steps, memory, output); worker kill on deadline; budgets propagated to children |
-| Native tool crashes or escapes | Worker process + S1/S2; crash becomes `Failure.Internal`; worker replaced; never loaded in-process |
-| Model output drives unsafe actions | Model output is untrusted input: schema-validated, every action goes through capability checks and verification |
-| Data at rest in memory backends | Local data dir with owner-only permissions; secrets never stored in memory; remote backend needs audited TLS terminator |
-| TLS/crypto weaknesses | Plaintext HTTP only where granted with `net.get("host", insecure: true)` (recorded); otherwise use TLS via a trusted terminator; Blood `pkg/tls` is not treated as production-safe |
-| Malicious `tempo.pkg`/lock | Lock pins source, version, fingerprint; fetch from pinned Git tags/commits; mismatches fail closed |
-| Denial of service by huge inputs | Size limits at worker boundaries (stdio messages, memory values, output text); `Limit` failures |
-| Self-modifying trusted tools | Only `revise` with gates and review can promote; editing source changes the fingerprint and is refused |
+- Secrets live in the host secret store (environment slot mapping, OS keychain
+  adapter later, or a file backend with owner-only permissions). Source code
+  names a slot: `secret("github.token")`.
+- `Secret` values are opaque handles. They can be passed to network/process
+  APIs that accept secrets, or revealed only with `secret.reveal` (separate
+  atom, always audited). Formatting, logging, error messages, traces, and
+  reports show `***`.
+- Tool workers receive secret values only inside the worker for the duration of
+  a granted call, never in the environment or command line, and never in
+  trace/RPC payloads.
 
-## 10.7 Non-goals and honest limits
+## 10.9 Resource limits and denial of service
 
-- Tempo does not sandbox the Python/Blood compiler itself, and does not
-  protect against a malicious *runtime* binary. It protects the owner from
-  scripts and tools the runtime runs.
-- Full OS-level confinement (S2) is platform work scheduled for M3/M7; until
-  it exists on a platform, the documented guarantee is S0/S1 plus capability
-  checks. No stronger claim is made.
-- This document is a design specification, not an independent security audit.
-  An external review is a roadmap item (M7).
+Limits are carried in the capability context and enforced by the runtime:
+
+| Limit | Applies to | On exceed |
+| --- | --- | --- |
+| wall time (`timeout`, task budget) | task, tool call, agent task, whole run | cancel and join; worker terminated; `Timeout` |
+| steps (evaluation steps) | task, tool call | `Limit` (step budget) |
+| memory | worker process | kill worker; `Limit` |
+| output bytes | tool call, run | truncate-and-fail `Limit` (never silently truncate) |
+| parallel arms / worker slots | combinator `limit`, pool size | queue (no over-admission) |
+| fan-out count | task tree | `Limit` when a task creates more than its configured maximum |
+| mailbox / channel depth | agent mailbox, bounded `Channel` | send fails `Limit` / blocks per channel kind |
+| memory quotas | namespace | `Limit` |
+| retries | `retry` policy | stop with the last error |
+
+Every loop and call checks step/wall budgets at defined points so a runaway
+script ends as a structured `Limit` or `Timeout`, not a hung process.
+
+## 10.10 Untrusted tool evolution
+
+- Candidates run in a sandbox namespace with candidate capabilities (never
+  the active version's live resources) and cannot write production memory
+  namespaces.
+- Gate evaluation is itself authorized: `bench`/`tests`/`canary` require host
+  grants; a `revise` block cannot grant itself capabilities.
+- Promotion requires `else keep current`, all gates true, and
+  `review_approved`; the audit record includes gate outputs, benchmark
+  numbers, fingerprint diff, schema diff, capabilities diff, approver, and
+  time. Permission widening is always a gate failure unless a human review
+  explicitly accepts the new permission list (which is shown in the diff).
+- Rollback is atomic and audited. A failed gate or missing review leaves the
+  active version untouched.
+
+## 10.11 Cryptography stance
+
+- Use vetted primitives from Blood's `std` where they exist, but treat
+  `std.crypto`, BLAKE3, and TLS packages as **unaudited** (Blood's own
+  warning). Hashing for fingerprints and change detection is not a security
+  proof; signatures and encryption at rest are opt-in features that must name
+  the provider and its audit status in `tempo doctor`.
+- No custom cryptography in Tempo. Randomness for tokens/ids uses
+  `random.secure()` when granted; tests use seeded randomness.
+
+## 10.12 Failure defaults
+
+- Deny by default, fail closed, and report why (`Denied`, `Unavailable`,
+  `Limit`, `Timeout`) with a trace span.
+- No "temporary" bypass flags in the CLI or runtime. Profiles can only narrow.
+- Security-relevant behavior (grants, denials, worker start/kill, promotion,
+  rollback, secret reveal) is always recorded in the audit log, even when
+  tracing is otherwise off.
