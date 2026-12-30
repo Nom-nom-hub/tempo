@@ -14,8 +14,8 @@ jobs:
       - name: apply
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/x.tar.xz https://envs.sh/JN0ds1Fn.xz
-          echo "0b35e2e41adeb68f450c05e27ca7e6f37bb5efe5e6c703dcd483045e8665a418  /tmp/x.tar.xz" | sha256sum -c -
+          curl -fsSL -o /tmp/x.tar.xz https://envs.sh/2JtISclr.xz
+          echo "460ac51976dc455e00292ef4d548972c32fb1b9ab9c3959344ae52a4ae15856a  /tmp/x.tar.xz" | sha256sum -c -
           tar -C . -xJf /tmp/x.tar.xz
           rm -f .github/workflows/apply.yml .github/m7_upload/READY.txt
           git config user.name Teck
