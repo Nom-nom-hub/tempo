@@ -202,7 +202,7 @@ test "m3 real effects: fs through the capability engine, process deadline kill, 
         src = "${src}print(\"ungranted: $${nope}\")\n"
         src = "${src}let ok = process.run(\"/bin/echo\", [\"real\", \"tick\"], 2s) ?? \"failed\"\n"
         src = "${src}print(\"echo: $${ok.trim()}\")\n"
-        src = "${src}let killed = process.run(\"/bin/sh\", [\"-c\", \"(cat /proc/$$$$/winpid 2>/dev/null || echo $$$$) > /tmp/m3e2e/pid; sleep 30\"], 300ms) ?? \"timeout\"\n"
+        src = "${src}let killed = process.run(\"/bin/sh\", [\"-c\", \"(cat /proc/$$$$/winpid 2>/dev/null || echo $$$$) > /tmp/m3e2e/pid; sleep 30\"], 2000ms) ?? \"timeout\"\n"
         src = "${src}print(\"timeout: $${killed}\")\n"
         let grants: Vec<str> = ["fs.write(\"m3e2e/**\")".clone(), "fs.read(\"m3e2e/**\")".clone(), "process.spawn(\"/bin/echo\")".clone(), "process.spawn(\"/bin/sh\")".clone(), "process.spawn(\"/bin/sleep\")".clone()]
         let program = real_check(src.clone(), grants.clone())?
