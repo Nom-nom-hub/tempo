@@ -357,7 +357,6 @@ test "m3 real tool workers: worker crash is detected and replaced on the shipped
         host.bin_path = "/tmp/tempo-bin".clone()
         let rep = run_program_host(program, grants, host)
         let out = concat_lines(rep.output.clone())
-        let _dbg = std.sys.write_text("/tmp/m3w/out_debug.txt".clone(), out.clone()) ?? ()
         assert rep.ok
         assert out.contains("flaky: recovered:x\n")
     }

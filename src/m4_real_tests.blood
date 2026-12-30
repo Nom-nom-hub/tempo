@@ -248,7 +248,6 @@ test "m4 real: persistent worker reuse, crash replacement, and pipeline failures
         assert old_pid.len() > 0u64
         let _ks = std.sys.write_text("/tmp/m4_kill.sh".clone(), "#!/bin/sh\n/c/Windows/System32/taskkill.exe //F //PID ${old_pid} >/dev/null 2>&1\n".clone()) ?? ()
         let f2 = m4_pipeline_call(prog.clone(), rec_flaky.clone(), "{\"x\":1}".clone(), sh_uses.clone(), 5000000000u64)
-        let _dbg = std.sys.write_text("/tmp/m4_real_dbg.txt".clone(), "ok=${f2.ok} kind=${f2.kind} msg=${f2.message} val=${f2.value_json}".clone()) ?? ()
         assert !f2.ok
         assert f2.kind == "Crash"
         assert m4_code_for_kind(f2.kind.clone()) == "E_CRASH"
