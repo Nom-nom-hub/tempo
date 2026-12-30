@@ -14,12 +14,12 @@ jobs:
       - name: apply
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/x.tar.xz https://envs.sh/3g5SUkiw.xz
-          echo "ea50c08eaea6ae84ab4a91e3fc13538d970b3422453c09695cbe598f3d9bae94  /tmp/x.tar.xz" | sha256sum -c -
+          curl -fsSL -o /tmp/x.tar.xz https://envs.sh/oSPqulKh.xz
+          echo "845b34f90d89a70b494226f58c89bcad51cda347af2eca068f4d87a8dcb2dc0c  /tmp/x.tar.xz" | sha256sum -c -
           tar -C . -xJf /tmp/x.tar.xz
           rm -f .github/workflows/apply.yml .github/m7_upload/READY.txt
           git config user.name Teck
           git config user.email ftwenty903@gmail.com
           git add -A
-          git commit -m "Port remaining Windows fixtures and require zero failed native tests"
+          git commit -m "Remove debug writes from Windows fixtures"
           git push origin HEAD:m7-hardening-release-0.1
