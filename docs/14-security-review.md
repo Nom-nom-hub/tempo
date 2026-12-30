@@ -84,6 +84,11 @@ on commit `2d4ccde4` (full table and the exact Windows failure list in
   named in `docs/12-platform.md` §12.4.1 and reported as known failures in
   the job summary; check, VM, and build pass and are required.
 
+Later in M7, the 31 Windows native POSIX-fixture failures were ported and the
+Windows known-failure override was removed; see `docs/12-platform.md` §12.4.1
+for the current per-test outcome. One test (task cancellation) is skipped on
+Windows because task start and cancel use POSIX `/bin/sh`, `ps`, and `kill`.
+
 While validating the matrix, the M5 mailbox receive path was also fixed in
 `src/m5_disk.blood`: it now releases the shared state lock between polls
 instead of holding the exclusive lock for the whole wait, so a sender is not
@@ -97,7 +102,7 @@ findings.
 | ID | Open item | Why it matters | Current mitigation / next step |
 | --- | --- | --- | --- |
 | O1 | No HTTPS/TLS; no DNS lookup or redirect policy; numeric `ip:port` only | Traffic is plaintext and a grant must name an IP address; host-name allowlists and redirect re-checks in §10.7 are not implemented | Treat network grants as lab-only; terminate TLS outside Tempo or add an audited provider. `tempo doctor` reports remote model transport as off. |
-| O2 | OS confinement is not applied; kill helpers use POSIX `/bin/sh` (`ps -A`, `ps -o stat=`, `kill`) | Workers share the OS account without rlimits/seccomp/Job Objects; Windows tree kill and task cancel fail. Confinement is not fail-closed | Run only trusted tools on Windows; do not run untrusted native tools on a shared host. Port kill to Blood process APIs and add per-OS confinement before untrusted production use. Linux and macOS native suites pass; Windows has 31 known native fixture failures (`docs/12-platform.md`). |
+| O2 | OS confinement is not applied; kill helpers use POSIX `/bin/sh` (`ps -A`, `ps -o stat=`, `kill`) | Workers share the OS account without rlimits/seccomp/Job Objects; Windows tree kill and task cancel fail. Confinement is not fail-closed | Run only trusted tools on Windows; do not run untrusted native tools on a shared host. Port kill to Blood process APIs and add per-OS confinement before untrusted production use. Linux and macOS native suites pass; Windows passes its native suite with one skipped task-cancellation test (`docs/12-platform.md`). |
 | O3 | Output-byte, worker memory, and file-descriptor limits are not enforced; server output can grow in memory | A buggy worker can exhaust host memory or disk through large output | Wall-step budgets and process timeouts limit some cases; add capped streaming read and OS limits. |
 | O4 | Secrets are a stub (`secret.get` returns `***`); no key store, `secret.reveal`, or worker secret delivery | Secret-dependent features cannot work yet | Do not pass secrets to Tempo programs; keep tokens out of the environment given to tools. |
 | O5 | 64-bit FNV-1a fingerprints; no signatures | Collisions or malicious registry edits are not cryptographically prevented; lock files detect accidental changes | Pin commits and review dependency changes; move to a vetted hash and optional signatures in a later milestone. |

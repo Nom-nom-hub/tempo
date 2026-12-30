@@ -647,6 +647,9 @@ workflows, and `.gitattributes`; no language features were added in M7.
   Windows build was run on the GitHub-hosted runner only, not on a physical
   Windows machine. The owner needs Blood 0.0.26 and Clang 16+ (LLVM) to build
   or run it locally; set `BLOOD_CC=clang` if Clang is not on `PATH`.
+  After this run, the 31 Windows native fixtures were ported and the
+  known-failure override was removed; current CI results and the one remaining
+  Windows skip (task cancellation) are in `docs/12-platform.md` §12.4.
 - **Fixes found during CI validation:** kill helpers use `ps -A -o pid=,ppid=`
   (no `--ppid`), detect zombies with `ps -o stat= -p` where `/proc` is absent
   (macOS), and `path_os_current()` replaced hardcoded `PathOs.Linux` in tests.

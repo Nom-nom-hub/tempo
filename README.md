@@ -118,16 +118,16 @@ Exit codes: 0 success, 1 unhandled failure or failing test, 2 usage, parse, or
 check error. Diagnostics are plain text:
 `path:line:col: error[CODE]: message`.
 
-The M7 GitHub Actions matrix runs `blood check`, the VM suite, the native
+The GitHub Actions matrix runs `blood check`, the VM suite, the native
 build, and the native suite on Ubuntu (Linux x86-64), macOS 15 (arm64), and
-Windows Server 2025 (x86-64). Linux and macOS pass the full suite (202 picked,
-170 VM passed, 145 native passed). Windows passes check, the VM suite
-(170/170), and the native build (`tempo 0.1.0`); 31 native tests fail there
-because their fixtures use POSIX `/bin/sh`, `/tmp`, `ps`, or signals; the
-exact list is in `docs/12-platform.md`. The Windows build was tested only on
-a GitHub-hosted runner, not on a physical Windows machine. To build or test on
-Windows, install Blood 0.0.26 and Clang 16+ (LLVM) and set `BLOOD_CC=clang`
-if Clang is not on `PATH`.
+Windows Server 2025 (x86-64). All three legs pass with zero failed tests.
+Windows has one skipped native test (task cancellation): task start and cancel
+call `/bin/sh` with POSIX `ps` and `kill`, so they need a POSIX shell and task
+cancellation does not kill a process group on Windows yet. The detail is in
+`docs/12-platform.md`. The Windows build was tested only on a GitHub-hosted
+runner, not on a physical Windows machine. To build or test on Windows,
+install Blood 0.0.26 and Clang 16+ (LLVM) and set `BLOOD_CC=clang` if Clang
+is not on `PATH`.
 
 ### M2 package quickstart
 
@@ -335,7 +335,7 @@ interactive MCP, non-GitHub dependency hosts.
   [PASS] memory: writable (/tmp/tempo-m3-memory)
   [PASS] model: local fake provider ready; remote off
   ```
-- **Cross-platform CI.** GitHub Actions run `52763216321` on commit `2d4ccde4a3650813e1415959f2f9e707b3cdc94c`: [actions/runs/52763216321](https://github.com/Nom-nom-hub/tempo/actions/runs/52763216321). Ubuntu-latest and macOS-15 pass check, VM (202 picked, 170 passed, 32 refused), build (`tempo 0.1.0`), and native (202 picked, 145 passed, 57 refused). Windows-latest passes check, VM (202 picked, 170 passed, 32 refused), and build; its native leg runs 202 picked, 145 executed, 114 passed, 31 failed, 57 refused. Those 31 are documented POSIX-fixture failures (listed in `docs/12-platform.md`) and the Windows job reports them as known in its summary instead of hiding them; check, VM, and build are required to pass. Portable kill scripts (`ps -A`, `ps -o stat=` zombie fallback) and `path_os_current()` fixed the macOS native leg. The M5 mailbox receive was also fixed to release the shared state lock between polls instead of holding it for the whole wait. The M4 persistent-worker test now cleans only its own worker directories, so the native suite does not race on `/tmp/tempo-m4-workers`.
+- **Cross-platform CI.** GitHub Actions run [`52776949596`](https://github.com/Nom-nom-hub/tempo/actions/runs/52776949596) on commit `354fcf0a78f92641d2ee8f661eb30c8faebe6fea`: all three legs (Ubuntu, macOS 15, Windows Server 2025) pass `blood check`, the VM suite (202 picked, 170 passed; Windows 201 picked, 170 passed, 1 skipped), the native build (`tempo 0.1.0`), and the native suite with zero failed tests (Linux/macOS 202 picked, 145 passed, 57 refused; Windows 201 picked, 144 passed, 1 skipped, 57 refused). The 31 former Windows native failures were POSIX-only test fixtures; 30 were rewritten and pass, and 1 (task cancellation) is skipped because task start and cancel use POSIX `/bin/sh`, `ps`, and `kill` and task cancellation does not kill a process group on Windows yet (`docs/12-platform.md` §12.4.1). Portable kill scripts (`ps -A`, `ps -o stat=` zombie fallback) and `path_os_current()` fixed the macOS native leg. The M5 mailbox receive releases the shared state lock between polls instead of holding it for the whole wait. The M4 persistent-worker test cleans only its own worker directories, so the native suite does not race on `/tmp/tempo-m4-workers`.
 - **Release 0.1.0.** `tempo version` prints `tempo 0.1.0`. `docs/CHANGELOG.md` has the milestone history. Tag `v0.1.0` builds `tempo-0.1.0-linux-x86_64.tar.gz`, `tempo-0.1.0-macos-arm64.tar.gz`, and `tempo-0.1.0-windows-x86_64.zip` (plus `.sha256` files) in `.github/workflows/release.yml` and attaches them to the GitHub release. Docs site: https://nom-nom-hub.github.io/tempo/.
 - **Tests.** 4 VM unit tests (`src/m7_tests.blood`) and 7 native tests (`src/m7_real_tests.blood`) cover the fixes and `tempo doctor`. Full runs: VM 202 picked, 170 executed, 170 passed, 0 failed, 32 refused; native 202 picked, 145 executed, 145 passed, 0 failed, 57 refused.
 - **Benchmarks.** Medians of three interleaved runs on the Linux x86-64 host (AMD Ryzen 7 3800X, 2 vCPUs, 3.8 GiB RAM, Blood 0.0.26, Clang 22.1.8), before `4c3760aa` vs after the security fixes `1bd7b2cb` (benchmark code unchanged by later M7 fixes):

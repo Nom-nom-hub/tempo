@@ -47,6 +47,10 @@ exactly Blood's `provide { ... }` pattern.
   (Blood's behavior); stdio is piped for workers, so no console windows flash.
 - Signals: no POSIX signals; cancellation is cooperative + Job Object
   termination. `Ctrl-C` handling maps to cancelling the root scope.
+- Task cancellation: `task.cancel` does not kill the spawned task's process
+  group on Windows yet. Task start and cancel run `/bin/sh` with `ps` and
+  `kill`, so they need a POSIX shell. The native test for task cancellation is
+  skipped on Windows; see §12.4.1.
 - Line endings: sources may be CRLF; the lexer normalizes. Output uses `\n`.
 - Case-insensitive module paths: `tempo check` warns when two files differ
   only by case.
@@ -121,10 +125,10 @@ if Clang is not on `PATH`.
    ```
    The prebuilt 0.1.0 archive (`tempo-0.1.0-windows-x86_64.zip`) contains
    `tempo.exe`; install it with the PowerShell command in `README.md`.
-3. The native test suite runs `blood test --engine native`; as of 0.1.0 it
-   reports 114 passed, 31 failed, and 57 refused on Windows. The 31 failures
-   are listed in §12.4.1; they need POSIX fixtures ported before the Windows
-   native suite can pass.
+3. The native test suite runs `blood test --engine native`; it reports
+   201 picked, 144 executed, 144 passed, 0 failed, 1 skipped, and 57 refused
+   on Windows. The one skipped test is explained in §12.4.1. CI requires
+   zero failed native tests on every leg.
 
 ### Linux
 
@@ -158,73 +162,76 @@ The GitHub `macos-15` arm64 leg passes `blood check`, the VM suite, the native
 build, and the full native suite. The macOS runner is the only macOS
 environment tested; no physical macOS machine was used.
 
-### CI matrix results (0.1.0)
+### CI matrix results (Windows native test port)
 
 `.github/workflows/ci.yml` runs on `ubuntu-latest`, `macos-15`, and
 `windows-latest`: `blood check`, `blood test --engine vm`,
 `blood build -o tempo-bin`, and `blood test --engine native`. Blood 0.0.26 is
 downloaded from the release and checked against `SHA256SUMS.txt`; Linux adds
 Clang/lld with apt, macOS uses the runner Clang, and Windows uses LLVM's
-Clang with `BLOOD_CC=clang`.
+Clang with `BLOOD_CC=clang`. On Windows, a setup step creates junctions from
+`C:\tmp`, `D:\tmp`, `C:\bin`, `D:\bin`, `C:\usr`, and `D:\usr` to Git
+for Windows paths and copies the built binary into the MSYS temp directory,
+so the ported fixtures can use `/tmp`, `/bin/sh`, and the built binary.
 
-Run [`52763216321`](https://github.com/Nom-nom-hub/tempo/actions/runs/52763216321)
-on commit `2d4ccde4a3650813e1415959f2f9e707b3cdc94c`:
+The native gate requires zero failed tests and `passed == executed` on every
+leg. Linux and macOS require `skipped=0`; Windows requires `skipped=1` for the
+documented task-cancellation limit. The Windows job has no known-failure
+override: any failure fails the job.
+
+Run [`52776949596`](https://github.com/Nom-nom-hub/tempo/actions/runs/52776949596)
+on commit `354fcf0a78f92641d2ee8f661eb30c8faebe6fea`:
 
 | Leg | `blood check` | VM suite | Native build | Native suite | Job |
 | --- | --- | --- | --- | --- | --- |
-| `ubuntu-latest` (Ubuntu 26.04, Clang 21.1.8) | pass | 202 picked, 170 executed, 170 passed, 0 failed, 32 refused | pass (`tempo 0.1.0`) | 202 picked, 145 executed, 145 passed, 0 failed, 57 refused | success |
-| `macos-15` (arm64) | pass | 202 picked, 170 executed, 170 passed, 0 failed, 32 refused | pass (`tempo 0.1.0`) | 202 picked, 145 executed, 145 passed, 0 failed, 57 refused | success |
-| `windows-latest` (Windows Server 2025, Clang 20.1.8) | pass | 202 picked, 170 executed, 170 passed, 0 failed, 32 refused | pass (`tempo 0.1.0`) | 202 picked, 145 executed, 114 passed, **31 failed**, 0 skipped, 57 refused | success with known native failures |
+| `ubuntu-latest` (Ubuntu 26.04, Clang 21.1.8) | pass | 202 picked, 170 executed, 170 passed, 0 failed, 0 skipped, 32 refused | pass (`tempo 0.1.0`) | 202 picked, 145 executed, 145 passed, 0 failed, 0 skipped, 57 refused | success |
+| `macos-15` (arm64) | pass | 202 picked, 170 executed, 170 passed, 0 failed, 0 skipped, 32 refused | pass (`tempo 0.1.0`) | 202 picked, 145 executed, 145 passed, 0 failed, 0 skipped, 57 refused | success |
+| `windows-latest` (Windows Server 2025, Clang 20.1.8) | pass | 201 picked, 170 executed, 170 passed, 0 failed, 1 skipped, 31 refused | pass (`tempo 0.1.0`) | 201 picked, 144 executed, 144 passed, 0 failed, 1 skipped, 57 refused | success |
 
-The Windows job prints the failing names, emits a warning, and marks the
-native row `known failures` in its job summary. Check, VM, and build are
-required to pass on every leg; the matrix gate does not fail the release for
-the 31 tracked Windows native fixture failures. They are not hidden: the
-exact list is below.
+#### 12.4.1 The 31 Windows native tests
 
-#### 12.4.1 The 31 Windows native failures
+All 31 were test-fixture failures, not Windows build failures. No product
+code changed for them. 30 fixtures were rewritten to use native Windows
+paths and process APIs, Git for Windows shell tools, and Windows-safe kill
+helpers; they pass in the Windows native suite. One test covers a feature
+Tempo does not support on Windows yet and is skipped there.
 
-All 31 are test-fixture failures, not Windows build failures. The tests
-either start `/bin/sh` (a POSIX path that native Windows `CreateProcess`
-cannot run), pass `/tmp/...` paths to the built binary, call POSIX process
-tools (`ps`, `kill`, signals), or rely on Unix symlinks/permissions.
+| `m3 bench: scheduler overhead, cancellation latency, real worker kill` | fixture rewritten; passes |
+| `m3 real effects: fs through the capability engine, process deadline kill, denied program` | fixture rewritten; passes |
+| `m3 real tasks: cancel kills the spawned task's whole process group` | skipped on Windows: task cancellation uses POSIX `ps`/`kill` and does not kill a process group on Windows yet |
+| `m3 real tool workers: shipped tool call reaches a real worker and state gate denies` | fixture rewritten; passes |
+| `m3 real tool workers: worker crash is detected and replaced on the shipped path` | fixture rewritten; passes |
+| `m3 real workers: crash is detected and the worker is replaced` | fixture rewritten; passes |
+| `m3 real workers: pipe rpc and state-gated call` | fixture rewritten; passes |
+| `m3 real workers: timeout kills the whole process tree and allows replacement` | fixture rewritten; passes |
+| `m4 real bench: tool call latency, registry lookup, schema validation, worker reuse` | fixture rewritten; passes |
+| `m4 real: MCP server lists and calls an enabled tool over stdio` | fixture rewritten; passes |
+| `m4 real: cross-project tool package enable, explicit grants, and denial` | fixture rewritten; passes |
+| `m4 real: persistent worker reuse, crash replacement, and pipeline failures` | fixture rewritten; passes |
+| `m4 real: table memory field queries and configured backend path and namespace` | fixture rewritten; passes |
+| `m5 real bench: agent task start/await, mailbox throughput, memory per backend` | fixture rewritten; passes |
+| `m5 real: MCP answers each request on a live stream before stdin closes` | fixture rewritten; passes |
+| `m5 real: forced kill mid-run and resume skips committed steps` | fixture rewritten; passes |
+| `m5 real: schema migrations run forward, are recorded, and old code gets Conflict` | fixture rewritten; passes |
+| `m5 real: workflow, parallel agents, mailbox, memory, budget, stale write, policy and inspect` | fixture rewritten; passes |
+| `m6 real bench: gate evaluation overhead and model wrapper overhead` | fixture rewritten; passes |
+| `m6 real: candidate runs isolated and cannot read production memory` | fixture rewritten; passes |
+| `m6 real: dry-run prints what would run and changes nothing` | fixture rewritten; passes |
+| `m6 real: failed gate keeps trusted active, passing candidate promoted, canary rolls back with audit` | fixture rewritten; passes |
+| `m6 real: fake local model validates schema, invalid output fails, remote needs grant and secret` | fixture rewritten; passes |
+| `m6 real: verified report names checks and retry policy helpers work from a program` | fixture rewritten; passes |
+| `m7 real: MCP stream rejects a request line above 1 MiB` | fixture rewritten; passes |
+| `m7 real: MCP tools/call needs host grants, not the tool's own uses` | fixture rewritten; passes |
+| `m7 real: fs symlink escape is denied` | fixture rewritten; passes |
+| `m7 real: fs.delete needs the fs.delete grant, not fs.write` | fixture rewritten; passes |
+| `m7 real: github dependency tag cannot inject a shell command` | fixture rewritten; passes |
+| `m7 real: process.run child sees only allowlisted PATH, not host secrets` | fixture rewritten; passes |
+| `m7 real: tempo doctor prints one line per check and exits non-zero on failure` | fixture rewritten; passes |
 
-| Test | Why it fails on Windows |
-| --- | --- |
-| `m3 bench: scheduler overhead, cancellation latency, real worker kill` | fixture uses `/bin/sh` and POSIX kill/ps checks |
-| `m3 real effects: fs through the capability engine, process deadline kill, denied program` | runs fixture scripts through `/bin/sh`; deadline case uses POSIX process control |
-| `m3 real tasks: cancel kills the spawned task's whole process group` | task cancel uses `/bin/sh` and `ps` group kill |
-| `m3 real tool workers: shipped tool call reaches a real worker and state gate denies` | starts a worker through `/bin/sh` with `/tmp` paths |
-| `m3 real tool workers: worker crash is detected and replaced on the shipped path` | kills the worker with a POSIX signal and `/bin/sh` |
-| `m3 real workers: crash is detected and the worker is replaced` | kills the worker with a POSIX signal and `/bin/sh` |
-| `m3 real workers: pipe rpc and state-gated call` | starts the worker through `/bin/sh` and `/tmp` |
-| `m3 real workers: timeout kills the whole process tree and allows replacement` | kill-tree helper uses `/bin/sh`, `ps`, `kill` |
-| `m4 real bench: tool call latency, registry lookup, schema validation, worker reuse` | fixture uses `/bin/sh` and `/tmp` worker paths |
-| `m4 real: MCP server lists and calls an enabled tool over stdio` | starts MCP over `/bin/sh` pipes and `/tmp` files |
-| `m4 real: cross-project tool package enable, explicit grants, and denial` | package fixture uses `/bin/sh` and `/tmp` |
-| `m4 real: persistent worker reuse, crash replacement, and pipeline failures` | `/bin/sh`, `/tmp`, and POSIX kill helper |
-| `m4 real: table memory field queries and configured backend path and namespace` | fixture runs commands through `/bin/sh` with `/tmp` paths |
-| `m5 real bench: agent task start/await, mailbox throughput, memory per backend` | fixture uses `/bin/sh` and `/tmp` |
-| `m5 real: MCP answers each request on a live stream before stdin closes` | starts server through `/bin/sh` pipes and `/tmp` |
-| `m5 real: forced kill mid-run and resume skips committed steps` | kills the run with `/bin/sh`/POSIX signals |
-| `m5 real: schema migrations run forward, are recorded, and old code gets Conflict` | fixture uses `/bin/sh` and `/tmp` |
-| `m5 real: workflow, parallel agents, mailbox, memory, budget, stale write, policy and inspect` | runs `/tmp/tempo-bin` fixture through `/bin/sh` |
-| `m6 real bench: gate evaluation overhead and model wrapper overhead` | fixture uses `/bin/sh` and `/tmp` |
-| `m6 real: candidate runs isolated and cannot read production memory` | fixture uses `/bin/sh` and `/tmp` |
-| `m6 real: dry-run prints what would run and changes nothing` | fixture runs CLI commands through `/bin/sh` and `/tmp` |
-| `m6 real: failed gate keeps trusted active, passing candidate promoted, canary rolls back with audit` | fixture uses `/bin/sh` and `/tmp` |
-| `m6 real: fake local model validates schema, invalid output fails, remote needs grant and secret` | fixture uses `/bin/sh` and `/tmp` |
-| `m6 real: verified report names checks and retry policy helpers work from a program` | fixture runs the program through `/bin/sh` and `/tmp` |
-| `m7 real: MCP stream rejects a request line above 1 MiB` | starts server through `/bin/sh` pipes and `/tmp` |
-| `m7 real: MCP tools/call needs host grants, not the tool's own uses` | fixture uses `/bin/sh` and `/tmp` |
-| `m7 real: fs symlink escape is denied` | creates a symlink with `/bin/sh` and uses `/tmp` |
-| `m7 real: fs.delete needs the fs.delete grant, not fs.write` | fixture uses `/bin/sh` and Unix file permissions |
-| `m7 real: github dependency tag cannot inject a shell command` | creates a fake repository fixture with `/bin/sh` and `/tmp` |
-| `m7 real: process.run child sees only allowlisted PATH, not host secrets` | runs a POSIX shell probe through `/bin/sh` |
-| `m7 real: tempo doctor prints one line per check and exits non-zero on failure` | runs `/tmp/tempo-bin` from a temp directory through `/bin/sh` |
-
-Porting these fixtures to native Windows paths, Blood process APIs, and
-cross-platform temp directories is the remaining Windows work.
+The Windows limit in plain language: cancelling a running task does not kill
+the spawned task's process group yet. Task start and cancel call `/bin/sh`
+with POSIX `ps` and `kill`, so they need a POSIX shell. The cancellation test
+is skipped on Windows for this reason.
 
 ## 12.5 Blood interop and where Tempo adds its own layer
 
@@ -249,11 +256,10 @@ cross-platform temp directories is the remaining Windows work.
 - Every PAL operation has unit tests on all three platforms, including failure
   cases (missing file, denied path, symlink escape, kill tree, partial write).
 - Path handling tests use the platform's real filesystem plus MemFs. On
-  Windows, `blood check`, the VM suite, and the native build are required
-  checks; the native suite runs and reports its documented POSIX-fixture
-  failures as known failures in the job summary and in §12.4.1. A release is
-  never blocked by hiding a failure: new failures outside that list fail the
-  job.
+  every platform, `blood check`, the VM suite, the native build, and the
+  native test suite must pass in CI with zero failed tests. The only allowed
+  skip is the documented Windows task-cancellation limit in §12.4.1; any
+  other failure or skip fails the job.
 - CI matrix: Linux x86-64 (`ubuntu-latest`), macOS arm64 (`macos-15`), and
   Windows x86-64 (`windows-latest`), each running `blood check`, the VM test
   suite, the native build, and the native test suite. `proof/` VM tests
