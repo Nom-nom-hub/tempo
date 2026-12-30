@@ -275,16 +275,47 @@ pub fn merge_out_simple(mut out: Vec<str>, more: Vec<str>) {
 pub fn eval_call(ev: Ev, mut env: Env, callee: Expr, args: Vec<Arg>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
     match callee {
         .Field { base, name, .. } => {
-            let av = eval_args(ev.clone(), mut env, args)?
-            let me = eval_method(ev, mut env, base, name, av.vals, line, col)?
-            let acc = Evaluated { val: me.val, out: av.out.clone(), steps: av.steps + me.steps, flow: .None }
-            merge_out(mut acc, me.out)
-            acc
+            let cap_mod: Option<str> = match base.clone() {
+                .Ident { name: bn, .. } => {
+                    if is_cap_module(bn.clone()) && env_get(env.clone(), bn.clone()).is_none() {
+                        .Some(bn)
+                    } else {
+                        .None
+                    }
+                },
+                _ => .None,
+            }
+            match cap_mod {
+                .Some(m) => {
+                    let av = eval_args(ev.clone(), mut env, args)?
+                    let ce = eval_m3_cap(ev, m, name, av.vals, "main".clone())
+                    let acc = Evaluated { val: ce.val, out: av.out.clone(), steps: av.steps + ce.steps, flow: .None }
+                    merge_out(mut acc, ce.out)
+                    acc
+                },
+                .None => {
+                    let av = eval_args(ev.clone(), mut env, args)?
+                    let me = eval_method(ev, mut env, base, name, av.vals, line, col)?
+                    let acc = Evaluated { val: me.val, out: av.out.clone(), steps: av.steps + me.steps, flow: .None }
+                    merge_out(mut acc, me.out)
+                    acc
+                },
+            }
         },
         .Ident { name, .. } => {
             let av = eval_args(ev.clone(), mut env, args)?
+            let fv = env_get(env.clone(), name.clone())
+            let is_fn_val = match fv.clone() {
+                .Some(v) => match v {
+                    .Rec { ty, .. } => ty == "Fn",
+                    _ => false,
+                },
+                .None => false,
+            }
             let res: Evaluated = {
-                if is_builtin_fn_name(name.clone()) {
+                if is_fn_val {
+                    eval_m3_fn_try(ev.clone(), fv, av.names.clone(), av.vals.clone(), line, col)?
+                } else if is_builtin_fn_name(name.clone()) {
                     eval_builtin(name.clone(), av.vals.clone(), line, col)?
                 } else if is_error_kind(name.clone()) {
                     let msg = if av.vals.len() == 1u64 {
@@ -409,6 +440,9 @@ pub fn eval_expr(mut env: Env, ev: Ev, e: Expr) -> Evaluated needs { std.tasks.T
             match local {
                 .Some(v) => mk_eval(v, 1u64),
                 .None => {
+                    if ev_find_fn(ev.clone(), name.clone()).is_some() {
+                        return mk_eval(Value.Rec { ty: "Fn".clone(), fields: [("name".clone(), Value.Text(name.clone()))] }, 1u64)
+                    }
                     if is_error_kind(name.clone()) {
                         return mk_eval(Value.Fail { kind: name.clone(), message: "", retryable: false }, 1u64)
                     }
@@ -644,10 +678,10 @@ pub fn eval_expr(mut env: Env, ev: Ev, e: Expr) -> Evaluated needs { std.tasks.T
         .Sequence { body, .. } => eval_sequence(ev, body, env),
         .Timeout { dur, body, line, col } => eval_timeout(ev, dur, body, mut env, line, col)?,
         .Verified { body, .. } => eval_verified(ev, body, env),
-        .Spawn { line, col, .. } => fail throw_fail("Internal", "'spawn' is not supported in M1", line, col),
-        .Cancel { line, col, .. } => fail throw_fail("Internal", "'cancel' is not supported in M1", line, col),
-        .Await { line, col, .. } => fail throw_fail("Internal", "'await' is not supported in M1", line, col),
-        .With { line, col, .. } => fail throw_fail("Internal", "'with' layers are not supported in M1", line, col),
+        .Spawn { expr, line, col } => eval_m3_spawn(ev, env.clone(), expr, line, col)?,
+        .Cancel { expr, line, col } => eval_m3_cancel(ev, mut env, expr, line, col)?,
+        .Await { expr, line, col } => eval_m3_await(ev, mut env, expr, line, col)?,
+        .With { layer, body, line, col } => eval_m3_with(ev, env.clone(), layer, body, line, col)?,
         .Block { body, .. } => eval_block(mut env, ev, body)?,
     }
 }
