@@ -27,11 +27,41 @@ priv fn t7e(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn t7_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process } {
-    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+priv fn t7_shell_path() -> str {
+    if std.os.target() is .Windows {
+        return "C:/Program Files/Git/usr/bin/sh.exe".clone()
+    }
+    "/bin/sh".clone()
+}
+
+priv fn t7_shell_env(env: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    if !(std.os.target() is .Windows) {
+        return env.clone()
+    }
+    let orig = match std.sys.Env.var("PATH".clone()) {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+    let pathval = "C:/Program Files/Git/usr/bin;C:/Program Files/Git/mingw64/bin;C:/Program Files/Git/cmd;C:/Windows/System32;C:/Windows;${orig}"
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < env.len() {
+        if env[i].starts_with("PATH=".clone()) {
+            out.push("PATH=${pathval}".clone())
+        } else {
+            out.push(env[i].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn t7_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
+    let sc = if std.os.target() is .Windows { script.replace("python3 ".clone(), "python ".clone()) } else { script.clone() }
+    let cmd: std.sys.Command = std.sys.command(t7_shell_path())
     std.sys.arg(mut cmd, "-c".clone())
-    std.sys.arg(mut cmd, script.clone())
-    cmd.env = .Some(env.clone())
+    std.sys.arg(mut cmd, sc)
+    cmd.env = .Some(t7_shell_env(env))
     let gr: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
     match gr {
         .Ok(o) => o.stdout.clone(),
@@ -143,7 +173,7 @@ test "m7 real: MCP stream rejects a request line above 1 MiB" {
     provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
         let base = t7_env(["PATH=/usr/bin:/bin:/usr/local/bin".clone()])
         let _ = t7_sh("rm -rf /tmp/m7rt/mcp2 && mkdir -p /tmp/m7rt/mcp2".clone(), base.clone())
-        let py = "import subprocess\nenv = {'PATH':'/usr/bin:/bin:/usr/local/bin','HOME':'/tmp','TEMPO_BIN':'/tmp/tempo-bin'}\np = subprocess.run(['/tmp/tempo-bin','serve','--mcp'], input='x'*1100000, text=True, capture_output=True, env=env)\nprint('rc=%d' % p.returncode)\nprint('out=' + p.stdout)\nprint('err=' + p.stderr)\n"
+        let py = "import os, subprocess\nbin = '/tmp/tempo-bin' + ('.exe' if os.name == 'nt' else '')\nenv = os.environ.copy()\nenv['PATH'] = '/usr/bin:/bin:/usr/local/bin'\nenv['HOME'] = '/tmp'\nenv['TEMPO_BIN'] = '/tmp/tempo-bin'\np = subprocess.run([bin, 'serve', '--mcp'], input='x'*1100000, text=True, capture_output=True, env=env)\nprint('rc=%d' % p.returncode)\nprint('out=' + p.stdout)\nprint('err=' + p.stderr)\n"
         let _ = t7w("/tmp/m7rt/mcp2/overflow.py".clone(), py)
         let out = t7_sh("python3 /tmp/m7rt/mcp2/overflow.py 2>&1".clone(), base.clone())
         assert out.contains("rc=1")

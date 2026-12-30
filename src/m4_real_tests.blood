@@ -27,11 +27,41 @@ priv fn m4_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn m4_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process } {
-    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+priv fn m4_shell_path() -> str {
+    if std.os.target() is .Windows {
+        return "C:/Program Files/Git/usr/bin/sh.exe".clone()
+    }
+    "/bin/sh".clone()
+}
+
+priv fn m4_shell_env(env: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    if !(std.os.target() is .Windows) {
+        return env.clone()
+    }
+    let orig = match std.sys.Env.var("PATH".clone()) {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+    let pathval = "C:/Program Files/Git/usr/bin;C:/Program Files/Git/mingw64/bin;C:/Program Files/Git/cmd;C:/Windows/System32;C:/Windows;${orig}"
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < env.len() {
+        if env[i].starts_with("PATH=".clone()) {
+            out.push("PATH=${pathval}".clone())
+        } else {
+            out.push(env[i].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn m4_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
+    let sc = if std.os.target() is .Windows { script.replace("python3 ".clone(), "python ".clone()) } else { script.clone() }
+    let cmd: std.sys.Command = std.sys.command(m4_shell_path())
     std.sys.arg(mut cmd, "-c".clone())
-    std.sys.arg(mut cmd, script.clone())
-    cmd.env = .Some(env.clone())
+    std.sys.arg(mut cmd, sc)
+    cmd.env = .Some(m4_shell_env(env))
     let gr: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
     match gr {
         .Ok(o) => o.stdout.clone(),
@@ -113,7 +143,7 @@ tool m4_crash(x: int) -> int
     purpose "Crash the worker."
     uses process.spawn("/bin/sh")
 {
-    let _r = process.run("/bin/sh", ["-c", "kill -9 $PPID"], 2s)
+    let _r = process.run("/bin/sh", ["-c", "kill -9 $PPID 2>/dev/null || kill -f -9 $PPID"], 2s)
     x
 }
 
@@ -122,7 +152,7 @@ tool m4_flaky(x: int) -> int
     purpose "Succeed once, crash once, then succeed on a replacement worker."
     uses process.spawn("/bin/sh")
 {
-    let _r = process.run("/bin/sh", ["-c", "if [ ! -f /tmp/m4_flaky_mark ]; then : > /tmp/m4_flaky_mark; elif [ ! -f /tmp/m4_flaky_done ]; then : > /tmp/m4_flaky_done; kill -9 $PPID; fi"], 2s)
+    let _r = process.run("/bin/sh", ["-c", "if [ ! -f /tmp/m4_flaky_mark ]; then : > /tmp/m4_flaky_mark; elif [ ! -f /tmp/m4_flaky_done ]; then : > /tmp/m4_flaky_done; kill -9 $PPID 2>/dev/null || kill -f -9 $PPID; fi"], 2s)
     x + 1
 }
 

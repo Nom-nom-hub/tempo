@@ -21,11 +21,41 @@ priv fn m5r(path: str) -> str needs { std.sys.Fs } {
     rr ?? "".clone()
 }
 
-priv fn m5_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process } {
-    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+priv fn m5_shell_path() -> str {
+    if std.os.target() is .Windows {
+        return "C:/Program Files/Git/usr/bin/sh.exe".clone()
+    }
+    "/bin/sh".clone()
+}
+
+priv fn m5_shell_env(env: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    if !(std.os.target() is .Windows) {
+        return env.clone()
+    }
+    let orig = match std.sys.Env.var("PATH".clone()) {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+    let pathval = "C:/Program Files/Git/usr/bin;C:/Program Files/Git/mingw64/bin;C:/Program Files/Git/cmd;C:/Windows/System32;C:/Windows;${orig}"
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < env.len() {
+        if env[i].starts_with("PATH=".clone()) {
+            out.push("PATH=${pathval}".clone())
+        } else {
+            out.push(env[i].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn m5_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
+    let sc = if std.os.target() is .Windows { script.replace("python3 ".clone(), "python ".clone()) } else { script.clone() }
+    let cmd: std.sys.Command = std.sys.command(m5_shell_path())
     std.sys.arg(mut cmd, "-c".clone())
-    std.sys.arg(mut cmd, script.clone())
-    cmd.env = .Some(env.clone())
+    std.sys.arg(mut cmd, sc)
+    cmd.env = .Some(m5_shell_env(env))
     let gr: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
     match gr {
         .Ok(o) => o.stdout.clone(),
@@ -265,7 +295,7 @@ test "m5 real: forced kill mid-run and resume skips committed steps" {
         m5_pkg_files("/tmp/m5rt/killpkg".clone(), m5_demo_pkg(), m5_demo_src())
         let killer = r#"(
   TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin run /tmp/m5rt/killpkg > /tmp/m5rt/kill1.log 2>&1 &
-  echo $! > /tmp/m5rt/kill.pid
+  (cat /proc/$!/winpid 2>/dev/null || echo $!) > /tmp/m5rt/kill.pid
 )
 i=0
 while [ $i -lt 100 ]; do
@@ -274,7 +304,7 @@ while [ $i -lt 100 ]; do
   i=$((i+1))
 done
 sleep 0.05
-kill -9 $(cat /tmp/m5rt/kill.pid) 2>/dev/null
+kill -9 $(cat /tmp/m5rt/kill.pid) 2>/dev/null || kill -f -9 $(cat /tmp/m5rt/kill.pid) 2>/dev/null
 sleep 0.1
 TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin workflow list > /tmp/m5rt/wl1.txt 2>&1
 TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin workflow show flow > /tmp/m5rt/ws1.txt 2>&1
@@ -406,24 +436,38 @@ test "m5 real: MCP answers each request on a live stream before stdin closes" {
     provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
         let base = m5_base()
         m5_sh("rm -rf /tmp/m5rt/mcp && mkdir -p /tmp/m5rt/mcp".clone(), base.clone())
-        let script = r#"import subprocess, select, sys
-p = subprocess.Popen(['/tmp/tempo-bin', 'serve', '--mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-p.stdin.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
-p.stdin.flush()
-r, _, _ = select.select([p.stdout], [], [], 4.0)
-if not r:
+        let script = r#"import os, queue, subprocess, sys, threading
+bin = '/tmp/tempo-bin' + ('.exe' if os.name == 'nt' else '')
+env = os.environ.copy()
+env['HOME'] = '/tmp'
+env['TEMPO_BIN'] = '/tmp/tempo-bin'
+p = subprocess.Popen([bin, 'serve', '--mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+q = queue.Queue()
+def reader():
+    for line in p.stdout:
+        q.put(line.strip())
+    q.put(None)
+threading.Thread(target=reader, daemon=True).start()
+def send(req):
+    p.stdin.write(req + '\n')
+    p.stdin.flush()
+def get_reply():
+    try:
+        return q.get(timeout=4.0)
+    except queue.Empty:
+        return None
+send('{"jsonrpc":"2.0","id":1,"method":"ping"}')
+line1 = get_reply()
+if line1 is None:
     p.kill()
     print('NO_LIVE_RESPONSE')
     sys.exit(1)
-line1 = p.stdout.readline().strip()
-p.stdin.write('{"jsonrpc":"2.0","id":2,"method":"ping"}\n')
-p.stdin.flush()
-r2, _, _ = select.select([p.stdout], [], [], 4.0)
-if not r2:
+send('{"jsonrpc":"2.0","id":2,"method":"ping"}')
+line2 = get_reply()
+if line2 is None:
     p.kill()
     print('NO_SECOND_RESPONSE')
     sys.exit(1)
-line2 = p.stdout.readline().strip()
 p.stdin.close()
 rc = p.wait(timeout=5)
 print('LIVE1 ' + line1)
