@@ -1,0 +1,313 @@
+namespace tempo
+
+// M2 static checker tests: generics and built-in constraints, Outcome rules,
+// uses/raises rows, static grants, memory/agent reference checks, and the
+// parallel dependency graph.
+
+priv fn m2c_check(src: str) -> str {
+    match parse(src.clone()) {
+        .Err(e) => "${e.code} ${e.message}",
+        .Ok(p) => match check(p) {
+            .Err(e) => "${e.code} ${e.message}",
+            .Ok(_) => "ok".clone(),
+        },
+    }
+}
+
+priv fn m2c_code(src: str) -> str {
+    match parse(src.clone()) {
+        .Err(e) => e.code.clone(),
+        .Ok(p) => match check(p) {
+            .Err(e) => e.code.clone(),
+            .Ok(_) => "ok".clone(),
+        },
+    }
+}
+
+priv fn m2c_check_with(src: str, grants: Vec<str>, enforce: bool) -> str {
+    match parse(src.clone()) {
+        .Err(e) => "${e.code} ${e.message}",
+        .Ok(p) => match check_with(p, CheckOpts { grants: grants.clone(), enforce_grants: enforce }) {
+            .Err(e) => "${e.code} ${e.message}",
+            .Ok(_) => "ok".clone(),
+        },
+    }
+}
+
+priv fn m2c_msg(src: str) -> str {
+    match parse(src.clone()) {
+        .Err(e) => e.message.clone(),
+        .Ok(p) => match check(p) {
+            .Err(e) => e.message.clone(),
+            .Ok(_) => "".clone(),
+        },
+    }
+}
+
+priv fn m2c_run(src: str) -> RunReport needs { std.tasks.Tasks } {
+    match parse(src.clone()) {
+        .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col },
+        .Ok(p) => match check(p) {
+            .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col },
+            .Ok(cp) => run_program(cp),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generics and built-in constraints
+// ---------------------------------------------------------------------------
+
+test "m2 checker: generic function inference and explicit type args" {
+    let id_src = "fn id<T>(x: T) -> T { x }\nprint(id(3))\n"
+    assert m2c_check(id_src.clone()) == "ok"
+    let r = provide { std.tasks.Tasks.Deterministic } { m2c_run(id_src) }
+    assert r.ok
+    assert concat_lines(r.output) == "3\n"
+
+    let first_src = "fn first<T>(xs: list<T>) -> maybe<T> {\n    for x in xs {\n        return some(x)\n    }\n    none\n}\nfn first_int(xs: list<int>) -> maybe<int> {\n    first(xs)\n}\nlet a = first([\"x\"])\nlet b = first_int([1, 2])\n"
+    assert m2c_code(first_src) == "ok"
+
+    let ex_src = "fn empty<T>() -> list<T> { [] }\nlet xs: list<int> = empty<int>()\n"
+    assert m2c_code(ex_src) == "ok"
+    let bad = m2c_code("fn empty<T>() -> list<T> { [] }\nlet xs = empty()\n")
+    assert bad == "E_TYPE"
+    assert m2c_msg("fn empty<T>() -> list<T> { [] }\nlet xs = empty()\n").contains("cannot infer type parameter")
+    let wrong_arity = m2c_code("fn id<T>(x: T) -> T { x }\nlet a = id<int, text>(1)\n")
+    assert wrong_arity == "E_ARITY"
+}
+
+test "m2 checker: built-in constraints Orderable, Textual, Equatable, Hashable" {
+    let ord = "fn max2<T>(a: T, b: T) -> T {\n    if a > b { a } else { b }\n}\nlet a = max2(3, 4)\nlet b = max2(\"a\", \"b\")\n"
+    assert m2c_code(ord.clone()) == "ok"
+    let ord_bad = "fn max2<T>(a: T, b: T) -> T {\n    if a > b { a } else { b }\n}\nlet c = max2(true, false)\n"
+    assert m2c_code(ord_bad.clone()) == "E_CONSTRAINT"
+    assert m2c_msg(ord_bad).contains("Orderable")
+    assert m2c_msg("fn max2<T>(a: T, b: T) -> T {\n    if a > b { a } else { b }\n}\nlet c = max2(true, false)\n").contains("'>'")
+
+    let txt = "fn show<T>(x: T) -> text {\n    \"v=$${x}\"\n}\nlet s = show(3)\nlet t = show(\"x\")\n"
+    assert m2c_code(txt) == "ok"
+    let txt_bad = "record R { a: int }\nfn show<T>(x: T) -> text {\n    \"v=$${x}\"\n}\nlet r = R { a: 1 }\nlet s = show(r)\n"
+    assert m2c_code(txt_bad.clone()) == "E_CONSTRAINT"
+    assert m2c_msg(txt_bad).contains("Textual")
+
+    let tot = "fn label<T>(x: T) -> text {\n    x.to_text()\n}\nlet s = label(9)\n"
+    assert m2c_code(tot) == "ok"
+    let tot_bad = "record R { a: int }\nfn label<T>(x: T) -> text {\n    x.to_text()\n}\nlet r = R { a: 1 }\nlet s = label(r)\n"
+    assert m2c_code(tot_bad.clone()) == "E_CONSTRAINT"
+    assert m2c_msg(tot_bad).contains("Textual")
+
+    let eq = "fn same<T>(a: T, b: T) -> bool {\n    a == b\n}\nlet s = same(1, 1)\nlet t = same(\"a\", \"b\")\n"
+    assert m2c_code(eq) == "ok"
+
+    let hk = "fn getk<T>(m: map<T, int>, k: T) -> maybe<int> {\n    m.get(k)\n}\nlet r = getk<text>(map(), \"a\")\n"
+    assert m2c_code(hk) == "ok"
+    let hk_bad = "fn getk<T>(m: map<T, int>, k: T) -> maybe<int> {\n    m.get(k)\n}\nlet r = getk<bool>(map(), true)\n"
+    assert m2c_code(hk_bad.clone()) == "E_CONSTRAINT"
+    assert m2c_msg(hk_bad).contains("Hashable")
+}
+
+test "m2 checker: generic records and generic enums" {
+    let rec_ok = "record Page<T> {\n    items: list<T>\n    next: maybe<int> = none\n}\nlet p: Page<int> = Page { items: [1, 2] }\nprint(p.items.len())\n"
+    assert m2c_check(rec_ok.clone()) == "ok"
+    let r = provide { std.tasks.Tasks.Deterministic } { m2c_run(rec_ok) }
+    assert r.ok
+    assert concat_lines(r.output) == "2\n"
+
+    let rec_bad = "record Page<T> { items: list<T> }\nlet p: Page<int> = Page { items: [\"a\"] }\n"
+    assert m2c_code(rec_bad) == "E_TYPE"
+
+    let en_ok = "enum Box<T> {\n    Full(T)\n    Empty\n}\nfn is_empty<T>(b: Box<T>) -> bool {\n    when b {\n        Full(_) => false\n        Empty => true\n    }\n}\nlet a = is_empty(Full(1))\nlet b = is_empty(Empty)\n"
+    assert m2c_code(en_ok.clone()) == "ok"
+
+    let en_missing = "enum Box<T> {\n    Full(T)\n    Empty\n}\nfn is_empty<T>(b: Box<T>) -> bool {\n    when b {\n        Full(_) => false\n    }\n}\n"
+    assert m2c_code(en_missing) == "E_TYPE"
+    assert m2c_msg("enum Box<T> {\n    Full(T)\n    Empty\n}\nfn is_empty<T>(b: Box<T>) -> bool {\n    when b {\n        Full(_) => false\n    }\n}\n").contains("does not cover every case")
+
+    let en_get = "enum Box<T> {\n    Full(T)\n    Empty\n}\nlet x: Box<int> = Full(3)\nwhen x {\n    Full(v) => print(v + 1),\n    Empty => print(0),\n}\n"
+    assert m2c_check(en_get) == "ok"
+
+    let en_bad_ctor = "enum Box<T> {\n    Full(T)\n    Empty\n}\nlet x: Box<int> = Full(\"a\")\n"
+    assert m2c_code(en_bad_ctor) == "E_TYPE"
+}
+
+// ---------------------------------------------------------------------------
+// Outcome rules
+// ---------------------------------------------------------------------------
+
+test "m2 checker: Outcome custom error types" {
+    let custom_ok = "enum MyErr {\n    Bad(text)\n    Worse\n}\nfn f(okv: bool) -> Outcome<int, MyErr> {\n    if okv {\n        ok(1)\n    } else {\n        err(Bad(\"no\"))\n    }\n}\nlet a = f(true)\nlet b = f(false) ?? -1\nprint(a ?? 0)\nprint(b)\n"
+    assert m2c_check(custom_ok.clone()) == "ok"
+    let r = provide { std.tasks.Tasks.Deterministic } { m2c_run(custom_ok) }
+    assert r.ok
+    assert concat_lines(r.output) == "1\n-1\n"
+
+    let bad_err = "enum BadErr {\n    Wrap(Outcome<int, Failure>)\n    Fine\n}\nfn f() -> Outcome<int, BadErr> { ok(1) }\n"
+    assert m2c_code(bad_err.clone()) == "E_OUTCOME"
+    assert m2c_msg(bad_err).contains("value fields")
+
+    let not_err = "fn f() -> Outcome<int, int> { ok(1) }\n"
+    assert m2c_code(not_err) == "E_OUTCOME"
+
+    let tool_in = "tool t(x: Outcome<int, Failure>) -> int { 1 }\n"
+    assert m2c_code(tool_in) == "E_OUTCOME"
+    let tool_out = "tool t(x: int) -> Outcome<int, Failure> { ok(x) }\n"
+    assert m2c_code(tool_out) == "E_OUTCOME"
+    let tool_nested = "tool t(x: list<maybe<Outcome<int, Failure>>>) -> int { 1 }\n"
+    assert m2c_code(tool_nested) == "E_OUTCOME"
+
+    let dead = "let x = 1?\n"
+    assert m2c_code(dead.clone()) == "E_OUTCOME"
+    assert m2c_msg(dead).contains("dead error handling")
+}
+
+// ---------------------------------------------------------------------------
+// uses and raises rows
+// ---------------------------------------------------------------------------
+
+test "m2 checker: uses rows and filter narrowing" {
+    let pure_calls = "fn inner() -> int uses fs.read(\"docs/**\") { 1 }\nfn outer() -> int { inner() }\n"
+    assert m2c_code(pure_calls.clone()) == "E_CAP"
+    assert m2c_msg(pure_calls).contains("missing capability")
+
+    let narrow_ok = "fn inner() -> int uses fs.read(\"docs/a.md\") { 1 }\nfn outer() -> int uses fs.read(\"docs/**\") { inner() }\n"
+    assert m2c_code(narrow_ok) == "ok"
+
+    let widen_bad = "fn inner() -> int uses fs.read(\"docs/**\") { 1 }\nfn outer() -> int uses fs.read(\"docs/a.md\") { inner() }\n"
+    assert m2c_code(widen_bad.clone()) == "E_CAP"
+    assert m2c_msg(widen_bad).contains("fs.read(\"docs/**\")")
+
+    let same_ok = "fn inner() -> int uses fs.read(\"docs/**\") { 1 }\nfn outer() -> int uses fs.read(\"docs/**\") { inner() }\n"
+    assert m2c_code(same_ok) == "ok"
+
+    let atom_bad = "fn inner() -> int uses net.get(\"api.example\") { 1 }\nfn outer() -> int uses fs.read(\"docs/**\") { inner() }\n"
+    assert m2c_code(atom_bad) == "E_CAP"
+
+    let top_bad = "fn f() -> int uses fs.read(\"docs/a.md\") { 1 }\nprint(f())\n"
+    assert m2c_code(top_bad) == "E_CAP"
+}
+
+test "m2 checker: static capability grants" {
+    let pkg_src = "tool read_doc(name: text) -> text uses fs.read(\"docs/**\") { \"ok\" }\nfn helper() -> int uses fs.read(\"docs/a.md\") { 1 }\n"
+    let grants: Vec<str> = ["fs.read(\"docs/**\")"]
+    assert m2c_check_with(pkg_src.clone(), grants, true) == "ok"
+    let bad_grants: Vec<str> = ["net.get(\"api.example\")"]
+    assert m2c_check_with(pkg_src.clone(), bad_grants.clone(), true).starts_with("E_CAP ")
+    assert m2c_check_with(pkg_src.clone(), Vec.new(), true).starts_with("E_CAP ")
+    assert m2c_check_with(pkg_src.clone(), Vec.new(), false) == "ok"
+
+    let top_ok = "fn f() -> int uses fs.read(\"docs/a.md\") { 1 }\nprint(f())\n"
+    let grants2: Vec<str> = ["fs.read(\"docs/**\")"]
+    assert m2c_check_with(top_ok.clone(), grants2, true) == "ok"
+    assert m2c_check_with(top_ok, Vec.new(), true).starts_with("E_CAP ")
+
+    let tool_src = "tool t(x: int) -> int uses fs.read(\"docs/a.md\") { x }\ntest t \"stub\" {\n    let r = t(1)\n    verify r is ok(_) else raise \"bad\"\n}\n"
+    assert m2c_check_with(tool_src.clone(), Vec.new(), false) == "ok"
+
+    let wrong_tool_test = "tool t(x: int) -> int uses fs.read(\"docs/a.md\") { x }\nfn g() -> int uses net.get(\"api.example\") { 1 }\ntest t \"bad stub\" {\n    g()\n}\n"
+    assert m2c_code(wrong_tool_test) == "E_CAP"
+}
+
+test "m2 checker: raises rows" {
+    let risky = "fn risky() -> int raises Unavailable {\n    raise Unavailable(\"off\")\n}\n"
+    assert m2c_code("${risky}fn caller() -> int { risky() }\n") == "E_RAISE"
+    assert m2c_code("${risky}fn caller() -> int raises Unavailable { risky() }\n") == "ok"
+    assert m2c_code("${risky}fn caller() -> int raises Failure { risky() }\n") == "ok"
+    assert m2c_code("${risky}fn caller() -> int raises Timeout { risky() }\n") == "E_RAISE"
+    assert m2c_code("${risky}fn caller() -> int {\n    risky() ?? 0\n}\n") == "ok"
+    assert m2c_code("${risky}fn caller() -> int raises Unavailable {\n    let x = risky()?\n    x\n}\n") == "ok"
+    assert m2c_code("${risky}fn caller() -> int raises Timeout {\n    let x = risky()?\n    x\n}\n") == "E_RAISE"
+    assert m2c_code("${risky}fn caller() -> Outcome<int, Failure> {\n    let x = risky()?\n    ok(x)\n}\n") == "ok"
+    assert m2c_code("${risky}print(risky() ?? 0)\n") == "ok"
+    assert m2c_code("${risky}fn caller() -> int raises never { risky() }\n") == "E_RAISE"
+
+    let custom = "enum NetErr {\n    Down(text)\n    Slow\n}\nfn risky() -> int raises NetErr { 1 }\n"
+    assert m2c_code("${custom}fn caller() -> int raises NetErr { risky() }\n") == "ok"
+    assert m2c_code("${custom}fn caller() -> int raises Other { risky() }\n") == "E_TYPE"
+    let other_enum = "enum Other {\n    Bad\n}\n"
+    assert m2c_code("${other_enum}${custom}fn caller() -> int raises Other { risky() }\n") == "E_RAISE"
+    let bad_raises = "fn f() -> int raises int { 1 }\n"
+    assert m2c_code(bad_raises) == "E_OUTCOME"
+}
+
+// ---------------------------------------------------------------------------
+// Memory and agent reference checks
+// ---------------------------------------------------------------------------
+
+test "m2 checker: memory and agent references fail with E_REF" {
+    let mem_use = "fn f() -> int uses memory.read(\"team.owners\") { 0 }\n"
+    assert m2c_code(mem_use.clone()) == "E_REF"
+    assert m2c_msg(mem_use).contains("team.owners")
+    assert m2c_msg("fn f() -> int uses memory.read(\"team.owners\") { 0 }\n").contains("M3")
+
+    let mem_type = "fn f(x: Memory<int, text>) -> int { 0 }\n"
+    assert m2c_code(mem_type) == "E_REF"
+    let ag_type = "fn f(x: Agent<resolver>) -> int { 0 }\n"
+    assert m2c_code(ag_type.clone()) == "E_REF"
+    assert m2c_msg(ag_type).contains("resolver")
+    let ag_start = "fn f() -> int {\n    resolver.start(name: \"a\")\n    0\n}\n"
+    assert m2c_code(ag_start.clone()) == "E_REF"
+    assert m2c_msg(ag_start).contains("resolver")
+    let mem_grant = "fn f() -> int { 0 }\n"
+    let g: Vec<str> = ["memory.read(\"team.owners\")"]
+    assert m2c_check_with(mem_grant, g, true).starts_with("E_REF ")
+    let ag_use = "fn f() -> int uses agent.resolver { 0 }\n"
+    assert m2c_code(ag_use) == "E_REF"
+}
+
+// ---------------------------------------------------------------------------
+// Parallel dependency graph
+// ---------------------------------------------------------------------------
+
+test "m2 checker: parallel dependency graph accepts data flow" {
+    let dep_ok = "let p = parallel(limit: 2) {\n    a: 1 + 1,\n    b: a + 1,\n}\nprint(p.b ?? 0)\n"
+    assert m2c_check(dep_ok) == "ok"
+    let forward = "let p = parallel {\n    b: a + 1,\n    a: 1,\n}\n"
+    assert m2c_check(forward) == "ok"
+    let chain = "let p = parallel {\n    a: 1,\n    b: a + 1,\n    c: b + 1,\n}\nfn total() -> int {\n    let p = parallel {\n        a: 1,\n        b: a + 1,\n    }\n    p.a ?? 0\n}\n"
+    assert m2c_check(chain) == "ok"
+    let all_ok = "let r = all {\n    a: 2,\n    b: a * 3,\n}\nprint(r.b)\n"
+    assert m2c_check(all_ok) == "ok"
+    let type_bad = "let p = parallel {\n    a: 1,\n    b: a + \"x\",\n}\n"
+    assert m2c_code(type_bad) == "E_TYPE"
+}
+
+test "m2 checker: parallel dependency cycles fail with E_DAG" {
+    let cycle = "let p = parallel {\n    a: b + 1,\n    b: a + 1,\n}\n"
+    assert m2c_code(cycle.clone()) == "E_DAG"
+    assert m2c_msg(cycle).contains("cycle")
+    assert m2c_msg(cycle).contains("a")
+    assert m2c_msg(cycle).contains("b")
+    let selfc = "let p = parallel {\n    a: a + 1,\n}\n"
+    assert m2c_code(selfc.clone()) == "E_DAG"
+    assert m2c_msg(selfc).contains("a -> a")
+    let all_cycle = "let r = all {\n    a: b,\n    b: a,\n}\n"
+    assert m2c_code(all_cycle) == "E_DAG"
+    let free_ok = "let p = parallel {\n    a: 1,\n}\nlet x = 5\nlet q = all {\n    a: x + 1,\n}\n"
+    assert m2c_check(free_ok) == "ok"
+}
+
+test "m2 checker: uses and raises helpers behave as documented" {
+    let g_ok = chk_cap_covers("fs.read(\"docs/**\")", "fs.read(\"docs/a.md\")")
+    assert g_ok
+    let g_bad = chk_cap_covers("fs.read(\"docs/a.md\")", "fs.read(\"docs/**\")")
+    assert !g_bad
+    let g_atom = chk_cap_covers("fs.read", "fs.write(\"out/x\")")
+    assert !g_atom
+    let g_any = chk_cap_covers("fs.read", "fs.read(\"docs/a.md\")")
+    assert g_any
+    let g_host = chk_cap_covers("net.get(\"api.github.com\")", "net.get(\"api.github.com\")")
+    assert g_host
+    let r_ok = chk_raises_covers(ChkRaises.KindR("Failure"), ChkRaises.KindR("Unavailable"))
+    assert r_ok
+    let r_bad = chk_raises_covers(ChkRaises.KindR("Timeout"), ChkRaises.KindR("Unavailable"))
+    assert !r_bad
+    let r_none = chk_raises_covers(ChkRaises.KindR("Failure"), ChkRaises.NoneR)
+    assert r_none
+    let s_ord = chk_satisfies(Ty.Int, "Orderable")
+    assert s_ord
+    let s_bool = chk_satisfies(Ty.Bool, "Orderable")
+    assert !s_bool
+    let s_txt = chk_satisfies(Ty.Bool, "Textual")
+    assert s_txt
+}
