@@ -93,6 +93,115 @@ fn val() -> int { 7 }
     let main = r#"import helper
 print("main ${helper.val()}")
 "#
-    let files: Vec<(str, str)> = [("helper.tempo", dep), ("main.tempo", dep)]
-    let _ = files
+    let files: Vec<(str, str)> = [("helper.tempo", dep), ("main.tempo", main)]
+    let r = provide { std.tasks.Tasks.Deterministic } { m2m_run("main.tempo", files) }
+    assert r.ok
+    assert concat_lines(r.output) == "dep\nmain 7\n"
+}
+
+test "modules: dep-prefixed files resolve by dependency alias" {
+    let dep = r#"module shared.util
+fn twice(n: int) -> int { n * 2 }
+"#
+    let main = r#"import shared.util as u
+print(u.twice(21))
+"#
+    let files: Vec<(str, str)> = [("dep:shared/util.tempo", dep), ("main.tempo", main)]
+    let r = provide { std.tasks.Tasks.Deterministic } { m2m_run("main.tempo", files) }
+    assert r.ok
+    assert concat_lines(r.output) == "42\n"
+}
+
+test "modules: missing import is E_MODULE" {
+    let main = "import nope\nprint(1)\n"
+    let files: Vec<(str, str)> = [("main.tempo", main)]
+    let code = m2m_link_only("main.tempo", files)
+    assert code.starts_with("E_MODULE cannot resolve import 'nope'")
+}
+
+test "modules: import cycle is E_MODULE" {
+    let a = "import b\nfn fa() -> int { b.fb() }\n"
+    let b = "import a\nfn fb() -> int { a.fa() }\n"
+    let files: Vec<(str, str)> = [("a.tempo", a), ("b.tempo", b)]
+    let code = m2m_link_only("a.tempo", files)
+    assert code.starts_with("E_MODULE import cycle:")
+    assert code.contains("a.tempo")
+    assert code.contains("b.tempo")
+}
+
+test "modules: module name mismatch is E_MODULE" {
+    let bad = "module wrong.name\nfn f() -> int { 1 }\n"
+    let files: Vec<(str, str)> = [("good/file.tempo", bad)]
+    let code = m2m_link_only("good/file.tempo", files)
+    assert code.starts_with("E_MODULE module name 'wrong.name' does not match file")
+}
+
+test "modules: unknown alias member is E_MODULE" {
+    let util = "fn double(x: int) -> int { x * 2 }\n"
+    let main = "import util\nprint(util.missing(1))\n"
+    let files: Vec<(str, str)> = [("util.tempo", util), ("main.tempo", main)]
+    let code = m2m_link_only("main.tempo", files)
+    assert code.starts_with("E_MODULE module 'util' has no declaration 'missing'")
+}
+
+test "modules: duplicate import alias is E_MODULE" {
+    let a = "fn fa() -> int { 1 }\n"
+    let main = "import a as x\nimport a as x\nprint(1)\n"
+    let files: Vec<(str, str)> = [("a.tempo", a), ("main.tempo", main)]
+    let code = m2m_link_only("main.tempo", files)
+    assert code.starts_with("E_MODULE import alias 'x' is used more than once")
+}
+
+test "modules: missing entry file is E_MODULE" {
+    let files: Vec<(str, str)> = [("a.tempo", "fn f() -> int { 1 }\n")]
+    let code = m2m_link_only("main.tempo", files)
+    assert code.starts_with("E_MODULE module file 'main.tempo' not found")
+}
+
+test "modules: type error in imported module keeps a checker code" {
+    let util = "fn bad() -> int { \"text\" }\n"
+    let main = "import util\nprint(util.bad())\n"
+    let files: Vec<(str, str)> = [("util.tempo", util), ("main.tempo", main)]
+    let code = m2m_link_code("main.tempo", files)
+    assert code.starts_with("E_TYPE ")
+}
+
+test "modules: module declaration of entry is accepted" {
+    let main = "module main\nfn f() -> int { 3 }\nprint(f())\n"
+    let files: Vec<(str, str)> = [("main.tempo", main)]
+    let r = provide { std.tasks.Tasks.Deterministic } { m2m_run("main.tempo", files) }
+    assert r.ok
+    assert concat_lines(r.output) == "3\n"
+}
+
+test "modules: parser records module name and imports" {
+    match parse("module a.b\nimport c.d as e\nimport f\n") {
+        .Ok(p) => {
+            assert p.module_name == "a.b"
+            assert p.imports.len() == 2u64
+            assert p.imports[0u64].path == "c.d"
+            assert p.imports[0u64].alias == "e"
+            assert p.imports[1u64].path == "f"
+            assert p.imports[1u64].alias == "f"
+        },
+        .Err(_) => assert false,
+    }
+    match parse("module a.b\nmodule c.d\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_MODULE",
+    }
+}
+
+test "modules: uses clause keeps capability filter text" {
+    let src = "tool t(x: int) -> int\n    uses fs.read(\"docs/**\"), net.get(\"api.github.com\"), clock.now\n{\n    x\n}\n"
+    match parse(src) {
+        .Ok(p) => {
+            assert p.fns.len() == 1u64
+            assert p.fns[0u64].uses.len() == 3u64
+            assert p.fns[0u64].uses[0u64] == "fs.read(\"docs/**\")"
+            assert p.fns[0u64].uses[1u64] == "net.get(\"api.github.com\")"
+            assert p.fns[0u64].uses[2u64] == "clock.now"
+        },
+        .Err(_) => assert false,
+    }
 }
