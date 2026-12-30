@@ -29,6 +29,7 @@ priv fn verdict(args: Vec<str>) -> str {
         .Err(m) => "err:${m}",
         .Ok(c) => match c {
             .Run { path } => "run:${path}",
+            .RunOpts { path, report, prefer_vm } => "runopts:${path}:${report}:${prefer_vm}",
             .Check { path } => "check:${path}",
             .Test { path } => "test:${path}",
             .ToolSchema { path, tool } => "tool schema:${path}:${tool}",
@@ -182,9 +183,9 @@ record Issue {
 }
 
 ## Format one issue as a single line. The number must be positive.
-tool format_issue(number: int, title: text, state: text = "open") -> text
+tool format_issue(number: int, title: text, state: text = "open") -> str
     version 1.0.0
-    purpose "Format an issue as one line of text."
+    purpose "Format an issue one line of text."
     raises ToolError
     requires number > 0
     ensures result != ""

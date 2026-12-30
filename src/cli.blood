@@ -12,6 +12,7 @@ pub struct CliOut {
 
 pub enum Command {
     Run { path: str }
+    RunOpts { path: str, report: bool, prefer_vm: bool }
     Check { path: str }
     Test { path: str }
     ToolSchema { path: str, tool: str }
@@ -26,7 +27,9 @@ pub fn usage_text() -> str {
     let s = "tempo - the Tempo language tool\n"
     s = "${s}\n"
     s = "${s}usage:\n"
-    s = "${s}  tempo run <file>     run a Tempo program\n"
+    s = "${s}  tempo run <file>     run a Tempo program (bytecode VM, tree-walk fallback)\n"
+    s = "${s}  tempo run <file> --report  print execution spans and the JSON report\n"
+    s = "${s}                       [--vm | --no-vm] choose the engine\n"
     s = "${s}  tempo check <file>   parse and type-check a file\n"
     s = "${s}  tempo test <path>    run test blocks in a file or package directory\n"
     s = "${s}  tempo tool schema <path> <tool>  print a tool JSON Schema\n"
@@ -63,12 +66,33 @@ pub fn parse_args(args: Vec<str>) -> Result<Command, str> {
         if args.len() < 2u64 {
             return .Err("'${cmd}' needs a file or directory path")
         }
-        if args.len() > 2u64 {
-            return .Err("too many arguments for '${cmd}'")
-        }
         let path = args[1u64].clone()
         if cmd == "run" {
-            return .Ok(Command.Run { path: path })
+            let report = false
+            let prefer_vm = true
+            let oi = 2u64
+            while oi < args.len() {
+                let oa = args[oi].clone()
+                if oa == "--report" {
+                    report = true
+                } else if oa == "--vm" {
+                    prefer_vm = true
+                } else if oa == "--no-vm" {
+                    prefer_vm = false
+                } else if !oa.starts_with("--".clone()) {
+                    return .Err("too many arguments for 'run'")
+                } else {
+                    return .Err("unknown option '${oa}' for 'run'")
+                }
+                oi = oi + 1u64
+            }
+            if !report && prefer_vm {
+                return .Ok(Command.Run { path: path })
+            }
+            return .Ok(Command.RunOpts { path: path, report: report, prefer_vm: prefer_vm })
+        }
+        if args.len() > 2u64 {
+            return .Err("too many arguments for '${cmd}'")
         }
         if cmd == "check" {
             return .Ok(Command.Check { path: path })
@@ -148,7 +172,7 @@ pub fn cmd_run(path: str, src: str) -> CliOut needs { std.tasks.Tasks } {
     match load_checked(path.clone(), src) {
         .Err(co) => co,
         .Ok(program) => {
-            let rep = run_program(program)
+            let rep = run_program_auto(program, true)
             let out = concat_lines(rep.output.clone())
             if rep.ok {
                 CliOut { code: 0u8, out: out, err: "" }
@@ -530,6 +554,20 @@ priv fn cmd_run_path(path: str) -> CliOut needs { std.sys.Fs, std.tasks.Tasks } 
     }
 }
 
+priv fn cmd_run_path_opts(path: str, report: bool, prefer_vm: bool) -> CliOut needs { std.sys.Fs, std.tasks.Tasks } {
+    if path.ends_with(".tempo") {
+        match read_guarded(path.clone()) {
+            .None => CliOut { code: 2u8, out: "", err: "tempo: cannot read '${path}'\n" },
+            .Some(src) => cmd_run_opts(path, src, report, prefer_vm),
+        }
+    } else {
+        match read_pkg_dir(path.clone(), true) {
+            .Err(co) => co,
+            .Ok(pf) => cmd_run_pkg_opts(pf, report, prefer_vm),
+        }
+    }
+}
+
 priv fn cmd_test_dir_pkg(path: str) -> CliOut needs { std.sys.Fs, std.tasks.Tasks } {
     match read_pkg_dir(path.clone(), true) {
         .Err(co) => co,
@@ -636,6 +674,7 @@ pub fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks
                 0u8
             }
             .Run { path } => emit(cmd_run_path(path)),
+            .RunOpts { path, report, prefer_vm } => emit(cmd_run_path_opts(path, report, prefer_vm)),
             .Check { path } => emit(cmd_check_path(path)),
             .Test { path } => {
                 if is_pkg_dir(path.clone()) {
