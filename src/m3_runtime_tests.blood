@@ -1,0 +1,175 @@
+namespace tempo
+
+// M3 runtime tests: capability engine (every atom, attenuation, audit),
+// attenuation, schedule/glob filter coverage. Part 2 covers workers, memory
+// and reports; part 3 covers path escapes per OS, the host simulator and the
+// scheduler state machine.
+
+priv fn t_allowed(d: CapDecision) -> bool {
+    match d {
+        .Allowed => true,
+        .Denied(_) => false,
+    }
+}
+
+priv fn t_denied(d: CapDecision) -> bool {
+    match d {
+        .Allowed => false,
+        .Denied(_) => true,
+    }
+}
+
+priv fn t_out_ok(v: Value) -> bool {
+    match v {
+        .Ok { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn t_out_text(v: Value) -> str {
+    match v {
+        .Ok { value, .. } => show(value),
+        other => "not-ok: ${show(other)}",
+    }
+}
+
+priv fn t_out_kind(v: Value) -> str {
+    match v {
+        .Err { error, .. } => match error {
+            .Fail { kind, .. } => kind.clone(),
+            other => "nonfail:${show(other)}".clone(),
+        },
+        _ => "".clone(),
+    }
+}
+
+priv fn t_rec_get(v: Value, name: str) -> Option<Value> {
+    match v {
+        .Rec { fields, .. } => {
+            let found: Option<Value> = .None
+            let i = 0u64
+            while i < fields.len() {
+                let f = fields[i].clone()
+                if f.0 == name && found.is_none() {
+                    found = .Some(f.1)
+                }
+                i = i + 1u64
+            }
+            found
+        },
+        _ => .None,
+    }
+}
+
+priv fn t_texts(xs: Vec<str>) -> Vec<Value> {
+    let out: Vec<Value> = Vec.new()
+    let i = 0u64
+    while i < xs.len() {
+        out.push(Value.Text(xs[i].clone()))
+        i = i + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Capability engine: deny by default for every atom
+// ---------------------------------------------------------------------------
+
+test "m3 caps: every atom is denied with no grants" {
+    let atoms: Vec<str> = ["fs.read", "fs.write", "fs.delete", "net.get", "net.post", "net.http", "net.listen", "net.socket", "process.spawn", "env.read", "clock.now", "random", "secret", "secret.reveal", "memory.read", "memory.write", "memory.delete", "memory.query", "agent.call", "model.use", "channel", "code.load"]
+    let uses: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < atoms.len() {
+        let a = atoms[i].clone()
+        assert cap_is_atom(a.clone())
+        let target = if a.starts_with("fs.") { "docs/a.md".clone() } else { "x".clone() }
+        assert t_denied(cap_check(Vec.new(), uses.clone(), a.clone(), target.clone()))
+        assert t_denied(cap_check(Vec.new(), [a.clone()].clone(), a.clone(), target.clone()))
+        assert t_denied(cap_check([a.clone()].clone(), uses.clone(), a.clone(), target.clone()))
+        i = i + 1u64
+    }
+}
+
+test "m3 caps: grants admit only the matching atom and filter" {
+    let uses: Vec<str> = ["fs.read(\"docs/**\")".clone()]
+    let g: Vec<str> = ["fs.read(\"docs/**\")".clone()]
+    assert t_allowed(cap_check(g.clone(), uses.clone(), "fs.read".clone(), "docs/a.md".clone()))
+    assert t_allowed(cap_check(g.clone(), uses.clone(), "fs.read".clone(), "docs/sub/b.md".clone()))
+    assert t_denied(cap_check(g.clone(), uses.clone(), "fs.read".clone(), "src/main.tempo".clone()))
+    assert t_denied(cap_check(g.clone(), uses.clone(), "fs.write".clone(), "docs/a.md".clone()))
+    assert t_denied(cap_check(Vec.new(), uses.clone(), "fs.read".clone(), "docs/a.md".clone()))
+
+    let nu: Vec<str> = ["net.get(\"api.example.test:443\")".clone()]
+    let ng: Vec<str> = ["net.get(\"api.example.test:443\")".clone()]
+    assert t_allowed(cap_check(ng.clone(), nu.clone(), "net.get".clone(), "api.example.test:443".clone()))
+    assert t_denied(cap_check(ng.clone(), nu.clone(), "net.get".clone(), "evil.example.test:443".clone()))
+    assert t_denied(cap_check(ng.clone(), nu.clone(), "net.post".clone(), "api.example.test:443".clone()))
+    assert t_denied(cap_check(["net.get".clone()].clone(), nu.clone(), "net.get".clone(), "other:80".clone()))
+
+    let pu: Vec<str> = ["process.spawn(\"echo\")".clone()]
+    let pg: Vec<str> = ["process.spawn(\"echo\")".clone()]
+    assert t_allowed(cap_check(pg.clone(), pu.clone(), "process.spawn".clone(), "echo".clone()))
+    assert t_allowed(cap_check(pg.clone(), pu.clone(), "process.spawn".clone(), "/bin/echo".clone()))
+    assert t_denied(cap_check(pg.clone(), pu.clone(), "process.spawn".clone(), "rm".clone()))
+
+    let eu: Vec<str> = ["env.read(\"CI\")".clone()]
+    let eg: Vec<str> = ["env.read(\"CI\")".clone()]
+    assert t_allowed(cap_check(eg.clone(), eu.clone(), "env.read".clone(), "CI".clone()))
+    assert t_denied(cap_check(eg.clone(), eu.clone(), "env.read".clone(), "HOME".clone()))
+
+    let cu: Vec<str> = ["clock.now".clone()]
+    assert t_allowed(cap_check(["clock.now".clone()].clone(), cu.clone(), "clock.now".clone(), "".clone()))
+    assert t_denied(cap_check(Vec.new(), cu.clone(), "clock.now".clone(), "".clone()))
+}
+
+test "m3 caps: clock, random, secret, memory filters" {
+    assert t_allowed(cap_check(["clock.now".clone()].clone(), ["clock.now".clone()].clone(), "clock.now".clone(), "".clone()))
+    assert t_allowed(cap_check(["random".clone()].clone(), ["random".clone()].clone(), "random".clone(), "".clone()))
+    assert t_denied(cap_check(Vec.new(), ["random".clone()].clone(), "random".clone(), "".clone()))
+    assert t_allowed(cap_check(["secret(\"github.token\")".clone()].clone(), ["secret(\"github.token\")".clone()].clone(), "secret".clone(), "github.token".clone()))
+    assert t_denied(cap_check(["secret(\"github.token\")".clone()].clone(), ["secret(\"github.token\")".clone()].clone(), "secret".clone(), "aws.key".clone()))
+    assert t_allowed(cap_check(["memory.write(\"team.triage\")".clone()].clone(), ["memory.write(\"team.triage\")".clone()].clone(), "memory.write".clone(), "team.triage".clone()))
+    assert t_denied(cap_check(["memory.write(\"team.triage\")".clone()].clone(), ["memory.write(\"team.triage\")".clone()].clone(), "memory.write".clone(), "team.owners".clone()))
+}
+
+test "m3 caps: attenuation only narrows" {
+    let grants: Vec<str> = ["fs.read(\"docs/**\")".clone(), "net.get(\"api.example.test:443\")".clone()]
+    let uses: Vec<str> = ["fs.read(\"docs/public/**\")".clone()]
+    let narrow = cap_narrow(grants.clone(), uses.clone())
+    assert narrow.len() == 1u64
+    assert narrow[0u64] == "fs.read(\"docs/public/**\")"
+    // narrowed context can read inside docs/public but not docs/private
+    assert t_allowed(cap_check(narrow.clone(), uses.clone(), "fs.read".clone(), "docs/public/a.md".clone()))
+    assert t_denied(cap_check(narrow.clone(), uses.clone(), "fs.read".clone(), "docs/private/a.md".clone()))
+    // a uses row asking for more than the grant gets nothing extra
+    let wide: Vec<str> = ["fs.read(\"**\").clone(), "process.spawn(\"rm\")".clone()]
+    let n2 = cap_narrow(grants.clone(), wide.clone())
+    assert !ev_name_in(n2.clone(), "process.spawn(\"rm\")".clone())
+    // disjoint filters intersect to nothing
+    let n3 = cap_narrow(["fs.read(\"docs/**\")".clone()].clone(), ["fs.read(\"src/**\")".clone()].clone())
+    assert n3.len() == 0u64
+    // empty uses row has no authority even with full grants
+    let n4 = cap_narrow(grants.clone(), Vec.new())
+    assert n4.len() == 0u64
+    let _ = wide
+}
+
+test "m3 caps: glob and filter coverage" {
+    assert glob_match("docs/**".clone(), "docs/a.md".clone())
+    assert glob_match("docs/**".clone(), "docs/a/b/c.md".clone())
+    assert !glob_match("docs/**".clone(), "docs".clone())
+    assert !glob_match("docs/**".clone(), "src/a.md".clone())
+    assert glob_match("docs/*.md".clone(), "docs/a.md".clone())
+    assert !glob_match("docs/*.md".clone(), "docs/sub/a.md".clone())
+    assert glob_match("**/*.md".clone(), "docs/sub/a.md".clone())
+    assert glob_match("api.*.test:443".clone(), "api.example.test:443".clone())
+    assert !glob_match("api.*.test:443".clone(), "api.example.test:80".clone())
+    let g = cap_ctx_parse(["fs.read(\"docs/**\")".clone()])
+    let n1 = cap_ctx_parse(["fs.read(\"docs/a.md\")".clone()])
+    let n2 = cap_ctx_parse(["fs.read(\"docs/**\")".clone()])
+    let n3 = cap_ctx_parse(["fs.read(\"src/**\")".clone()])
+    assert cap_covers(g.clone(), n1.clone())
+    assert cap_covers(g.clone(), n2.clone())
+    assert !cap_covers(n1.clone(), n2.clone())
+    assert !cap_covers(g.clone(), n3.clone())
+}
