@@ -127,7 +127,7 @@ pub fn show(v: Value) -> str {
             } else {
                 "false"
             }
-        }
+        },
         .Int(n) => "${n}",
         .Float(f) => "${f}",
         .Dur(ns) => dur_text(ns),
@@ -135,23 +135,23 @@ pub fn show(v: Value) -> str {
         .Some(inner) => {
             let s = show(inner)
             "some(${s})"
-        },
+        }
         .NoneV => "none",
         .Ok { value, .. } => {
             let s = show(value)
             "ok(${s})"
-        },
+        }
         .Err { error, .. } => {
             let s = show(error)
             "err(${s})"
-        },
+        }
         .Fail { kind, message, .. } => {
             if message == "" {
                 kind
             } else {
                 "${kind}(${message})"
             }
-        },
+        }
         .List(items) => {
             let s = "["
             let i = 0u64
@@ -164,7 +164,7 @@ pub fn show(v: Value) -> str {
                 i = i + 1u64
             }
             "${s}]"
-        },
+        }
         .Map(entries) => {
             let s = "map {"
             let i = 0u64
@@ -178,7 +178,7 @@ pub fn show(v: Value) -> str {
                 i = i + 1u64
             }
             "${s} }"
-        },
+        }
         .Rec { ty, fields } => {
             let s = if ty == "" { "{" } else { "${ty} {" }
             let i = 0u64
@@ -191,7 +191,7 @@ pub fn show(v: Value) -> str {
                 i = i + 1u64
             }
             "${s} }"
-        },
+        }
         .Enum { case, fields, .. } => show_enum(case.clone(), fields),
     }
 }
@@ -328,7 +328,7 @@ pub fn to_failure(v: Value) -> Value {
         other => {
             let s = show(other)
             mk_fail("Internal", s, false)
-        },
+        }
     }
 }
 
@@ -552,7 +552,7 @@ pub fn bind_match(mut b: Env, pat: Pattern, val: Value) -> bool {
         .Ident { name, .. } => {
             b.vars.push((name, val.clone()))
             true
-        }
+        },
         .Lit { lit, .. } => lit_eq(lit, val),
         .NoneP { .. } => {
             let v0 = val.clone()
@@ -560,28 +560,28 @@ pub fn bind_match(mut b: Env, pat: Pattern, val: Value) -> bool {
                 .NoneV => true,
                 _ => false,
             }
-        }
+        },
         .SomeP { inner, .. } => {
             let v0 = val.clone()
             match v0 {
                 .Some(v) => bind_match(mut b, inner, v),
                 _ => false,
             }
-        }
+        },
         .OkP { inner, .. } => {
             let v0 = val.clone()
             match v0 {
                 .Ok { value, .. } => bind_match(mut b, inner, value.clone()),
                 _ => false,
             }
-        }
+        },
         .ErrP { inner, .. } => {
             let v0 = val.clone()
             match v0 {
                 .Err { error, .. } => bind_match(mut b, inner, error.clone()),
                 _ => false,
             }
-        }
+        },
         .Ctor { name, args, fields, .. } => {
             let v0 = val.clone()
             match v0 {
@@ -719,28 +719,28 @@ pub fn is_match(val: Value, tp: TestPattern) -> bool {
                 .NoneV => true,
                 _ => false,
             }
-        }
+        },
         .SomeT(inner) => {
             let v0 = val.clone()
             match v0 {
                 .Some(v) => is_match(v, inner),
                 _ => false,
             }
-        }
+        },
         .OkT(inner) => {
             let v0 = val.clone()
             match v0 {
                 .Ok { value, .. } => is_match(value.clone(), inner),
                 _ => false,
             }
-        }
+        },
         .ErrT(inner) => {
             let v0 = val.clone()
             match v0 {
                 .Err { error, .. } => is_match(error.clone(), inner),
                 _ => false,
             }
-        }
+        },
         .OrT(items) => {
             let i = 0u64
             while i < items.len() {
@@ -750,7 +750,7 @@ pub fn is_match(val: Value, tp: TestPattern) -> bool {
                 i = i + 1u64
             }
             false
-        }
+        },
         .IdentT(name) => {
             let v0 = val.clone()
             match v0 {
@@ -758,7 +758,7 @@ pub fn is_match(val: Value, tp: TestPattern) -> bool {
                 .Enum { case, .. } => case == name,
                 _ => false,
             }
-        }
+        },
         .CtorT { name, args } => {
             let v0 = val.clone()
             match v0 {
