@@ -1,3 +1,4 @@
+# Builds nothing: deploys the static files under site/ to GitHub Pages.
 name: pages
 
 on:
