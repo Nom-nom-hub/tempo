@@ -1,5 +1,9 @@
 # Tempo proof slice (stage 1)
 
+> M1 supersedes this slice: the full M1 language, checker, evaluator, and CLI
+> now live in `src/` (see the root `README.md`). This proof stays unchanged as
+> the stage 1 artifact and still passes its 14 tests.
+
 The smallest working vertical slice of Tempo, written in Blood 0.0.26:
 lexer, parser, tree-walking evaluator, and runner for the subset in
 `docs/03-grammar.md` section 3.4. It proves the approach runs on Blood: a

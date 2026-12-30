@@ -197,6 +197,15 @@ tempo/
   scripts/         only where a platform requires it (install packaging)
 ```
 
+M1 layout: `src/` is one Blood package `tempo` with `base.blood` (lexer),
+`ast.blood`, `parser.blood`, `checker*.blood`, `eval*.blood`, `cli.blood`
+(pure command functions plus a thin `std.sys` shell and `main`), and
+`*_tests.blood`. The `cmd/tempo/...` split above is the target layout from
+M3 on. M1 verbs are `run`, `check`, `test`, `version`, and `help`; `tempo
+new`, `--json`, `--report`, `--seed`, and `tempo doctor` are deferred. M1
+diagnostics are plain text `path:line:col: error[CODE]: message` (see
+`docs/03-grammar.md` §3.5).
+
 ## 11.9 Testing strategy (every component)
 
 - **Unit tests** in Blood (`*_tests.blood`) for lexer, parser (including error
