@@ -1,0 +1,33 @@
+name: diag
+
+on:
+  push:
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: setup
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tc"
+          curl -fsSL -o "$RUNNER_TEMP/blood.tgz" https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
+          tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/tc"
+          chmod +x "$RUNNER_TEMP/tc/bin/blood"
+          echo "$RUNNER_TEMP/tc/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+      - name: native
+        shell: bash
+        run: |
+          set +e
+          cd src
+          BLOOD_CC=clang blood test --engine native > "$RUNNER_TEMP/native.log" 2>&1
+          echo "raw=$?"
+          grep -E '^listed=' "$RUNNER_TEMP/native.log" | tail -1
+          echo "--- non-listing lines ---"
+          grep -v -E '^(tempo\.|refused )' "$RUNNER_TEMP/native.log" | head -80
+          echo "--- context ---"
+          grep -n -B2 -A8 -E 'fail cases|blood failure|assert failed' "$RUNNER_TEMP/native.log" | head -160
