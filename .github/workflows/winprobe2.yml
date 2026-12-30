@@ -1,0 +1,54 @@
+name: winprobe2
+
+on:
+  push:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'b'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Invoke-WebRequest -Uri 'https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip' -OutFile "$dir\b.zip"
+          Expand-Archive "$dir\b.zip" -DestinationPath $dir -Force
+          $bin = Join-Path $dir 'bin'
+          if (-not (Test-Path "$bin\blood.exe")) { $bin = Get-ChildItem $dir -Recurse -Filter blood.exe | Select-Object -First 1 | ForEach-Object { $_.DirectoryName } }
+          Write-Output $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if (Test-Path 'C:\Program Files\LLVM\bin') { Write-Output 'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+          Write-Output 'BLOOD_CC=clang' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: build
+        shell: bash
+        run: cd src && blood build -o "$RUNNER_TEMP/tempo-bin"
+
+      - name: setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $git = 'C:\Program Files\Git'
+          $msysTmp = (& "$git\bin\bash.exe" -lc 'cygpath -w /tmp').Trim()
+          foreach ($d in @('C','D')) { if (Test-Path "${d}:\") {
+            if (-not (Test-Path "${d}:\tmp")) { New-Item -ItemType Junction -Path "${d}:\tmp" -Target $msysTmp | Out-Null }
+            if (-not (Test-Path "${d}:\bin")) { New-Item -ItemType Junction -Path "${d}:\bin" -Target "$git\usr\bin" | Out-Null }
+            if (-not (Test-Path "${d}:\usr")) { New-Item -ItemType Junction -Path "${d}:\usr" -Target "$git\usr" | Out-Null }
+          } }
+          Copy-Item "$env:RUNNER_TEMP\tempo-bin.exe" (Join-Path $msysTmp 'tempo-bin.exe') -Force
+          Copy-Item "$env:RUNNER_TEMP\tempo-bin.exe" (Join-Path $msysTmp 'tempo-bin') -Force
+
+      - name: test
+        shell: bash
+        run: |
+          set +e
+          cd src
+          blood test --engine native > "$RUNNER_TEMP/n.log" 2>&1
+          grep -E '^listed=' "$RUNNER_TEMP/n.log" | tail -1
+          awk '/^tempo\./ {name=$0} /fail cases|timeout cases/ {print "FAILED: " name}' "$RUNNER_TEMP/n.log" | head -20
+          echo "---DETAIL---"
+          grep -n -A4 -B1 -E 'fail cases|timeout cases' "$RUNNER_TEMP/n.log" | head -100
