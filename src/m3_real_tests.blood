@@ -290,6 +290,11 @@ test "m3 real tool workers: worker crash is detected and replaced on the shipped
     provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
         let _ = try { std.sys.Fs.make_dir_all("/tmp/m3w".clone())? }
         let _ = try { std.sys.Fs.remove("/tmp/m3w/marker.txt".clone())? }
+        let crash_cmd = if std.os.target() is .Windows {
+            "/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -EncodedCommand JABhAGwAbAAgAD0AIABHAGUAdAAtAEMAaQBtAEkAbgBzAHQAYQBuAGMAZQAgAFcAaQBuADMAMgBfAFAAcgBvAGMAZQBzAHMACgAkAG0AYQBwACAAPQAgAEAAewB9AAoAZgBvAHIAZQBhAGMAaAAgACgAJAB4ACAAaQBuACAAJABhAGwAbAApACAAewAgACQAbQBhAHAAWwBbAGkAbgB0AF0AJAB4AC4AUAByAG8AYwBlAHMAcwBJAGQAXQAgAD0AIAAkAHgAIAB9AAoAJABjAHUAcgAgAD0AIAAkAFAASQBEAAoAZgBvAHIAIAAoACQAaQAgAD0AIAAwADsAIAAkAGkAIAAtAGwAdAAgADgAOwAgACQAaQArACsAKQAgAHsACgAgACAAJAB4ACAAPQAgACQAbQBhAHAAWwBbAGkAbgB0AF0AJABjAHUAcgBdAAoAIAAgAGkAZgAgACgALQBuAG8AdAAgACQAeAApACAAewAgAGIAcgBlAGEAawAgAH0ACgAgACAAaQBmACAAKAAkAHgALgBOAGEAbQBlACAALQBsAGkAawBlACAAJwB0AGUAbQBwAG8AKgAnACkAIAB7ACAAUwB0AG8AcAAtAFAAcgBvAGMAZQBzAHMAIAAtAEkAZAAgACQAYwB1AHIAIAAtAEYAbwByAGMAZQA7ACAAYgByAGUAYQBrACAAfQAKACAAIAAkAGMAdQByACAAPQAgAFsAaQBuAHQAXQAkAHgALgBQAGEAcgBlAG4AdABQAHIAbwBjAGUAcwBzAEkAZAAKAH0ACgA=".clone()
+        } else {
+            "kill -9 $$PPID 2>/dev/null || kill -f -9 $$PPID".clone()
+        }
         let src = ""
         src = "${src}tool flaky(tag: text) -> text\n"
         src = "${src}    uses fs.read(\"m3w/**\"), fs.write(\"m3w/**\"), process.spawn(\"/bin/sh\")\n"
@@ -297,7 +302,7 @@ test "m3 real tool workers: worker crash is detected and replaced on the shipped
         src = "${src}    let marker = fs.read(\"m3w/marker.txt\") ?? \"none\"\n"
         src = "${src}    if marker == \"none\" {\n"
         src = "${src}        let _w = fs.write(\"m3w/marker.txt\", \"crashed\")\n"
-        src = "${src}        let _r = process.run(\"/bin/sh\", [\"-c\", \"kill -9 $$PPID 2>/dev/null || kill -f -9 $$PPID\"], 2s)\n"
+        src = "${src}        let _r = process.run(\"/bin/sh\", [\"-c\", \"${crash_cmd}\"], 10s)\n"
         src = "${src}        \"unreachable\"\n"
         src = "${src}    } else {\n"
         src = "${src}        \"recovered:$${tag}\"\n"
@@ -313,11 +318,14 @@ test "m3 real tool workers: worker crash is detected and replaced on the shipped
         host.bin_path = "/tmp/tempo-bin".clone()
         let rep = run_program_host(program, grants, host)
         let out = concat_lines(rep.output.clone())
+        let _dbg = std.sys.write_text("/tmp/m3w/out_debug.txt".clone(), out.clone()) ?? ()
         assert rep.ok
         assert out.contains("flaky: recovered:x\n")
     }
 }
 
+// Windows: task cancel uses POSIX ps/kill process groups; Windows cancel is not supported yet.
+@target(os: "linux", os: "macos")
 test "m3 real tasks: cancel kills the spawned task's whole process group" {
     provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
         let _ = try { std.sys.Fs.make_dir_all("/tmp/m3w".clone())? }

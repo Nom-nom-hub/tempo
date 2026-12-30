@@ -304,7 +304,11 @@ while [ $i -lt 100 ]; do
   i=$((i+1))
 done
 sleep 0.05
-kill -9 $(cat /tmp/m5rt/kill.pid) 2>/dev/null || kill -f -9 $(cat /tmp/m5rt/kill.pid) 2>/dev/null
+PID=$(cat /tmp/m5rt/kill.pid)
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) /c/Windows/System32/taskkill.exe //F //T //PID "$PID" >/dev/null 2>&1 || true ;;
+  *) kill -9 "$PID" 2>/dev/null || true ;;
+esac
 sleep 0.1
 TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin workflow list > /tmp/m5rt/wl1.txt 2>&1
 TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin workflow show flow > /tmp/m5rt/ws1.txt 2>&1
@@ -320,6 +324,7 @@ echo killed-ok
         // Next run resumes: prepare is skipped, agents + errors finish, done is kept.
         // The kill happened during the agents step (journal has only prepare).
         let out2 = m5_sh("/tmp/tempo-bin run /tmp/m5rt/killpkg 2>&1".clone(), base.clone())
+        let _dbg = std.sys.write_text("/tmp/m5rt/out2_debug.txt".clone(), out2.clone()) ?? ()
         assert !out2.contains("STEP-PREPARE-RAN")
         assert out2.contains("STEP-AGENTS-START")
         assert out2.contains("result: ok(rt done rt)")

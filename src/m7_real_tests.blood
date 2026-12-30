@@ -111,7 +111,12 @@ test "m7 real: fs symlink escape is denied" {
         let _ = t7w("/tmp/m7rt/sym/secret.txt".clone(), "TOPSECRET-OUTSIDE-ROOT".clone())
         let src = "fn peek() -> Outcome<text, Failure>\n    uses fs.read(\"**\")\n{\n    fs.read(\"link\")\n}\n\nlet r = peek()\nprint(r ?? \"denied\")\n"
         t7_pkg("/tmp/m7rt/sym/root".clone(), "symroot".clone(), ["fs.read(\"**\")".clone()], src)
-        let _ = t7_sh("ln -s ../secret.txt /tmp/m7rt/sym/root/link".clone(), base.clone())
+        let symcmd = if std.os.target() is .Windows {
+            "MSYS=winsymlinks:nativestrict ln -s ../secret.txt /tmp/m7rt/sym/root/link".clone()
+        } else {
+            "ln -s ../secret.txt /tmp/m7rt/sym/root/link".clone()
+        }
+        let _ = t7_sh(symcmd, base.clone())
         let out = t7_sh("cd /tmp/m7rt/sym/root && /tmp/tempo-bin run . 2>&1; echo RC=$?".clone(), base.clone())
         assert !out.contains("TOPSECRET-OUTSIDE-ROOT")
         assert out.contains("denied")
