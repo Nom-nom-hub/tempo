@@ -1,0 +1,278 @@
+# 4. Execution semantics
+
+This document defines what a Tempo program means. Type rules are in
+`05-types.md`, the parallel forms in `06-parallel.md`, and the security
+boundary in `10-security.md`.
+
+## 4.1 Program structure and evaluation order
+
+- A **module** is one `.tempo` file. `module a.b.c` names it; without it, the
+  file's path relative to the package root gives the name (`src/triage.tempo` →
+  `triage`).
+- **Declarations** (`fn`, `tool`, `workflow`, `agent`, `memory`, `record`,
+  `enum`, `const`, `test`, `revise`) are collected before any top-level
+  statement runs. Declaration order does not matter, including mutual
+  recursion between functions.
+- **Top-level statements** run in source order when the module is the entry
+  point. Other modules run no top-level statements on import; they expose
+  declarations only (a module used as a script is run explicitly by `tempo
+  run`).
+- Function arguments evaluate left to right, then the call. Binary operands
+  evaluate left to right. `and` and `or` short-circuit. `if` evaluates only the
+  chosen branch. `when` evaluates the subject once and only the chosen arm.
+- `let` creates a binding in the current block. A nested block may shadow an
+  outer name. `=` assigns to the nearest existing binding with that name; `+=`
+  and `-=` are numeric shortcuts. Parallel arms and agent tasks never write to
+  a caller's bindings (see 4.4).
+- Every function, tool, workflow, and task returns the value of its last
+  expression or an explicit `return`. `return` without an expression returns
+  `unit`.
+- A program succeeds (exit 0) if entry finishes without an unhandled failure;
+  an unhandled `raise` exits 1. Usage errors exit 2, capability denials exit 3,
+  budget or timeout termination of the whole run exits 4.
+
+## 4.2 Values and copy rules
+
+- Primitives (`bool`, `int`, `uint`, `float`, `duration`), `text`, `bytes`,
+  records, enums, `maybe`, `Outcome`, and lists/maps have **value semantics**:
+  assigning or passing them behaves as if the value were copied. Implementations
+  use copy-on-write or structural sharing internally, but no program can tell:
+  changing a list in one place never changes another list that was assigned
+  from it.
+- `text` and `bytes` are immutable. `text` is valid UTF-8; building text from
+  bytes checks validity and raises `InvalidText` on bad input.
+- A `Tool<In, Out>` is a value: it has `name`, `version`, `purpose`,
+  `capabilities`, `fingerprint`, `input_type`, and `output_type`, and it can be
+  called with `tool(input)`. Copying a tool value copies the reference to its
+  immutable registry entry; it never copies or changes the implementation.
+- A `Task<T>` is a handle to running work. It is consumed by `await`, `cancel`,
+  or the end of its structured scope. `Agent<A>` is a handle to an agent
+  instance. `Channel<T>` is a shared queue (the one mutable shared value
+  scripts normally use). Memory handles refer to declared memory stores.
+- There is no `null`. Absence is `none` of `maybe<T>`; failure is `err(e)` of
+  `Outcome<T, E>`.
+
+## 4.3 Failures, `Outcome`, `raises`, and `?`
+
+Tempo has two failure forms that share one error model:
+
+- **Value form: `Outcome<T, E>`** = `ok(T)` | `err(E)`. Used for anything a
+  caller is expected to handle or report: tool calls, network and filesystem
+  operations, memory, `race`, `timeout`, `sequence`, `verified`. Default error
+  type is the built-in `Failure` record:
+  `{ kind: FailureKind, message: text, retryable: bool }`.
+- **Flow form: `raises E`** on a function/tool/task signature. `raise e` inside
+  the body, or `?` applied to an `Outcome` value, leaves the current step with
+  `err(e)`. `?` on `none` leaves with `NotFound` (or the function's declared
+  error). A function that declares no `raises` cannot let a failure escape: the
+  checker requires every fallible call to be handled (`??`, `when`, or an
+  explicit `raises` clause).
+- `??` supplies a fallback for `err` or `none`: `owners.get(k) ?? none`.
+- `when` matches `ok(v)` / `err(e)` / `some(v)` / `none` exhaustively.
+
+Standard `FailureKind` values: `Usage`, `PreconditionFailed`, `Unverified`,
+`Denied`, `NotFound`, `Conflict`, `RateLimited`, `Unavailable`, `Timeout`,
+`Cancelled`, `Expired`, `Limit`, `InvalidInput`, `InvalidOutput`, `ToolError`,
+`ModelError`, `Storage`, `Platform`, `Internal`. Every failure carries the
+step name and operation that produced it in the trace; `message` is for humans
+and agents, `kind` is for program logic. Error messages must never include
+secret values; secrets are redacted at the boundary.
+
+Rules:
+- A `raises` clause names one error type (a record or enum). `raises never`
+  means infallible. Tools default to `raises Failure`.
+- `requires cond` runs on entry, **before any side effect**. A false condition
+  raises `Failure { kind: PreconditionFailed }`.
+- `ensures cond` runs on the return value, bound to `result`, **before the
+  caller receives it and before success is reported**. A false condition raises
+  `Failure { kind: Unverified }`.
+- `verify cond` alone fails with `Unverified` if false. `verify cond else raise
+  e` raises `e`. `verify cond else { ... }` runs the block (which must not fall
+  through; it must `raise` or `return`).
+- Failures do not unwind through a tool boundary as host panics. They become
+  `err(e)` for the caller or, inside `all`/`sequence`/agent tasks, the defined
+  flow in `06-parallel.md`/`08-agents.md`.
+
+## 4.4 Task isolation
+
+Every parallel arm, `all` arm, `race` arm, `timeout` body, `sequence` (as a
+recoverable step), agent task, and `spawn` body is a **task**:
+
+- A task reads a snapshot of the values it captures. It cannot mutate the
+  caller's bindings, lists, maps, or records. Results come back only through
+  the task's return value, the task's `Outcome`, a declared `memory` store, a
+  `Channel`, or an agent mailbox.
+- Tasks never outlive their structured scope. When `parallel`, `all`, `race`,
+  `timeout`, or `sequence` returns, every task it started has either finished
+  or has been cancelled and joined. A cancelled task's cancellation is
+  acknowledged before the combinator returns.
+- Cancellation is cooperative at await points (sleep, channel ops, tool calls,
+  agent messages, memory wait, scheduled yields) and is enforced at capability
+  boundaries. A tool call that cannot stop cooperatively is performed in an
+  isolated worker; when the surrounding scope is cancelled or its deadline
+  passes, the runtime terminates that worker process and reports `Timeout` or
+  `Cancelled` only after the worker is gone.
+- A failure in one task never cancels unrelated tasks. It affects siblings only
+  inside `all` (fail-fast) and `race` (the first finisher wins). `parallel`
+  keeps every outcome.
+
+## 4.5 Verification and execution reports
+
+- `verified { ... }` evaluates the block and returns an `Outcome` value whose
+  `.report` field is an immutable `Report`:
+
+  ```
+  Report {
+      ok: bool               # true only if the block returned ok and every check passed
+      verified: bool         # every verify / requires / ensures in the block passed
+      steps: int             # evaluated steps
+      duration: duration     # wall time
+      trace: list<Span>      # one span per call, tool, task, check, memory op
+      checks: list<Check>    # each verify, requires, ensures with result and span
+      capabilities_used: list<text>
+      failed_step: maybe<text>
+  }
+  ```
+
+- `Span` records: `id`, `parent`, `kind` (`call`, `tool`, `task`, `parallel`,
+  `all`, `race`, `timeout`, `sequence`, `memory`, `check`, `agent`), `name`,
+  `started_at`, `duration`, `outcome` (`ok`, `err`, `timeout`, `cancelled`),
+  `attempt`, `bytes_in`, `bytes_out`, `version` (for tools).
+- Every `tempo run` writes a report when `--report <path>` is given and keeps
+  the last report for `tempo trace last`. Reports are JSON, stable across
+  releases (schema versioned).
+- A tool result is never marked `ok` unless input validation, preconditions,
+  output validation, and postconditions all passed. If a tool performs a side
+  effect and then output validation fails, the outcome is `err(InvalidOutput)`
+  with `retryable: false` by default (the side effect may have happened); the
+  report marks the step `side_effect_committed: true`.
+
+## 4.6 Determinism
+
+- Pure evaluation is deterministic. Map iteration follows insertion order.
+- `parallel` returns a record whose fields are fixed by declaration order;
+  output text printed by arms is buffered per arm and emitted in declaration
+  order after all arms join (so output is deterministic even though arms run
+  concurrently).
+- `race` returns the first arm to finish. If two arms finish in the same
+  virtual instant under the test clock, the earlier declared arm wins.
+- `timeout(d)` with `d <= 0` returns `err(Timeout)` immediately without running
+  the body.
+- `tempo test` runs on a virtual clock (Blood's deterministic fiber engine):
+  `sleep` advances virtual time, timeouts fire exactly at their deadline, and
+  seeded randomness is reproducible. `--seed N` replays a run.
+- Real-time behavior (wall clock, network, process scheduling) is inherently
+  nondeterministic; `tempo test` uses capability stubs for those by default.
+
+## 4.7 Tool call semantics
+
+For `tool name(input)` (or `registry.call("name", input, version: ...)`):
+
+1. **Resolve** the tool by name and version (default: the trusted active
+   version; never a candidate).
+2. **Authorize**: the caller's capability context must cover every capability
+   the tool declares, narrowed by the tool's resource filters. Missing
+   authority fails `Denied` before any input is read by the tool.
+3. **Validate input** against the generated input schema. Failure is
+   `InvalidInput` with a JSON path to the bad field.
+4. **Check `requires`** clauses. Failure is `PreconditionFailed` with no side
+   effects.
+5. **Run** the body as an isolated task with the tool's limits (wall time,
+   steps, memory, output size) and its capability context (narrowed again by
+   the tool's own `uses`).
+6. **Validate output** against the output schema and check `ensures`.
+7. **Record** a span and return `ok(output)`. The report is attached to trace
+   and available from `verified` or `--report`.
+
+Tool tests (`test tool_name "..."`) run the same pipeline with a test
+capability context (stubs for network, filesystem, clock, random) and a failure
+in any test blocks promotion in `revise`.
+
+## 4.8 Memory semantics
+
+- Each memory operation is atomic per key. Within a task, reads after a
+  successful write see that write (read-your-writes).
+- `ttl` is evaluated from the backend clock; an expired entry reads as `none`
+  and is removed lazily. `ttl default` applies when `put` gives no TTL; `ttl max`
+  is an upper bound (longer requests fail `Usage`).
+- Access policy (`allow read/write/delete/query { agent-or-tool names }`) is
+  checked at runtime against the calling tool/task identity *in addition to*
+  the capability context. A tool with `memory.write("team.owners")` still
+  cannot write if it is not listed in the memory's write policy.
+- Session memory lives for its `scope` (`run`, `agent`, `workflow`); with
+  `persist true` it is stored under a session id and expires by idle TTL.
+- Backend choice changes durability and latency, never syntax or value
+  semantics. Supported guarantees: single-key atomicity, conditional put
+  (`put_if_absent`, `put_if_version`), and namespace scans (`find`, `list`).
+
+## 4.9 Agent semantics
+
+- `agent Name { ... }` declares an agent type. `Name.start(options)` creates an
+  independent instance (its own mailbox, budget, and capability context
+  narrowed from the creator). Ordinary execution uses no model unless the
+  declaration sets `model "..."` (or the task overrides it).
+- Calling `instance.task(args)` validates arguments, creates a task with a copy
+  of the inputs, starts it independently, and returns `Task<T>`. `await task`
+  returns `Outcome<T, Failure>`; it never throws into the caller.
+- The coordinator and the agent share **task context**: an immutable record
+  passed at start plus an explicit `TaskContext` handle (`get`, `note`, `log`,
+  `spawn_child`, `budget`). Writes to context are recorded in the trace.
+- Messages: when an agent declares `messages M`, its instances have a typed
+  FIFO mailbox. `instance.send(m)` is non-blocking; `instance.receive(timeout:
+  d)` returns `maybe<M>` (none on timeout). Agents can request help from the
+  coordinator or other agents by sending messages; no shared mutable memory is
+  used for communication.
+- Cancellation flows parent → child. Stopping an agent (`stop(grace: d,
+  drain: bool)`) stops accepting tasks, cancels or drains running tasks, closes
+  the mailbox, and joins all workers before returning.
+- Lifecycle: `created → running → draining → stopped`, with `failed` when a
+  completion handler or supervision policy marks it failed. A stopped instance
+  cannot be restarted; start a new one.
+
+## 4.10 Tool evolution semantics
+
+- A version is immutable once promoted. Its identity is
+  `(name, version, fingerprint)`, where `fingerprint` is a content hash of
+  normalized source, compiled artifact, declared capabilities, and schema.
+- A `revise` block's candidate is built and tested under **candidate
+  capabilities** (the intersection of its declared `uses` and the permissions
+  of the tool being revised), in an isolated worker, and never serves
+  production calls.
+- All `gate` expressions must be true before `promote` can run. Promotion
+  also requires the review policy in force (`review_approved` from a human or
+  an authorized reviewer agent) and records who approved it, the gate results,
+  and benchmark numbers.
+- `else keep current` is mandatory in every `revise` block (a safety rule
+  enforced by the checker): a failed gate changes nothing.
+- `rollback to X when cond` is armed after promotion; when `cond` becomes true
+  on the canary or health signal, traffic returns to the named previous
+  version and the rollback is recorded. Rollback never needs a rebuild.
+- No other operation changes the active version. There is no `latest` tag that
+  moves on its own.
+
+## 4.11 Scoped layers (`with`)
+
+`with expr { ... }` evaluates `expr` to a layer value and runs the block with
+that layer installed for the block's dynamic extent. Two layers exist:
+
+- **test doubles** (allowed only in `test` blocks and test-capability runs):
+  `with net.stub("api.github.com", reply: 200, body: r#"..."#) { ... }`
+  replaces the named capability's live layer for that block; calls still go
+  through the same validation, contracts, and trace spans.
+- **narrowed capability contexts** (allowed anywhere):
+  `with caps.narrow(fs: [read: ["docs/**"]]) { ... }` runs the block with a
+  smaller context. Narrowing can never add an atom or widen a filter.
+
+A layer ends when the block ends, including when it exits by a raised failure.
+Layers in production code cannot replace live host capabilities; that is a
+static error.
+
+## 4.12 Standard output and exit codes
+
+`print(value)` writes the text form of `value` plus a newline to the run's
+output stream. Arms of `parallel`/`all` buffer output and flush in declaration
+order after join; `race` flushes only the winner; `timeout` flushes the body's
+output only on success. `tempo run` exits 0 on success, 1 on an unhandled
+failure, 2 on usage or parse errors, 3 when the entry capability set does not
+cover what the program requires (`Denied`), and 4 on a whole-run budget or
+deadline exit.
