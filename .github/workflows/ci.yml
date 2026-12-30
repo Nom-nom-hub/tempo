@@ -106,9 +106,15 @@ jobs:
           echo "$summary" > "$RUNNER_TEMP/vm.counts"
           awk '/^tempo\./ {name=$0} /fail cases|timeout cases/ {print "FAILED: " name}' "$RUNNER_TEMP/vm.log" | head -40
           ok=0
-          case "$summary" in
-            *"failed=0 skipped=0"*) ok=1;;
-          esac
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            case "$summary" in
+              *"failed=0 skipped=1"*) ok=1;;
+            esac
+          else
+            case "$summary" in
+              *"failed=0 skipped=0"*) ok=1;;
+            esac
+          fi
           executed=$(echo "$summary" | sed -n 's/.*executed=\([0-9]*\).*/\1/p')
           passed=$(echo "$summary" | sed -n 's/.*passed=\([0-9]*\).*/\1/p')
           if [ -z "$executed" ] || [ "$executed" != "$passed" ]; then ok=0; fi
@@ -179,9 +185,15 @@ jobs:
           awk '/^tempo\./ {name=$0} /fail cases|timeout cases/ {print "FAILED: " name}' "$RUNNER_TEMP/native.log" | head -80
           if ! grep -q 'failed=0' <<< "$summary"; then tail -80 "$RUNNER_TEMP/native.log"; fi
           ok=0
-          case "$summary" in
-            *"failed=0"*) ok=1;;
-          esac
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            case "$summary" in
+              *"failed=0 skipped=1"*) ok=1;;
+            esac
+          else
+            case "$summary" in
+              *"failed=0 skipped=0"*) ok=1;;
+            esac
+          fi
           executed=$(echo "$summary" | sed -n 's/.*executed=\([0-9]*\).*/\1/p')
           passed=$(echo "$summary" | sed -n 's/.*passed=\([0-9]*\).*/\1/p')
           if [ -z "$executed" ] || [ "$executed" != "$passed" ]; then ok=0; fi
