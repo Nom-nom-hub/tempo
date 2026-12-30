@@ -1,0 +1,762 @@
+namespace tempo
+
+// Tempo M1 evaluator, part 2: field and index access, places, methods, and
+// built-in functions.
+
+pub fn as_bool(v: Value, line: u64, col: u64) -> bool fails { Throw } {
+    match v {
+        .Bool(b) => b,
+        other => {
+            let s = show(other)
+            fail throw_fail("Internal", "expected a bool, got ${s}", line, col)
+        },
+    }
+}
+
+pub fn value_field(base: Value, name: str, line: u64, col: u64) -> Value fails { Throw } {
+    let b = base.clone()
+    match b {
+        .Rec { fields, .. } => match enum_field(fields, name.clone()) {
+            .Some(v) => v,
+            .None => fail throw_fail("Internal", "record has no field '${name}'", line, col),
+        },
+        .Enum { fields, .. } => match enum_field(fields, name.clone()) {
+            .Some(v) => v,
+            .None => fail throw_fail("Internal", "enum value has no field '${name}'", line, col),
+        },
+        .Ok { report, .. } => {
+            if name == "report" {
+                report
+            } else {
+                fail throw_fail("Internal", "Outcome has no field '${name}'", line, col)
+            }
+        },
+        .Err { report, .. } => {
+            if name == "report" {
+                report
+            } else {
+                fail throw_fail("Internal", "Outcome has no field '${name}'", line, col)
+            }
+        },
+        .Fail { kind, message, retryable } => {
+            if name == "kind" {
+                Value.Text(kind)
+            } else if name == "message" {
+                Value.Text(message)
+            } else if name == "retryable" {
+                Value.Bool(retryable)
+            } else {
+                fail throw_fail("Internal", "Failure has no field '${name}'", line, col)
+            }
+        },
+        other => {
+            let s = show(other)
+            fail throw_fail("Internal", "value ${s} has no field '${name}'", line, col)
+        },
+    }
+}
+
+pub fn value_index(base: Value, idx: Value, line: u64, col: u64) -> Value fails { Throw } {
+    match base {
+        .List(xs) => match idx {
+            .Int(i) => {
+                if i < 0i64 || i.to_u64() >= xs.len() {
+                    fail throw_fail("InvalidInput", "index ${i} is out of range for a list of length ${xs.len()}", line, col)
+                }
+                xs[i.to_u64()].clone()
+            },
+            other => {
+                let s = show(other)
+                fail throw_fail("Internal", "list index must be int, got ${s}", line, col)
+            },
+        },
+        .Map(entries) => {
+            let found: Value = Value.NoneV
+            let i = 0u64
+            while i < entries.len() {
+                let e = entries[i].clone()
+                if values_equal(e.0, idx.clone()) {
+                    found = Value.Some(e.1)
+                }
+                i = i + 1u64
+            }
+            found
+        },
+        other => {
+            let s = show(other)
+            fail throw_fail("Internal", "value ${s} cannot be indexed", line, col)
+        },
+    }
+}
+
+pub fn value_set_field(base: Value, name: str, val: Value, line: u64, col: u64) -> Value fails { Throw } {
+    let b = base.clone()
+    match b {
+        .Rec { ty, fields } => {
+            let out: Vec<(str, Value)> = Vec.new()
+            let found = false
+            let i = 0u64
+            while i < fields.len() {
+                let f = fields[i].clone()
+                if f.0 == name {
+                    out.push((f.0, val.clone()))
+                    found = true
+                } else {
+                    out.push(f)
+                }
+                i = i + 1u64
+            }
+            if !found {
+                fail throw_fail("Internal", "record '${ty}' has no field '${name}'", line, col)
+            }
+            Value.Rec { ty: ty.clone(), fields: out }
+        },
+        other => {
+            let s = show(other)
+            fail throw_fail("Internal", "cannot set field '${name}' on ${s}", line, col)
+        },
+    }
+}
+
+pub fn value_set_index(base: Value, idx: Value, val: Value, line: u64, col: u64) -> Value fails { Throw } {
+    let b = base.clone()
+    match b {
+        .List(xs) => match idx {
+            .Int(i) => {
+                if i < 0i64 || i.to_u64() >= xs.len() {
+                    fail throw_fail("InvalidInput", "index ${i} is out of range for a list of length ${xs.len()}", line, col)
+                }
+                let out: Vec<Value> = Vec.new()
+                let k = 0u64
+                while k < xs.len() {
+                    if k == i.to_u64() {
+                        out.push(val.clone())
+                    } else {
+                        out.push(xs[k].clone())
+                    }
+                    k = k + 1u64
+                }
+                Value.List(out)
+            },
+            other => {
+                let s = show(other)
+                fail throw_fail("Internal", "list index must be int, got ${s}", line, col)
+            },
+        },
+        .Map(entries) => {
+            // Assigning maybe<T> to a map slot: some(v) sets, none deletes.
+            match val.clone() {
+                .NoneV => {
+                    let out: Vec<(Value, Value)> = Vec.new()
+                    let i = 0u64
+                    while i < entries.len() {
+                        let e = entries[i].clone()
+                        if !values_equal(e.0, idx.clone()) {
+                            out.push(e)
+                        }
+                        i = i + 1u64
+                    }
+                    Value.Map(out)
+                },
+                .Some(inner) => {
+                    let out: Vec<(Value, Value)> = Vec.new()
+                    let found = false
+                    let i = 0u64
+                    while i < entries.len() {
+                        let e = entries[i].clone()
+                        if values_equal(e.0, idx.clone()) {
+                            out.push((e.0, inner.clone()))
+                            found = true
+                        } else {
+                            out.push(e)
+                        }
+                        i = i + 1u64
+                    }
+                    if !found {
+                        out.push((idx.clone(), inner))
+                    }
+                    Value.Map(out)
+                },
+                _ => fail throw_fail("Internal", "map slot assignment needs maybe<T>", line, col),
+            }
+        },
+        other => {
+            let s = show(other)
+            fail throw_fail("Internal", "value ${s} cannot be indexed", line, col)
+        },
+    }
+}
+
+pub fn parse_int_opt(s: str) -> Option<i64> {
+    let r: Option<i64> = try std.num.parse_i64(s)
+    r
+}
+
+pub fn parse_float_opt(s: str) -> Option<f64> {
+    let r: Option<f64> = try std.num.parse_f64(s)
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Places (assignment targets)
+// ---------------------------------------------------------------------------
+
+pub fn read_place_e(env: Env, ev: Ev, e: Expr) -> Value needs { std.tasks.Tasks } fails { Throw } {
+    match e {
+        .Ident { name, line, col } => match env_get(env, name.clone()) {
+            .Some(v) => v,
+            .None => fail throw_fail("Internal", "unknown name '${name}'", line, col),
+        },
+        .Field { base, name, line, col } => {
+            let b = read_place_e(env.clone(), ev, base)?
+            value_field(b, name, line, col)?
+        },
+        .Index { base, index, line, col } => {
+            let b = read_place_e(env.clone(), ev.clone(), base)?
+            let env2 = Env { vars: env.vars.clone() }
+            let ie = eval_expr(mut env2, ev, index)?
+            value_index(b, ie.val, line, col)?
+        },
+        other => {
+            let env2 = Env { vars: env.vars.clone() }
+            let r = eval_expr(mut env2, ev, other)?
+            r.val
+        },
+    }
+}
+
+pub fn write_place_e(ev: Ev, mut env: Env, e: Expr, val: Value) -> () needs { std.tasks.Tasks } fails { Throw } {
+    match e {
+        .Ident { name, line, col } => {
+            if !env_set(mut env, name.clone(), val) {
+                fail throw_fail("Internal", "unknown name '${name}'", line, col)
+            }
+        },
+        .Field { base, name, line, col } => {
+            let cur = read_place_e(env.clone(), ev.clone(), base.clone())?
+            let nb = value_set_field(cur, name, val, line, col)?
+            write_place_e(ev, mut env, base, nb)?
+        },
+        .Index { base, index, line, col } => {
+            let cur = read_place_e(env.clone(), ev.clone(), base.clone())?
+            let env2 = Env { vars: env.vars.clone() }
+            let ie = eval_expr(mut env2, ev.clone(), index)?
+            let nb = value_set_index(cur, ie.val, val, line, col)?
+            write_place_e(ev, mut env, base, nb)?
+        },
+        _ => {}
+    }
+}
+
+pub fn read_place_p(env: Env, ev: Ev, p: Place) -> Value needs { std.tasks.Tasks } fails { Throw } {
+    match p {
+        .Name { name, line, col } => match env_get(env, name.clone()) {
+            .Some(v) => v,
+            .None => fail throw_fail("Internal", "unknown name '${name}'", line, col),
+        },
+        .Field { base, name, line, col } => {
+            let b = read_place_p(env.clone(), ev, base)?
+            value_field(b, name, line, col)?
+        },
+        .Index { base, index, line, col } => {
+            let b = read_place_p(env.clone(), ev.clone(), base)?
+            let env2 = Env { vars: env.vars.clone() }
+            let ie = eval_expr(mut env2, ev, index)?
+            value_index(b, ie.val, line, col)?
+        },
+    }
+}
+
+pub fn write_place_p(ev: Ev, mut env: Env, p: Place, val: Value) -> () needs { std.tasks.Tasks } fails { Throw } {
+    match p {
+        .Name { name, line, col } => {
+            if !env_set(mut env, name.clone(), val) {
+                fail throw_fail("Internal", "unknown name '${name}'", line, col)
+            }
+        },
+        .Field { base, name, line, col } => {
+            let cur = read_place_p(env.clone(), ev.clone(), base.clone())?
+            let nb = value_set_field(cur, name, val, line, col)?
+            write_place_p(ev, mut env, base, nb)?
+        },
+        .Index { base, index, line, col } => {
+            let cur = read_place_p(env.clone(), ev.clone(), base.clone())?
+            let env2 = Env { vars: env.vars.clone() }
+            let ie = eval_expr(mut env2, ev.clone(), index)?
+            let nb = value_set_index(cur, ie.val, val, line, col)?
+            write_place_p(ev, mut env, base, nb)?
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Methods
+// ---------------------------------------------------------------------------
+
+pub fn join_shown(items: Vec<Value>, sep: str) -> str {
+    let s = ""
+    let i = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            s = "${s}${sep}"
+        }
+        let part = show(items[i].clone())
+        s = "${s}${part}"
+        i = i + 1u64
+    }
+    s
+}
+
+pub fn list_contains(xs: Vec<Value>, v: Value) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if values_equal(xs[i].clone(), v.clone()) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn map_find(entries: Vec<(Value, Value)>, k: Value) -> Option<Value> {
+    let found: Option<Value> = .None
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        if values_equal(e.0, k.clone()) {
+            found = .Some(e.1)
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn map_put(entries: Vec<(Value, Value)>, k: Value, v: Value) -> Vec<(Value, Value)> {
+    let out: Vec<(Value, Value)> = Vec.new()
+    let found = false
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        if values_equal(e.0.clone(), k.clone()) {
+            out.push((e.0, v.clone()))
+            found = true
+        } else {
+            out.push(e)
+        }
+        i = i + 1u64
+    }
+    if !found {
+        out.push((k.clone(), v.clone()))
+    }
+    out
+}
+
+pub fn map_delete(entries: Vec<(Value, Value)>, k: Value) -> Vec<(Value, Value)> {
+    let out: Vec<(Value, Value)> = Vec.new()
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        if !values_equal(e.0.clone(), k.clone()) {
+            out.push(e)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Pure methods. Mutating methods on a non-place receiver work on the copy.
+pub fn apply_method(base: Value, name: str, argv: Vec<Value>, line: u64, col: u64) -> Value fails { Throw } {
+    match base {
+        .List(xs) => {
+            if name == "len" {
+                return Value.Int(xs.len().to_i64())
+            }
+            if name == "is_empty" {
+                return Value.Bool(xs.len() == 0u64)
+            }
+            if name == "contains" {
+                return Value.Bool(list_contains(xs, argv[0u64].clone()))
+            }
+            if name == "get" {
+                match argv[0u64].clone() {
+                    .Int(i) => {
+                        if i >= 0i64 && i.to_u64() < xs.len() {
+                            return Value.Some(xs[i.to_u64()].clone())
+                        }
+                        return Value.NoneV
+                    },
+                    other => {
+                        let s = show(other)
+                        fail throw_fail("Internal", "list.get expects int, got ${s}", line, col)
+                    },
+                }
+            }
+            if name == "join" {
+                let sep = match argv[0u64].clone() {
+                    .Text(t) => t,
+                    other => show(other),
+                }
+                return Value.Text(join_shown(xs, sep))
+            }
+            if name == "push" {
+                return Value.Unit
+            }
+            if name == "pop" {
+                if xs.len() == 0u64 {
+                    return Value.NoneV
+                }
+                return Value.Some(xs[xs.len() - 1u64].clone())
+            }
+            fail throw_fail("Internal", "list has no method '${name}'", line, col)
+        },
+        .Map(entries) => {
+            if name == "len" {
+                return Value.Int(entries.len().to_i64())
+            }
+            if name == "is_empty" {
+                return Value.Bool(entries.len() == 0u64)
+            }
+            if name == "keys" {
+                let out: Vec<Value> = Vec.new()
+                let i = 0u64
+                while i < entries.len() {
+                    out.push(entries[i].0.clone())
+                    i = i + 1u64
+                }
+                return Value.List(out)
+            }
+            if name == "values" {
+                let out: Vec<Value> = Vec.new()
+                let i = 0u64
+                while i < entries.len() {
+                    out.push(entries[i].1.clone())
+                    i = i + 1u64
+                }
+                return Value.List(out)
+            }
+            if name == "get" {
+                match map_find(entries, argv[0u64].clone()) {
+                    .Some(v) => return Value.Some(v),
+                    .None => return Value.NoneV,
+                }
+            }
+            if name == "has" {
+                match map_find(entries, argv[0u64].clone()) {
+                    .Some(_) => return Value.Bool(true),
+                    .None => return Value.Bool(false),
+                }
+            }
+            if name == "put" || name == "delete" {
+                return Value.Unit
+            }
+            fail throw_fail("Internal", "map has no method '${name}'", line, col)
+        },
+        .Text(s) => {
+            if name == "len" {
+                return Value.Int(s.len().to_i64())
+            }
+            if name == "is_empty" {
+                return Value.Bool(s.len() == 0u64)
+            }
+            if name == "trim" || name == "to_text" {
+                return Value.Text(s.trim())
+            }
+            if name == "contains" {
+                let sub = text_arg(argv[0u64].clone())
+                return Value.Bool(s.contains(sub))
+            }
+            if name == "starts_with" {
+                let sub = text_arg(argv[0u64].clone())
+                return Value.Bool(s.starts_with(sub))
+            }
+            if name == "ends_with" {
+                let sub = text_arg(argv[0u64].clone())
+                return Value.Bool(s.ends_with(sub))
+            }
+            if name == "split" {
+                let sep = text_arg(argv[0u64].clone())
+                let parts: Vec<str> = s.split(sep)
+                let out: Vec<Value> = Vec.new()
+                let i = 0u64
+                while i < parts.len() {
+                    out.push(Value.Text(parts[i].clone()))
+                    i = i + 1u64
+                }
+                return Value.List(out)
+            }
+            if name == "to_int" {
+                let trimmed = s.trim()
+                match parse_int_opt(trimmed.clone()) {
+                    .Some(n) => return Value.Int(n),
+                    .None => fail throw_fail("InvalidInput", "cannot convert '${trimmed}' to int", line, col),
+                }
+            }
+            if name == "to_float" {
+                let trimmed = s.trim()
+                match parse_float_opt(trimmed.clone()) {
+                    .Some(f) => return Value.Float(f),
+                    .None => fail throw_fail("InvalidInput", "cannot convert '${trimmed}' to float", line, col),
+                }
+            }
+            fail throw_fail("Internal", "text has no method '${name}'", line, col)
+        },
+        .Int(n) => {
+            if name == "to_text" {
+                return Value.Text("${n}")
+            }
+            if name == "to_int" {
+                return Value.Int(n)
+            }
+            if name == "to_float" {
+                return Value.Float(n.to_f64())
+            }
+            fail throw_fail("Internal", "int has no method '${name}'", line, col)
+        },
+        .Float(f) => {
+            if name == "to_text" {
+                return Value.Text("${f}")
+            }
+            if name == "to_int" {
+                return Value.Int(f.to_i64())
+            }
+            if name == "to_float" {
+                return Value.Float(f)
+            }
+            fail throw_fail("Internal", "float has no method '${name}'", line, col)
+        },
+        .Bool(b) => {
+            if name == "to_text" {
+                if b {
+                    return Value.Text("true")
+                }
+                return Value.Text("false")
+            }
+            fail throw_fail("Internal", "bool has no method '${name}'", line, col)
+        },
+        .Dur(ns) => {
+            if name == "to_text" {
+                return Value.Text(dur_text(ns))
+            }
+            fail throw_fail("Internal", "duration has no method '${name}'", line, col)
+        },
+        other => {
+            let s = show(other)
+            fail throw_fail("Internal", "${s} has no method '${name}'", line, col)
+        },
+    }
+}
+
+pub fn text_arg(v: Value) -> str {
+    let vv = v.clone()
+    match vv {
+        .Text(t) => t,
+        other => show(other),
+    }
+}
+
+/// Mutating methods: returns (new container, method result).
+pub fn mut_method(cur: Value, name: str, argv: Vec<Value>, line: u64, col: u64) -> (Value, Value) fails { Throw } {
+    let cur_o = cur.clone()
+    match cur_o {
+        .List(xs) => {
+            if name == "push" {
+                let out: Vec<Value> = Vec.new()
+                let i = 0u64
+                while i < xs.len() {
+                    out.push(xs[i].clone())
+                    i = i + 1u64
+                }
+                out.push(argv[0u64].clone())
+                return (Value.List(out), Value.Unit)
+            }
+            if name == "pop" {
+                if xs.len() == 0u64 {
+                    return (Value.List(xs), Value.NoneV)
+                }
+                let last = xs[xs.len() - 1u64].clone()
+                let out: Vec<Value> = Vec.new()
+                let i = 0u64
+                while i + 1u64 < xs.len() {
+                    out.push(xs[i].clone())
+                    i = i + 1u64
+                }
+                return (Value.List(out), Value.Some(last))
+            }
+            fail throw_fail("Internal", "list has no method '${name}'", line, col)
+        },
+        .Map(entries) => {
+            if name == "put" {
+                let new_entries = map_put(entries, argv[0u64].clone(), argv[1u64].clone())
+                return (Value.Map(new_entries), Value.Unit)
+            }
+            if name == "delete" {
+                let new_entries = map_delete(entries, argv[0u64].clone())
+                return (Value.Map(new_entries), Value.Unit)
+            }
+            fail throw_fail("Internal", "map has no method '${name}'", line, col)
+        },
+        other => {
+            let s = show(other)
+            fail throw_fail("Internal", "${s} has no method '${name}'", line, col)
+        },
+    }
+}
+
+pub fn is_mut_method(name: str) -> bool {
+    name == "push" || name == "pop" || name == "put" || name == "delete"
+}
+
+pub fn expr_is_place(e: Expr) -> bool {
+    match e {
+        .Ident { .. } => true,
+        .Field { .. } => true,
+        .Index { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn eval_method(ev: Ev, mut env: Env, base_expr: Expr, name: str, argv: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    if is_mut_method(name.clone()) && expr_is_place(base_expr.clone()) {
+        let cur = read_place_e(env.clone(), ev.clone(), base_expr.clone())?
+        let (new_container, result) = mut_method(cur, name, argv, line, col)?
+        write_place_e(ev, mut env, base_expr, new_container)?
+        return mk_eval(result, 2u64)
+    }
+    let bev = eval_expr(mut env, ev, base_expr)?
+    let val = apply_method(bev.val, name, argv, line, col)?
+    Evaluated { val: val, out: bev.out, steps: bev.steps + 1u64, flow: .None }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in functions
+// ---------------------------------------------------------------------------
+
+pub fn eval_builtin(name: str, argv: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    if name == "print" {
+        let s = show(argv[0u64].clone())
+        let out: Vec<str> = ["${s}\n"]
+        return Evaluated { val: Value.Unit, out: out, steps: 1u64, flow: .None }
+    }
+    if name == "sleep" {
+        let ns = match argv[0u64].clone() {
+            .Dur(n) => n,
+            _ => 0i64,
+        }
+        if ns > 0i64 {
+            let cancelled: bool = try {
+                std.tasks.sleep(std.time.nanos(ns.to_u64()))?
+                false
+            } catch {
+                std.tasks.Cancelled {} => true,
+            }
+            if cancelled {
+                fail throw_fail("Cancelled", "cancelled during sleep", line, col)
+            }
+        }
+        return mk_eval(Value.Unit, 1u64)
+    }
+    if name == "len" {
+        match argv[0u64].clone() {
+            .Text(t) => return mk_eval(Value.Int(t.len().to_i64()), 1u64),
+            .List(xs) => return mk_eval(Value.Int(xs.len().to_i64()), 1u64),
+            .Map(xs) => return mk_eval(Value.Int(xs.len().to_i64()), 1u64),
+            other => {
+                let s = show(other)
+                fail throw_fail("Internal", "len does not accept ${s}", line, col)
+            },
+        }
+    }
+    if name == "str" {
+        let s = show(argv[0u64].clone())
+        return mk_eval(Value.Text(s), 1u64)
+    }
+    if name == "abs" {
+        match argv[0u64].clone() {
+            .Int(n) => {
+                if n < 0i64 {
+                    let v = int_sub(0i64, n, line, col)?
+                    return mk_eval(Value.Int(v), 1u64)
+                }
+                return mk_eval(Value.Int(n), 1u64)
+            },
+            .Float(f) => {
+                if f < 0.0f64 {
+                    return mk_eval(Value.Float(0.0f64 - f), 1u64)
+                }
+                return mk_eval(Value.Float(f), 1u64)
+            },
+            other => {
+                let s = show(other)
+                fail throw_fail("Internal", "abs does not accept ${s}", line, col)
+            },
+        }
+    }
+    if name == "min" || name == "max" {
+        let a = argv[0u64].clone()
+        let b = argv[1u64].clone()
+        match a {
+            .Int(x) => match b {
+                .Int(y) => {
+                    let take_x = if name == "min" { x <= y } else { x >= y }
+                    if take_x {
+                        return mk_eval(Value.Int(x), 1u64)
+                    }
+                    return mk_eval(Value.Int(y), 1u64)
+                },
+                other => {
+                    let s = show(other)
+                    fail throw_fail("Internal", "${name} does not accept ${s}", line, col)
+                },
+            },
+            .Float(x) => match b {
+                .Float(y) => {
+                    let take_x = if name == "min" { x <= y } else { x >= y }
+                    if take_x {
+                        return mk_eval(Value.Float(x), 1u64)
+                    }
+                    return mk_eval(Value.Float(y), 1u64)
+                },
+                other => {
+                    let s = show(other)
+                    fail throw_fail("Internal", "${name} does not accept ${s}", line, col)
+                },
+            },
+            other => {
+                let s = show(other)
+                fail throw_fail("Internal", "${name} does not accept ${s}", line, col)
+            },
+        }
+    }
+    if name == "range" {
+        let a = match argv[0u64].clone() {
+            .Int(n) => n,
+            _ => 0i64,
+        }
+        let b = match argv[1u64].clone() {
+            .Int(n) => n,
+            _ => 0i64,
+        }
+        let out: Vec<Value> = Vec.new()
+        let i = a
+        while i < b {
+            out.push(Value.Int(i))
+            i = i + 1i64
+        }
+        return mk_eval(Value.List(out), 1u64)
+    }
+    if name == "map" {
+        let empty: Vec<(Value, Value)> = Vec.new()
+        return mk_eval(Value.Map(empty), 1u64)
+    }
+    if name == "ok" {
+        return mk_eval(ok_val(argv[0u64].clone()), 1u64)
+    }
+    if name == "err" {
+        let report = make_report(false, true, 0u64, 0i64, .None)
+        return mk_eval(Value.Err { error: argv[0u64].clone(), report: report }, 1u64)
+    }
+    if name == "some" {
+        return mk_eval(Value.Some(argv[0u64].clone()), 1u64)
+    }
+    fail throw_fail("Internal", "unknown built-in '${name}'", line, col)
+}
