@@ -28,7 +28,7 @@ pub fn ev_find_record(ev: Ev, name: str) -> Option<RecordDecl> {
 }
 
 pub fn ev_find_enum(ev: Ev, name: str) -> Option<EnumDecl> {
-    let found: Option<TempoEnumDecl> = .None
+    let found: Option<EnumDecl> = .None
     let i = 0u64
     while i < ev.enums.len() {
         if ev.enums[i].name == name {
@@ -1097,7 +1097,7 @@ pub fn fail_kind_of(v: Value) -> str {
         _ => {
             let s = "Internal"
             s
-        },
+        }
     }
 }
 
@@ -1174,7 +1174,7 @@ pub fn run_program(program: Program) -> RunReport needs { std.tasks.Tasks } {
             },
             .Err(er) => {
                 return RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col, engine: "tree-walk".clone(), fallback: "" }
-            },
+            }
         }
         i = i + 1u64
     }
@@ -1256,7 +1256,7 @@ pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks } {
             .Err(er) => {
                 let empty: Vec<TestOutcome> = Vec.new()
                 return TestReport { ok: false, total: 0u64, passed: 0u64, failed: 0u64, outcomes: empty, error: "constant '${c.name}' failed: ${fail_text(er.value)}" }
-            },
+            }
         }
         i = i + 1u64
     }
@@ -1286,7 +1286,7 @@ pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks } {
             .Err(er) => {
                 failed = failed + 1u64
                 outcomes.push(TestOutcome { name: td.name.clone(), target: target, ok: false, error: fail_text(er.value), steps: 1u64, stubbed: stubs })
-            },
+            }
         }
         t = t + 1u64
     }
