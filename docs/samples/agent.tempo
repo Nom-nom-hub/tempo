@@ -1,0 +1,71 @@
+# Tempo example: an agent declaration and a coordinator that delegates tasks.
+
+record Ticket { id: text, repo: text, component: text, text: text }
+record Budget { steps: int, wall: duration }
+record Owner { team: text, contact: text }
+record Evidence { summary: text, sources: list<text> }
+record Report { ticket: text, owner: Owner, evidence: list<Evidence> }
+record HelpRequest { ticket: text, question: text }
+
+agent resolver
+    purpose "Find the owner of a component and gather evidence for a triage report."
+    uses net.get("api.github.com"), fs.read("docs/**"), memory.read("team.owners")
+    model none
+    messages HelpRequest
+{
+    fn lookup(repo: text, component: text) -> Owner
+        uses net.get("api.github.com"), fs.read("docs/**")
+        raises Failure
+    {
+        let codeowners = fs.read("docs/CODEOWNERS", repo: repo)?
+        # ... match component against codeowners and return the Owner
+        Owner { team: "payments", contact: "payments@acme.test" }
+    }
+
+    task investigate(ticket: Ticket, budget: Budget) -> Report
+        uses net.get("api.github.com"), fs.read("docs/**"), memory.read("team.owners")
+        raises Failure
+    {
+        require_budget(budget)
+        let owner = lookup(ticket.repo, ticket.component)?
+        let evidence = parallel(limit: 3) {
+            codeowners: lookup(ticket.repo, ticket.component),
+            docs: search_docs(ticket.text, allow: "docs/**"),
+            history: similar_tickets(ticket.text, limit: 5),
+        }
+        let report = Report {
+            ticket: ticket.id,
+            owner: owner,
+            evidence: [Evidence { summary: "owner ${owner.team}", sources: [ticket.repo] }],
+        }
+        verify report.owner.team != "" else raise Unverified("owner team is empty")
+        report
+    }
+}
+
+# Coordinator: one instance, two delegated tasks in parallel, a message, a clean stop.
+# `load_tickets` is a user-defined tool or function that reads tickets from memory.
+let tickets: list<Ticket> = load_tickets()
+let worker = resolver.start(
+    name: "resolver-1",
+    limits: { steps: 40, wall: 2m },
+)?
+
+let results = parallel(limit: 2) {
+    billing: worker.investigate(tickets[0], budget: Budget { steps: 12, wall: 60s }),
+    search:  worker.investigate(tickets[1], budget: Budget { steps: 12, wall: 60s }),
+}
+
+let reports: list<Report> = []
+for entry in [results.billing, results.search] {
+    when entry {
+        ok(report) => reports.push(report),
+        err(reason) => raise "investigation failed: ${reason.message}",
+    }
+}
+
+worker.send(HelpRequest { ticket: tickets[0].id, question: "confirm owner with payments" })
+let reply = worker.receive(timeout: 10s)     # maybe<HelpRequest>
+worker.stop(grace: 5s, drain: true)
+
+verify reports.len() == 2 else raise Unverified("expected two reports")

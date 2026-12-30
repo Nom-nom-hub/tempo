@@ -1,53 +1,63 @@
-# Tempo example: persistent table memory, session memory, TTL, and access policy.
+# Tempo example: a team-owner directory with time-to-live and expiry (M1 form).
+#
+# Memory declarations arrive in M3/M5 (see docs/samples/memory.tempo). This M1
+# version keeps directory entries in a map and checks TTLs with durations.
+#
+# Run: tempo run examples/memory.tempo
+#
+# Output:
+#   stored: [payments, search, billing]
+#   owner: payments (since 29d)
+#   expired: none
+#   after delete: [payments, billing]
 
-record Owner { team: text, contact: text, since: duration = 0s }
+record Owner { team: text, contact: text, written_at: duration }
+record Entry { owner: Owner, ttl: duration }
 
-memory team_owners
-    kind table of Owner keyed by team
-    namespace "team.owners"
-    ttl default 30d max 180d
-    allow read { resolver, triage }
-    allow write { triage }
-    allow delete { admin }
+## A fixed clock keeps the example output stable.
+const NOW: duration = 89d
 
-session memory scratch
-    namespace "run.scratch"
-    scope run
-    ttl idle 1h
-    persist false
-
-fn remember_owner(owner: Owner) -> Outcome<unit, Failure>
-    uses memory.write("team.owners")
-{
-    team_owners.put(owner, ttl: 7d)
+## Return the owner unless the entry has reached its time-to-live.
+fn get_owner(owners: map<text, Entry>, component: text, now: duration) -> maybe<Owner> {
+    when owners.get(component) {
+        some(entry) => {
+            let age = now - entry.owner.written_at
+            if age >= entry.ttl {
+                none
+            } else {
+                some(entry.owner)
+            }
+        },
+        none => none,
+    }
 }
 
-fn owner_of(component: text) -> maybe<Owner>
-    uses memory.read("team.owners")
-{
-    team_owners.get(component)
+let owners: map<text, Entry> = map()
+owners.put("payments", Entry {
+    owner: Owner { team: "payments", contact: "payments@acme.test", written_at: 60d },
+    ttl: 30d,
+})
+owners.put("search", Entry {
+    owner: Owner { team: "search", contact: "search@acme.test", written_at: 80d },
+    ttl: 30d,
+})
+owners.put("billing", Entry {
+    owner: Owner { team: "billing", contact: "billing@acme.test", written_at: 60d },
+    ttl: 7d,
+})
+
+let stored = owners.keys()
+print("stored: ${stored}")
+
+let found = get_owner(owners, "payments", NOW)
+when found {
+    some(owner) => print("owner: ${owner.team} (since ${NOW - owner.written_at})"),
+    none => print("owner: none"),
 }
 
-# This function is named `triage` in the memory policy above, so writes are allowed.
-fn refresh_owner(component: text, owner: Owner) -> Outcome<Owner, Failure>
-    uses memory.read("team.owners"), memory.write("team.owners")
-{
-    team_owners.put(owner, ttl: 7d)?
-    let found = team_owners.get(component)
-    verify found is some(_) else raise Unverified("owner missing after put")
-    found
-}
+let expired = get_owner(owners, "billing", NOW)
+print("expired: ${expired}")
 
-# Query by field (equality) with a limit; returns a list, never raises on "no rows".
-fn billing_contacts(limit: int = 5) -> list<Owner>
-    uses memory.read("team.owners")
-{
-    team_owners.find(team: "billing", limit: limit)
-}
-
-# Session memory lives only for this run (scope run; persist false).
-fn note_last_ticket(ticket_id: text) -> Outcome<unit, Failure>
-    uses memory.write("run.scratch")
-{
-    scratch.put("last_ticket", ticket_id)
-}
+owners.delete("search")
+let remaining = owners.keys()
+print("after delete: ${remaining}")
