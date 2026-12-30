@@ -28,7 +28,7 @@ pub fn ev_find_record(ev: Ev, name: str) -> Option<RecordDecl> {
 }
 
 pub fn ev_find_enum(ev: Ev, name: str) -> Option<EnumDecl> {
-    let found: Option<EnumDecl> = .None
+    let found: Option<TempoEnumDecl> = .None
     let i = 0u64
     while i < ev.enums.len() {
         if ev.enums[i].name == name {
@@ -147,6 +147,7 @@ priv fn ret_kind(d: FnDecl) -> str {
 }
 
 pub fn call_fn(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    let ev = ev_narrow(ev, d.clone())
     let env = bind_fn_env(ev.clone(), d.clone(), arg_names, arg_vals, line, col)?
     let rk = ret_kind(d.clone())
     let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
@@ -238,6 +239,7 @@ pub fn eval_tool(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<V
 }
 
 pub fn tool_inner(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64, t0: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    let ev = ev_narrow(ev, d.clone())
     let env = bind_fn_env(ev.clone(), d.clone(), arg_names, arg_vals, line, col)?
     let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
     let i = 0u64
@@ -1095,7 +1097,7 @@ pub fn fail_kind_of(v: Value) -> str {
         _ => {
             let s = "Internal"
             s
-        }
+        },
     }
 }
 
@@ -1154,10 +1156,12 @@ pub struct RunReport {
     pub error: str
     pub error_line: u64
     pub error_col: u64
+    pub engine: str
+    pub fallback: str
 }
 
 pub fn run_program(program: Program) -> RunReport needs { std.tasks.Tasks } {
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new() }
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), host: host_sim_new(PathOs.Linux) }
     let env = Env { vars: Vec.new() }
     let i = 0u64
     while i < program.consts.len() {
@@ -1169,16 +1173,35 @@ pub fn run_program(program: Program) -> RunReport needs { std.tasks.Tasks } {
                 env.vars.push((c.name.clone(), ce.val))
             },
             .Err(er) => {
-                return RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col }
-            }
+                return RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col, engine: "tree-walk".clone(), fallback: "" }
+            },
         }
         i = i + 1u64
     }
     let r: Result<Evaluated, Throw> = try eval_block(mut env, ev.clone(), program.stmts.clone())
     match r {
-        .Ok(te) => RunReport { ok: true, value: show(result_value(te.clone())), output: te.out.clone(), steps: te.steps, error: "", error_line: 0u64, error_col: 0u64 },
-        .Err(er) => RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col },
+        .Ok(te) => RunReport { ok: true, value: show(result_value(te.clone())), output: te.out.clone(), steps: te.steps, error: "", error_line: 0u64, error_col: 0u64, engine: "tree-walk".clone(), fallback: "" },
+        .Err(er) => RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col, engine: "tree-walk".clone(), fallback: "" },
     }
+}
+
+/// Run a checked program. With `prefer_vm` the bytecode compiler and VM are
+/// tried first; any construct outside the compiled subset falls back to the
+/// tree-walking evaluator and records why in `fallback`.
+pub fn run_program_auto(program: Program, prefer_vm: bool) -> RunReport needs { std.tasks.Tasks } {
+    if prefer_vm {
+        let c = compile_program(program.clone())
+        if c.ok {
+            let r = vm_exec(c.program)
+            return RunReport { ok: r.ok, value: r.value, output: r.output, steps: r.steps, error: r.error, error_line: 0u64, error_col: 0u64, engine: "bytecode".clone(), fallback: "" }
+        }
+        let mut_r = run_program(program)
+        mut_r.engine = "tree-walk".clone()
+        mut_r.fallback = c.reason.clone()
+        return mut_r
+    }
+    let rep = run_program(program)
+    rep
 }
 
 pub struct TestOutcome {
@@ -1219,7 +1242,7 @@ pub struct TestReport {
 }
 
 pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks } {
-    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new() }
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), host: host_sim_new(PathOs.Linux) }
     let env = Env { vars: Vec.new() }
     let i = 0u64
     while i < program.consts.len() {
@@ -1233,7 +1256,7 @@ pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks } {
             .Err(er) => {
                 let empty: Vec<TestOutcome> = Vec.new()
                 return TestReport { ok: false, total: 0u64, passed: 0u64, failed: 0u64, outcomes: empty, error: "constant '${c.name}' failed: ${fail_text(er.value)}" }
-            }
+            },
         }
         i = i + 1u64
     }
@@ -1263,7 +1286,7 @@ pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks } {
             .Err(er) => {
                 failed = failed + 1u64
                 outcomes.push(TestOutcome { name: td.name.clone(), target: target, ok: false, error: fail_text(er.value), steps: 1u64, stubbed: stubs })
-            }
+            },
         }
         t = t + 1u64
     }
