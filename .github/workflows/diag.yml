@@ -15,8 +15,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/tc"
           curl -fsSL -o "$RUNNER_TEMP/blood.tgz" https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
           tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/tc"
-          chmod +x "$RUNNER_TEMP/tc/bin/blood"
-          echo "$RUNNER_TEMP/tc/bin" >> "$GITHUB_PATH"
+          if [ -f "$RUNNER_TEMP/tc/bin/blood" ]; then
+            chmod +x "$RUNNER_TEMP/tc/bin/blood"
+            echo "$RUNNER_TEMP/tc/bin" >> "$GITHUB_PATH"
+          else
+            chmod +x "$RUNNER_TEMP/tc/blood"
+            echo "$RUNNER_TEMP/tc" >> "$GITHUB_PATH"
+          fi
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld
       - name: native
