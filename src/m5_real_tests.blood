@@ -148,7 +148,7 @@ workflow flow(tag: text) -> Outcome<text, Failure>
         }
         step errors {
             let low = worker.start(name: "worker-budget", steps: 1)
-            let t = low.handle(inst: "worker-budget", id: "note-low", text: "too much", peer: "")
+            let t = low.handle(inst: "worker-budget", id: "note-low", text: "too much", peer: "worker-1")
             let o = t.outcome
             print("budget outcome: ${o}")
             print("budget state: ${low.status()}")
