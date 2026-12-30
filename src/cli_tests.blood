@@ -1,0 +1,561 @@
+namespace tempo
+
+// Tests for the Tempo CLI pure functions (argument parsing, cmd_check,
+// cmd_run, cmd_test_file), the test runner, and the five runnable examples.
+// Run with: cd src && blood test --engine vm
+
+priv fn run_tests_src(src: str) -> TestReport needs { std.tasks.Tasks } {
+    match parse(src.clone()) {
+        .Err(e) => TestReport { ok: false, total: 0u64, passed: 0u64, failed: 0u64, outcomes: Vec.new(), error: "parse ${e.code}" },
+        .Ok(p) => match check(p) {
+            .Err(e) => TestReport { ok: false, total: 0u64, passed: 0u64, failed: 0u64, outcomes: Vec.new(), error: "check ${e.code}" },
+            .Ok(cp) => run_tests(cp),
+        },
+    }
+}
+
+priv fn ec_cli(src: str) -> str {
+    match parse(src.clone()) {
+        .Err(e) => e.code,
+        .Ok(p) => match check(p) {
+            .Err(e) => e.code,
+            .Ok(_) => "ok",
+        },
+    }
+}
+
+priv fn verdict(args: Vec<str>) -> str {
+    match parse_args(args) {
+        .Err(m) => "err:${m}",
+        .Ok(c) => match c {
+            .Run { path } => "run:${path}",
+            .Check { path } => "check:${path}",
+            .Test { path } => "test:${path}",
+            .Help => "help",
+            .Version => "version",
+        },
+    }
+}
+
+test "test runner: pass, fail, targets, fresh scope" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = "const LIMIT: int = 2\nfn helper() -> int { 1 }\ntest \"uses const\" { verify LIMIT == 2 }\ntest helper \"named target\" { verify helper() == 1 }\ntest \"fails\" { verify false else raise Unverified(\"boom\") }\n"
+        let rep = run_tests_src(src)
+        assert !rep.ok
+        assert rep.total == 3u64
+        assert rep.passed == 2u64
+        assert rep.failed == 1u64
+        assert rep.error == ""
+        assert rep.outcomes[0u64].name == "uses const"
+        assert rep.outcomes[0u64].target == ""
+        assert rep.outcomes[0u64].ok
+        assert rep.outcomes[1u64].target == "helper"
+        assert rep.outcomes[1u64].name == "named target"
+        assert rep.outcomes[2u64].ok == false
+        assert rep.outcomes[2u64].error == "Unverified: boom"
+
+        let hidden = ec_cli("let top = 5\ntest \"t\" { print(top) }\n")
+        assert hidden == "E_NAME"
+
+        let visible_const = run_tests_src("const A: int = 3\ntest \"c\" { verify A == 3 }\n")
+        assert visible_const.ok
+        assert visible_const.passed == 1u64
+
+        let no_tests = run_tests_src("fn f() -> int { 1 }\n")
+        assert no_tests.ok
+        assert no_tests.total == 0u64
+    }
+}
+
+test "cli: parse_args and help text" {
+    assert verdict(Vec.new()) == "err:missing command; run 'tempo help' for usage"
+    assert verdict(["run", "a.tempo"]) == "run:a.tempo"
+    assert verdict(["check", "b.tempo"]) == "check:b.tempo"
+    assert verdict(["test", "some/dir"]) == "test:some/dir"
+    assert verdict(["help"]) == "help"
+    assert verdict(["--help"]) == "help"
+    assert verdict(["-h"]) == "help"
+    assert verdict(["version"]) == "version"
+    assert verdict(["--version"]) == "version"
+    assert verdict(["run"]) == "err:'run' needs a file or directory path"
+    assert verdict(["check"]) == "err:'check' needs a file or directory path"
+    assert verdict(["test"]) == "err:'test' needs a file or directory path"
+    assert verdict(["run", "a", "b"]) == "err:too many arguments for 'run'"
+    assert verdict(["help", "x"]) == "err:'help' takes no arguments"
+    assert verdict(["version", "x"]) == "err:'version' takes no arguments"
+    assert verdict(["frobnicate"]) == "err:unknown command 'frobnicate'; run 'tempo help' for usage"
+    assert version_text() == "tempo 0.1.0"
+    let u = usage_text()
+    assert u.contains("tempo run <file>")
+    assert u.contains("tempo check <file>")
+    assert u.contains("tempo test <path>")
+    assert u.contains("tempo version")
+    assert u.contains("tempo help")
+}
+
+test "cli: cmd_check diagnostics and exit codes" {
+    let ok = cmd_check("a.tempo", "print(1)\n")
+    assert ok.code == 0u8
+    assert ok.out == ""
+    assert ok.err == ""
+    let bad = cmd_check("a.tempo", "print(nope)\n")
+    assert bad.code == 2u8
+    assert bad.out == ""
+    assert bad.err == "a.tempo:1:7: error[E_NAME]: unknown name 'nope'\n"
+    let parse_bad = cmd_check("a.tempo", "fn f( {\n")
+    assert parse_bad.code == 2u8
+    assert parse_bad.err.contains("a.tempo:1:")
+    assert parse_bad.err.contains("error[E_PARSE]")
+    let unsupported = cmd_check("a.tempo", "module a.b\n")
+    assert unsupported.code == 2u8
+    assert unsupported.err.contains("error[E_UNSUPPORTED]")
+}
+
+test "cli: cmd_run output, runtime failure, and exit codes" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let ok = cmd_run("a.tempo", "print(1)\nprint(2)\n")
+        assert ok.code == 0u8
+        assert ok.out == "1\n2\n"
+        assert ok.err == ""
+        let bad = cmd_run("a.tempo", "print(\"before\")\nfn boom() -> int { raise Failure(\"kaput\") }\nlet x = boom()\n")
+        assert bad.code == 1u8
+        assert bad.out == "before\n"
+        assert bad.err == "tempo: runtime failure: Failure: kaput\n  at a.tempo:2:20\n"
+        let check_err = cmd_run("a.tempo", "print(nope)\n")
+        assert check_err.code == 2u8
+        assert check_err.out == ""
+        assert check_err.err.contains("error[E_NAME]")
+    }
+}
+
+test "cli: cmd_test_file and cmd_test_files output and exit codes" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = "fn f(x: int) -> int { x }\ntest \"one passes\" { verify true }\ntest f \"two fails\" { verify false else raise Unverified(\"bad\") }\n"
+        let one = cmd_test_file("t.tempo", src)
+        assert one.code == 1u8
+        assert one.err == ""
+        assert one.out == "ok   t.tempo: one passes\nFAIL t.tempo: f: two fails\n     Unverified: bad\n1 passed, 1 failed, 2 total\n"
+
+        let good = cmd_test_file("g.tempo", "test \"p\" { verify 1 == 1 }\n")
+        assert good.code == 0u8
+        assert good.out == "ok   g.tempo: p\n1 passed, 0 failed, 1 total\n"
+
+        let none = cmd_test_file("n.tempo", "print(1)\n")
+        assert none.code == 0u8
+        assert none.out == ""
+        assert none.err == ""
+
+        let broken = cmd_test_file("b.tempo", "print(nope)\n")
+        assert broken.code == 2u8
+        assert broken.out == ""
+        assert broken.err == "b.tempo:1:7: error[E_NAME]: unknown name 'nope'\n"
+
+        let many: Vec<(str, str)> = [("a.tempo", "test \"a\" { verify true }\n"), ("b.tempo", "test \"b\" { verify true }\n")]
+        let all = cmd_test_files(many)
+        assert all.code == 0u8
+        assert all.out == "ok   a.tempo: a\nok   b.tempo: b\n2 passed, 0 failed, 2 total\n"
+    }
+}
+
+priv fn example_tool() -> str {
+    r#"# Tempo example: a tool declaration with contracts and its own tests.
+#
+# Run:   tempo run examples/tool.tempo
+# Check: tempo check examples/tool.tempo
+# Test:  tempo test examples/tool.tempo
+#
+# Output:
+#   issue 42: Add retries (closed)
+#   issue 7: Fix typo (open)
+#   err(PreconditionFailed)
+
+record Issue {
+    number: int
+    title: text
+    state: text
+}
+
+## Format one issue as a single line. The number must be positive.
+tool format_issue(number: int, title: text, state: text = "open") -> text
+    version 1.0.0
+    purpose "Format an issue as one line of text."
+    raises ToolError
+    requires number > 0
+    ensures result != ""
+{
+    "issue ${number}: ${title} (${state})"
+}
+
+# Calling a tool runs its pipeline: requires -> body -> ensures -> ok(value).
+# A failed contract comes back as err(...), never as an unhandled failure.
+let good = format_issue(42, "Add retries", state: "closed")
+print(good ?? "unexpected")
+print(format_issue(7, "Fix typo") ?? "unexpected")
+
+let bad = format_issue(0, "Not an issue")
+print(bad)
+
+test format_issue "rejects a non-positive number before running" {
+    let answer = format_issue(0, "zero")
+    verify answer is err(PreconditionFailed) else raise "a bad number must be rejected"
+}
+
+test format_issue "keeps the default state" {
+    let answer = format_issue(5, "Five")
+    when answer {
+        ok(text) => {
+            verify text == "issue 5: Five (open)" else raise "wrong text"
+        },
+        err(reason) => {
+            raise "unexpected failure: ${reason.message}"
+        },
+    }
+}
+"#
+}
+
+priv fn example_parallel() -> str {
+    r#"# Tempo example: parallel work with race, timeout, parallel, all, and sequence.
+#
+# Run: tempo run examples/parallel.tempo
+#
+# Output:
+#   owner: payments (cache)
+#   docs: ok(payments owns retries)
+#   logs: err(Unavailable(log store offline))
+#   history: ok(1)
+#   bundle: payments owns retries (1 similar)
+#   draft: ok(triage draft for ticket 17)
+#   late: err(Timeout)
+
+record Ticket { id: int, component: text, text: text }
+record Owner { team: text, source: text }
+record Evidence { summary: text, sources: int }
+
+fn lookup_primary(component: text) -> Owner {
+    sleep(120ms)
+    Owner { team: "payments", source: "primary" }
+}
+
+fn lookup_cached(component: text) -> Owner {
+    sleep(5ms)
+    Owner { team: "payments", source: "cache" }
+}
+
+fn search_docs(text: text) -> text {
+    sleep(10ms)
+    "payments owns retries"
+}
+
+fn fetch_logs(id: int) -> text raises Unavailable {
+    sleep(10ms)
+    raise Unavailable("log store offline")
+}
+
+fn similar_tickets(text: text) -> int {
+    sleep(15ms)
+    1
+}
+
+fn compose(ticket: Ticket, summary: text, owner: Owner) -> text {
+    "triage draft for ticket ${ticket.id}"
+}
+
+let ticket = Ticket { id: 17, component: "billing", text: "retries fail" }
+
+# race: both arms start; the first to finish wins; the other is cancelled and joined.
+let owner = race {
+    primary: timeout(2s) { lookup_primary(ticket.component) },
+    cached: timeout(500ms) { lookup_cached(ticket.component) },
+} ?? Owner { team: "unknown", source: "none" }
+print("owner: ${owner.team} (${owner.source})")
+
+# parallel: independent arms run at once (at most 2 workers here).
+# Each field of `evidence` is its own Outcome; a failure stays local to its arm.
+let evidence = parallel(limit: 2) {
+    docs: search_docs(ticket.text),
+    logs: fetch_logs(ticket.id),
+    history: similar_tickets(ticket.text),
+}
+print("docs: ${evidence.docs}")
+print("logs: ${evidence.logs}")
+print("history: ${evidence.history}")
+
+# all: fail-fast fan-out; every arm must succeed before the block returns.
+# `evidence.docs?` unwraps one Outcome inside the arm or raises into that arm.
+let bundle = all {
+    summary: evidence.docs?,
+    count: similar_tickets(ticket.text),
+}
+print("bundle: ${bundle.summary} (${bundle.count} similar)")
+
+# sequence: ordered, traced steps; `?` stops the sequence at the first failure.
+let draft = sequence {
+    let text = compose(ticket, summary: bundle.summary, owner: owner)
+    verify text.contains("draft") else raise Unverified("draft text is missing")
+    text
+}
+print("draft: ${draft}")
+
+# timeout: a deadline returns err(Timeout) without waiting for the slow body.
+let late = timeout(5ms) {
+    sleep(100ms)
+    "late"
+}
+print("late: ${late}")
+"#
+}
+
+priv fn example_agent() -> str {
+    r#"# Tempo example: a coordinator runs two investigations in parallel (M1 form).
+#
+# Agent declarations arrive in M5 (see docs/samples/agent.tempo). This M1
+# version writes the same flow with ordinary functions and `parallel`.
+#
+# Run: tempo run examples/agent.tempo
+#
+# Output:
+#   reports: 2
+#   payments: payments owns billing (1 source)
+#   search: search owns search (1 source)
+
+record Ticket { id: int, repo: text, component: text }
+record Owner { team: text, contact: text }
+record Evidence { summary: text, sources: int }
+record Finding { ticket: int, owner: Owner, evidence: Evidence }
+
+fn lookup(repo: text, component: text) -> Owner raises Failure {
+    sleep(5ms)
+    if component == "" {
+        raise InvalidInput("empty component")
+    }
+    let team = when component {
+        "billing" => "payments",
+        "search" => "search",
+        _ => "platform",
+    }
+    Owner { team: team, contact: "${team}@acme.test" }
+}
+
+fn gather_evidence(ticket: Ticket, owner: Owner) -> Evidence {
+    sleep(5ms)
+    Evidence { summary: "${owner.team} owns ${ticket.component}", sources: 1 }
+}
+
+fn investigate(ticket: Ticket, budget_ms: int) -> Finding raises Failure {
+    verify budget_ms > 0 else raise Limit("budget is empty")
+    let owner = lookup(ticket.repo, ticket.component)
+    let evidence = gather_evidence(ticket, owner)
+    Finding { ticket: ticket.id, owner: owner, evidence: evidence }
+}
+
+let tickets = [
+    Ticket { id: 1, repo: "acme/app", component: "billing" },
+    Ticket { id: 2, repo: "acme/app", component: "search" },
+]
+
+# Two delegated investigations run at the same time (at most 2 workers).
+let results = parallel(limit: 2) {
+    billing: investigate(tickets[0], 100),
+    search: investigate(tickets[1], 100),
+}
+
+# Collect the reports; a failed arm reaches the coordinator as err(reason).
+let reports: list<Finding> = []
+for entry in [results.billing, results.search] {
+    when entry {
+        ok(report) => reports.push(report),
+        err(reason) => {
+            raise "investigation failed: ${reason.message}"
+        },
+    }
+}
+
+verify reports.len() == 2 else raise Unverified("expected two reports")
+print("reports: ${reports.len()}")
+for report in reports {
+    print("${report.owner.team}: ${report.evidence.summary} (${report.evidence.sources} source)")
+}
+"#
+}
+
+priv fn example_memory() -> str {
+    r#"# Tempo example: a team-owner directory with time-to-live and expiry (M1 form).
+#
+# Memory declarations arrive in M3/M5 (see docs/samples/memory.tempo). This M1
+# version keeps directory entries in a map and checks TTLs with durations.
+#
+# Run: tempo run examples/memory.tempo
+#
+# Output:
+#   stored: [payments, search, billing]
+#   owner: payments (since 29d)
+#   expired: none
+#   after delete: [payments, billing]
+
+record Owner { team: text, contact: text, written_at: duration }
+record Entry { owner: Owner, ttl: duration }
+
+## A fixed clock keeps the example output stable.
+const NOW: duration = 89d
+
+## Return the owner unless the entry has reached its time-to-live.
+fn get_owner(owners: map<text, Entry>, component: text, now: duration) -> maybe<Owner> {
+    when owners.get(component) {
+        some(entry) => {
+            let age = now - entry.owner.written_at
+            if age >= entry.ttl {
+                none
+            } else {
+                some(entry.owner)
+            }
+        },
+        none => none,
+    }
+}
+
+let owners: map<text, Entry> = map()
+owners.put("payments", Entry {
+    owner: Owner { team: "payments", contact: "payments@acme.test", written_at: 60d },
+    ttl: 30d,
+})
+owners.put("search", Entry {
+    owner: Owner { team: "search", contact: "search@acme.test", written_at: 80d },
+    ttl: 30d,
+})
+owners.put("billing", Entry {
+    owner: Owner { team: "billing", contact: "billing@acme.test", written_at: 60d },
+    ttl: 7d,
+})
+
+let stored = owners.keys()
+print("stored: ${stored}")
+
+let found = get_owner(owners, "payments", NOW)
+when found {
+    some(owner) => print("owner: ${owner.team} (since ${NOW - owner.written_at})"),
+    none => print("owner: none"),
+}
+
+let expired = get_owner(owners, "billing", NOW)
+print("expired: ${expired}")
+
+owners.delete("search")
+let remaining = owners.keys()
+print("after delete: ${remaining}")
+"#
+}
+
+priv fn example_verify() -> str {
+    r#"# Tempo example: verified results, contracts, and a receipt with evidence (M1 form).
+#
+# `revise` blocks arrive in M6 (see docs/samples/verify.tempo). This M1 version
+# keeps the tool contracts, the verified block, and the evidence report.
+#
+# Run:  tempo run examples/verify.tempo
+# Test: tempo test examples/verify.tempo
+#
+# Output:
+#   merged: true
+#   sha: a1b2c3d
+#   verified: true
+#   failed_step: none
+#   refused: err(PreconditionFailed)
+#   refused verified: false
+
+record MergeReceipt {
+    merged: bool
+    sha: text
+    reason: text = ""
+}
+
+## Merge a pull request only after confirmation; a refused call has no effect.
+tool merge_pull_request(repo: text, number: int, confirm: bool) -> MergeReceipt
+    version 1.2.0
+    purpose "Merge one pull request and return the receipt."
+    raises ToolError
+    requires confirm == true
+    ensures result.merged or result.reason != ""
+{
+    verify number > 0 else raise ToolError("bad pull request number")
+    MergeReceipt { merged: true, sha: "a1b2c3d" }
+}
+
+## Run the merge inside `verified`; the block's value is an Outcome with .report.
+fn merge_and_confirm(repo: text, number: int) -> Outcome<MergeReceipt, Failure> {
+    verified {
+        let receipt = merge_pull_request(repo, number, confirm: true)?
+        verify receipt.merged else raise Unverified("remote did not confirm the merge")
+        receipt
+    }
+}
+
+let outcome = merge_and_confirm("acme/app", 42)
+when outcome {
+    ok(receipt) => {
+        print("merged: ${receipt.merged}")
+        print("sha: ${receipt.sha}")
+    },
+    err(reason) => {
+        print("merge failed: ${reason.message}")
+    },
+}
+print("verified: ${outcome.report.verified}")
+print("failed_step: ${outcome.report.failed_step}")
+
+let refused = merge_pull_request("acme/app", 42, confirm: false)
+print("refused: ${refused}")
+print("refused verified: ${refused.report.verified}")
+
+test merge_pull_request "does nothing without confirm" {
+    let answer = merge_pull_request("acme/app", 42, confirm: false)
+    verify answer is err(PreconditionFailed) else raise "side effect without confirmation"
+}
+
+test merge_pull_request "merges with confirmation" {
+    let answer = merge_pull_request("acme/app", 42, confirm: true)
+    verify answer is ok(_) else raise "merge should succeed"
+}
+"#
+}
+
+test "examples: five runnable examples match documented output" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let actual = ""
+        let chk = ""
+        let c_tool = cmd_check("examples/tool.tempo", example_tool())
+        chk = "${chk}${c_tool.err}"
+        let r_tool = cmd_run("examples/tool.tempo", example_tool())
+        actual = "${actual}== tool ${r_tool.code} ${r_tool.err}\n${r_tool.out}"
+        let c_parallel = cmd_check("examples/parallel.tempo", example_parallel())
+        chk = "${chk}${c_parallel.err}"
+        let r_parallel = cmd_run("examples/parallel.tempo", example_parallel())
+        actual = "${actual}== parallel ${r_parallel.code} ${r_parallel.err}\n${r_parallel.out}"
+        let c_agent = cmd_check("examples/agent.tempo", example_agent())
+        chk = "${chk}${c_agent.err}"
+        let r_agent = cmd_run("examples/agent.tempo", example_agent())
+        actual = "${actual}== agent ${r_agent.code} ${r_agent.err}\n${r_agent.out}"
+        let c_memory = cmd_check("examples/memory.tempo", example_memory())
+        chk = "${chk}${c_memory.err}"
+        let r_memory = cmd_run("examples/memory.tempo", example_memory())
+        actual = "${actual}== memory ${r_memory.code} ${r_memory.err}\n${r_memory.out}"
+        let c_verify = cmd_check("examples/verify.tempo", example_verify())
+        chk = "${chk}${c_verify.err}"
+        let r_verify = cmd_run("examples/verify.tempo", example_verify())
+        actual = "${actual}== verify ${r_verify.code} ${r_verify.err}\n${r_verify.out}"
+        assert chk == ""
+        let t_tool = cmd_test_file("examples/tool.tempo", example_tool())
+        actual = "${actual}== tool tests ${t_tool.code}\n${t_tool.out}${t_tool.err}"
+        let t_verify = cmd_test_file("examples/verify.tempo", example_verify())
+        actual = "${actual}== verify tests ${t_verify.code}\n${t_verify.out}${t_verify.err}"
+        let expected = ""
+        expected = "${expected}== tool 0 \nissue 42: Add retries (closed)\nissue 7: Fix typo (open)\nerr(PreconditionFailed)\n"
+        expected = "${expected}== parallel 0 \nowner: payments (cache)\ndocs: ok(payments owns retries)\nlogs: err(Unavailable(log store offline))\nhistory: ok(1)\nbundle: payments owns retries (1 similar)\ndraft: ok(triage draft for ticket 17)\nlate: err(Timeout)\n"
+        expected = "${expected}== agent 0 \nreports: 2\npayments: payments owns billing (1 source)\nsearch: search owns search (1 source)\n"
+        expected = "${expected}== memory 0 \nstored: [payments, search, billing]\nowner: payments (since 29d)\nexpired: none\nafter delete: [payments, billing]\n"
+        expected = "${expected}== verify 0 \nmerged: true\nsha: a1b2c3d\nverified: true\nfailed_step: none\nrefused: err(PreconditionFailed)\nrefused verified: false\n"
+        expected = "${expected}== tool tests 0\nok   examples/tool.tempo: format_issue: rejects a non-positive number before running\nok   examples/tool.tempo: format_issue: keeps the default state\n2 passed, 0 failed, 2 total\n"
+        expected = "${expected}== verify tests 0\nok   examples/verify.tempo: merge_pull_request: does nothing without confirm\nok   examples/verify.tempo: merge_pull_request: merges with confirmation\n2 passed, 0 failed, 2 total\n"
+        assert actual == expected
+    }
+}
