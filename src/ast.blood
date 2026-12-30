@@ -1,0 +1,224 @@
+namespace tempo
+
+// Tempo M1 syntax tree. Every node carries a line and column for diagnostics.
+
+pub enum TypeExpr {
+    Named { name: str, args: Vec<TypeExpr>, line: u64, col: u64 }
+    Fn { params: Vec<TypeExpr>, ret: Option<TypeExpr>, line: u64, col: u64 }
+    Record { fields: Vec<(str, TypeExpr)>, line: u64, col: u64 }
+}
+
+pub struct Param {
+    pub name: str
+    pub ty: TypeExpr
+    pub default: Option<Expr>
+    pub line: u64
+    pub col: u64
+}
+
+pub enum Lit {
+    Int(i64)
+    Float(f64)
+    Dur(i64)
+    Text(str)
+    Bool(bool)
+}
+
+pub enum Pattern {
+    Wild { line: u64, col: u64 }
+    Ident { name: str, line: u64, col: u64 }
+    Lit { lit: Lit, line: u64, col: u64 }
+    NoneP { line: u64, col: u64 }
+    SomeP { inner: Pattern, line: u64, col: u64 }
+    OkP { inner: Pattern, line: u64, col: u64 }
+    ErrP { inner: Pattern, line: u64, col: u64 }
+    Ctor { name: str, args: Vec<Pattern>, fields: Vec<(str, Pattern)>, line: u64, col: u64 }
+    RecordP { name: str, fields: Vec<(str, Pattern)>, line: u64, col: u64 }
+}
+
+pub enum TestPattern {
+    Wild
+    Lit(Lit)
+    NoneT
+    SomeT(TestPattern)
+    OkT(TestPattern)
+    ErrT(TestPattern)
+    OrT(Vec<TestPattern>)
+    IdentT(str)
+    CtorT { name: str, args: Vec<TestPattern> }
+}
+
+pub enum VerifyElse {
+    NoneE
+    RaiseE { value: Expr }
+    BlockE { body: Vec<Stmt> }
+}
+
+pub enum Place {
+    Name { name: str, line: u64, col: u64 }
+    Field { base: Place, name: str, line: u64, col: u64 }
+    Index { base: Place, index: Expr, line: u64, col: u64 }
+}
+
+pub enum ElseBranch {
+    Block(Vec<Stmt>)
+    If(Expr)
+}
+
+pub struct Arg {
+    pub name: Option<str>
+    pub value: Expr
+    pub line: u64
+    pub col: u64
+}
+
+pub struct Arm {
+    pub pat: Pattern
+    pub guard: Option<Expr>
+    pub body: Expr
+    pub line: u64
+    pub col: u64
+}
+
+pub enum Stmt {
+    Let { pat: Pattern, ty: Option<TypeExpr>, value: Expr, line: u64, col: u64 }
+    Assign { target: Place, op: str, value: Expr, line: u64, col: u64 }
+    Return { value: Option<Expr>, line: u64, col: u64 }
+    Raise { value: Expr, line: u64, col: u64 }
+    Verify { cond: Expr, otherwise: VerifyElse, line: u64, col: u64 }
+    For { pat: Pattern, iter: Expr, body: Vec<Stmt>, line: u64, col: u64 }
+    While { cond: Expr, body: Vec<Stmt>, line: u64, col: u64 }
+    Break { line: u64, col: u64 }
+    Continue { line: u64, col: u64 }
+    ExprStmt { expr: Expr, line: u64, col: u64 }
+}
+
+pub enum Expr {
+    UnitLit { line: u64, col: u64 }
+    BoolLit { value: bool, line: u64, col: u64 }
+    IntLit { value: i64, line: u64, col: u64 }
+    FloatLit { value: f64, line: u64, col: u64 }
+    DurLit { value: i64, line: u64, col: u64 }
+    TextLit { value: str, line: u64, col: u64 }
+    NoneLit { line: u64, col: u64 }
+    Interp { parts: Vec<Expr>, line: u64, col: u64 }
+    Ident { name: str, line: u64, col: u64 }
+    ListLit { items: Vec<Expr>, line: u64, col: u64 }
+    RecordLit { name: str, fields: Vec<(str, Expr)>, line: u64, col: u64 }
+    Unary { op: str, expr: Expr, line: u64, col: u64 }
+    Binary { op: str, left: Expr, right: Expr, line: u64, col: u64 }
+    Fallback { left: Expr, right: Expr, line: u64, col: u64 }
+    Is { value: Expr, pattern: TestPattern, line: u64, col: u64 }
+    Try { expr: Expr, line: u64, col: u64 }
+    Call { callee: Expr, type_args: Vec<TypeExpr>, args: Vec<Arg>, line: u64, col: u64 }
+    Field { base: Expr, name: str, line: u64, col: u64 }
+    Index { base: Expr, index: Expr, line: u64, col: u64 }
+    If { cond: Expr, yes: Vec<Stmt>, no: Option<ElseBranch>, line: u64, col: u64 }
+    When { subject: Expr, arms: Vec<Arm>, line: u64, col: u64 }
+    Parallel { limit: Option<Expr>, arms: Vec<(str, Expr)>, line: u64, col: u64 }
+    All { arms: Vec<(str, Expr)>, line: u64, col: u64 }
+    Race { arms: Vec<(Option<str>, Expr)>, line: u64, col: u64 }
+    Sequence { body: Vec<Stmt>, line: u64, col: u64 }
+    Timeout { dur: Expr, body: Vec<Stmt>, line: u64, col: u64 }
+    Verified { body: Vec<Stmt>, line: u64, col: u64 }
+    Spawn { expr: Expr, line: u64, col: u64 }
+    Cancel { expr: Expr, line: u64, col: u64 }
+    Await { expr: Expr, line: u64, col: u64 }
+    With { layer: Expr, body: Vec<Stmt>, line: u64, col: u64 }
+    Block { body: Vec<Stmt>, line: u64, col: u64 }
+}
+
+pub struct FnDecl {
+    pub name: str
+    pub kind: str
+    pub type_params: Vec<str>
+    pub params: Vec<Param>
+    pub ret: Option<TypeExpr>
+    pub uses: Vec<str>
+    pub raises: Option<TypeExpr>
+    pub raises_never: bool
+    pub reqs: Vec<Expr>
+    pub ens: Vec<Expr>
+    pub purpose: str
+    pub version: str
+    pub body: Vec<Stmt>
+    pub line: u64
+    pub col: u64
+}
+
+pub struct FieldDecl {
+    pub name: str
+    pub ty: TypeExpr
+    pub default: Option<Expr>
+    pub line: u64
+    pub col: u64
+}
+
+pub struct RecordDecl {
+    pub name: str
+    pub type_params: Vec<str>
+    pub fields: Vec<FieldDecl>
+    pub line: u64
+    pub col: u64
+}
+
+pub struct CaseDecl {
+    pub name: str
+    pub positional: Vec<TypeExpr>
+    pub named: Vec<(str, TypeExpr)>
+    pub line: u64
+    pub col: u64
+}
+
+pub struct EnumDecl {
+    pub name: str
+    pub type_params: Vec<str>
+    pub cases: Vec<CaseDecl>
+    pub line: u64
+    pub col: u64
+}
+
+pub struct AliasDecl {
+    pub name: str
+    pub ty: TypeExpr
+    pub line: u64
+    pub col: u64
+}
+
+pub struct ConstDecl {
+    pub name: str
+    pub ty: TypeExpr
+    pub value: Expr
+    pub line: u64
+    pub col: u64
+}
+
+pub struct TestDecl {
+    pub target: Option<str>
+    pub name: str
+    pub body: Vec<Stmt>
+    pub line: u64
+    pub col: u64
+}
+
+pub struct Program {
+    pub fns: Vec<FnDecl>
+    pub records: Vec<RecordDecl>
+    pub enums: Vec<EnumDecl>
+    pub aliases: Vec<AliasDecl>
+    pub consts: Vec<ConstDecl>
+    pub tests: Vec<TestDecl>
+    pub stmts: Vec<Stmt>
+}
+
+/// Built-in failure kinds from docs/04-semantics.md section 4.3.
+pub fn is_error_kind(name: str) -> bool {
+    name == "Failure" || name == "Usage" || name == "PreconditionFailed"
+        || name == "Unverified" || name == "Denied" || name == "NotFound"
+        || name == "Conflict" || name == "RateLimited" || name == "Unavailable"
+        || name == "Timeout" || name == "Cancelled" || name == "Expired"
+        || name == "Limit" || name == "InvalidInput" || name == "InvalidOutput"
+        || name == "ToolError" || name == "ModelError" || name == "Storage"
+        || name == "Platform" || name == "Internal" || name == "ArithmeticError"
+        || name == "InvalidText"
+}
