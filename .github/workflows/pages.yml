@@ -1,0 +1,30 @@
+name: pages
+
+on:
+  push:
+    branches: [m7-hardening-release-0.1, main]
+    paths: [site/**]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Push site/ to gh-pages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/site-publish
+          cp -r site /tmp/site-publish
+          cd /tmp/site-publish
+          git init -b gh-pages
+          git config user.name Teck
+          git config user.email ftwenty903@gmail.com
+          git add -A
+          git commit -m "Publish Tempo 0.1.0 docs site"
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages

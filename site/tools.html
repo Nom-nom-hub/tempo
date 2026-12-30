@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tools</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+<a class="brand" href="index.html">Tempo</a>
+<nav aria-label="Site">
+<a href="install.html">Install</a>
+<a href="quickstart.html">Quickstart</a>
+<a href="language.html">Language</a>
+<a href="tools.html">Tools</a>
+<a href="agents.html">Agents</a>
+<a href="security.html">Security</a>
+</nav>
+</header>
+<main>
+<h1>Tools</h1>
+<p>Tools are typed declarations with a version, purpose, capability row, contracts, and tests. Full details are in <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/07-tools.md">docs/07-tools.md</a>.</p>
+<h2>Declare a tool</h2>
+<pre><code>tool add1(x: int) -&gt; int
+    version 1.0.0
+    purpose "Add one."
+    uses clock.now
+{
+    requires x &gt; -1000000
+    ensures true
+    x + 1
+}</code></pre>
+<h2>Invocation pipeline</h2>
+<ol>
+<li>Parse the input JSON and validate it against the input schema.</li>
+<li>Check caller grants cover the tool's <code>uses</code>.</li>
+<li>Run the tool in a persistent worker process (or reuse its worker).</li>
+<li>Validate the output JSON against the return type.</li>
+</ol>
+<p>Failure codes include <code>E_INPUT</code>, <code>E_CAP</code>, <code>E_PRE</code>, <code>E_POST</code>, <code>E_CRASH</code>, <code>E_TIMEOUT</code>, and <code>E_OUTPUT</code>.</p>
+<h2>Registry commands</h2>
+<pre><code>tempo tool register app.tempo
+tempo tool list
+tempo tool show add1
+tempo tool activate add1 1.0.0
+tempo tool call add1 '{"x": 41}'
+tempo tool test
+tempo tool bench
+tempo tool schema add1</code></pre>
+<p>The registry lives in <code>$TEMPO_REGISTRY_DIR/registry-v1.txt</code>. Re-registering the same name and version with a different fingerprint fails. Fingerprints are 64-bit FNV-1a and are not a cryptographic signature.</p>
+<h2>MCP server</h2>
+<p><code>tempo serve --mcp</code> speaks JSON-RPC 2.0 over stdin/stdout, one line per message. It supports <code>initialize</code>, <code>notifications/initialized</code>, <code>ping</code>, <code>tools/list</code>, and <code>tools/call</code>. Each request gets an answer as soon as its line arrives. Input lines are capped at 1 MiB.</p>
+<p><code>tools/call</code> does not inherit the tool's authority. The host supplies caller grants with <code>TEMPO_MCP_GRANTS</code> (<code>;;</code>-separated); the default is empty, so a call fails with <code>E_CAP</code> unless the host grants what the tool uses.</p>
+<h2>Cross-project tools</h2>
+<p>A package can enable tools from a dependency in <code>enabled_tools</code> and cover their <code>uses</code> in <code>grants</code>. Missing grants fail before the program runs. <code>github:owner/repo@tag</code> dependencies are cloned into <code>.tempo/pkg-cache/</code>; repository and tag names are validated, and git runs without a shell.</p>
+<h2>Gated evolution</h2>
+<p><code>tempo tool revise</code> runs gates for tests, benchmarks, verified checks, permissions, human review, and canary signals. A failed gate leaves the trusted version active. Promotion and rollback are recorded in the audit log. <code>--dry-run</code> shows the plan without writing state.</p>
+<p><code>tempo tool approve</code> binds an approval to the tool name, version, and fingerprint. <code>tempo tool canary</code> records a signal and rolls back when the armed condition triggers.</p>
+</main>
+<footer><p><a href="index.html">Back to index</a></p></footer>
+</body>
+</html>

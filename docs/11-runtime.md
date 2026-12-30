@@ -429,3 +429,37 @@ All M3 runtime modules are pure Blood in `src/` (`runtime_caps.blood`,
   model logic is unit-tested on VM, and `examples/m6` runs on VM, but the
   `tool revise/approve/canary` commands that touch the registry need the
   native host).
+
+## M7 implementation notes (2026-12-30)
+
+- **Modules:** `src/m7.blood` (`m7_doctor` checks and result formatting),
+  `Command.Doctor` in `src/cli.blood`, `src/m7_tests.blood` (4 VM unit
+  tests), `src/m7_real_tests.blood` (7 native tests), `path_os_current()` in
+  `src/runtime_caps.blood` / host call sites. Security fixes are in
+  `src/runtime_caps.blood`, `src/checker_walk.blood`, `src/checker_lib.blood`,
+  `src/runtime_host.blood`, `src/m4_disk.blood`, and `src/cli.blood`; details
+  and open items are in `docs/14-security-review.md`.
+- **Doctor:** six lines, one per check (Blood, Clang, native build path,
+  registry, memory store, model provider). Each failing line names a next
+  step; a failed required check makes `tempo doctor` exit 1. It is run from
+  the repository root and is covered by the native M7 test.
+- **Platform hardening:** real host path rules follow the current target OS
+  (`PathOs`, selected by `path_os_current()`); kill helpers use portable
+  `ps -A -o pid=,ppid=` and detect zombies with `ps -o stat= -p` where `/proc`
+  is absent. `m5_disk.blood` releases the state lock between mailbox receive
+  polls instead of holding it across the wait. `.gitattributes` forces LF.
+- **Tests and CI:** local Linux run: `blood check` ok; VM 202 picked, 170
+  executed, 170 passed, 0 failed, 32 refused; native 202 picked, 145 executed,
+  145 passed, 0 failed, 57 refused; `-k "m7 unit"` 4/4, `-k "m7 real"` 7/7.
+  GitHub Actions run
+  [`52763216321`](https://github.com/Nom-nom-hub/tempo/actions/runs/52763216321)
+  on commit `2d4ccde4`: Ubuntu and macOS pass all four steps (170 VM, 145
+  native); Windows passes check, VM (170/170), and build and reports 31
+  documented POSIX-fixture native failures (114/145 passed). See
+  `docs/12-platform.md` §12.4.
+- **Release:** version string `tempo 0.1.0`; archives built by
+  `.github/workflows/release.yml` on tag `v0.1.0`
+  (`tempo-0.1.0-linux-x86_64.tar.gz`, `tempo-0.1.0-macos-arm64.tar.gz`,
+  `tempo-0.1.0-windows-x86_64.zip` plus `.sha256`); docs site under `site/`
+  published to `gh-pages` by `.github/workflows/pages.yml` at
+  https://nom-nom-hub.github.io/tempo/.

@@ -191,7 +191,7 @@ end to end. A stage 1 proof already runs on Blood's VM engine (`proof/`).
 - Benchmarks: gate evaluation overhead, model-call wrapper overhead (excluding
   model time).
 
-### M7 — Hardening, cross-platform release 0.1
+### M7 — Hardening, cross-platform release 0.1 (done, see M7 status)
 
 - Security review against `10-security.md` (path escapes, DNS rebinding and
   redirect checks, worker escape attempts, secret leakage in traces/errors);
@@ -227,9 +227,10 @@ end to end. A stage 1 proof already runs on Blood's VM engine (`proof/`).
 | Stdlib | spec `docs/11-runtime.md` §11.6 | M1 onward |
 | CLI | proof runner (test-based) | M1 `tempo run/check/test`; M2 `tool schema`, `pkg add/fetch/lock`; native binary per milestone |
 | Examples and docs | `examples/` (M1 runnable), `examples/package/` (M2 package), `docs/samples/` (approved samples), `docs/`, `proof/examples/` | expanded each milestone |
-| Test suite | `proof/tempo_tests.blood` (14 tests), `src/*_tests.blood` (29 M1 tests), `src/m2_*_tests.blood` (M2 tests; 93 total on VM) | unit/integration/failure tests per milestone; M6 adds 11 unit + 6 native tests (191 picked, 166 VM executed, 134 native executed) |
+| Test suite | `proof/tempo_tests.blood` (14 tests), `src/*_tests.blood` (29 M1 tests), `src/m2_*_tests.blood` (M2 tests; 93 total on VM) | unit/integration/failure tests per milestone; M7 adds 4 VM unit + 7 native tests (202 picked, 170 VM executed, 145 native executed) |
 | Benchmark suite | measurement plan `docs/06-parallel.md` §6.12 | M2 parse/check corpus in `src/bench_lib.blood`, M3 scheduler, M4 tool/memory, M5 agent/mailbox/memory, M6 gate/model wrapper (`tempo m6-bench`) |
-| Cross-platform build instructions | `docs/12-platform.md`, `docs/01` §1.7 | verified per OS each milestone |
+| Cross-platform build instructions | `docs/12-platform.md`, `docs/01` §1.7 | M7 GitHub Actions matrix on Ubuntu, macOS 15 arm64, and Windows Server 2025; Linux/macOS full pass, Windows 31 documented native fixture failures |
+| Release and docs site | `README.md`, `docs/CHANGELOG.md`, `docs/14-security-review.md`, `site/` | M7: 0.1.0 archives in `.github/workflows/release.yml`; static docs site at https://nom-nom-hub.github.io/tempo/ |
 
 
 ### M3 status (2026-12-30)
@@ -579,6 +580,131 @@ native build (Linux):
   is synthesized from parameter types; `canary` signals are recorded by CLI
   command (no live traffic router); model output validation supports declared
   records, enums, aliases, and primitive types (no anonymous record schemas).
+
+### M7 status (2026-12-30)
+
+M7 hardening, security review, and 0.1.0 release. Release code commit:
+`2d4ccde4a3650813e1415959f2f9e707b3cdc94c`. Commits after the security-fix
+commit `1bd7b2cbb00c459e67882f2e5a612bfeefb36176` add portable kill/zombie
+helpers, `path_os_current()` test updates, the M5 mailbox lock fix, CI
+workflows, and `.gitattributes`; no language features were added in M7.
+
+- **Security review** (`docs/14-security-review.md`): claim-by-claim check of
+  `docs/10-security.md` (capabilities, path sandbox, tool permissions,
+  registry fingerprints, candidate isolation, audit log, secrets, MCP
+  endpoint/stream, process kill, worker isolation). Fixed findings F1–F6 and
+  P1, each with a test that fails before the fix and passes after (4 VM unit
+  tests in `src/m7_tests.blood`, 7 native tests in `src/m7_real_tests.blood`):
+  symlink escape denied by physical containment (F1); `fs.delete` needs the
+  `fs.delete` atom (F2); MCP `tools/call` needs host grants from
+  `TEMPO_MCP_GRANTS`, default empty (F3); MCP request lines capped at
+  `M4_MCP_MAX_LINE` = 1,048,576 bytes with a JSON-RPC error and exit 1 (F4);
+  `github:` dependency names/tags validated and `git` started without a shell
+  (F5); `process.run` child environment is `PATH` only (F6); real host call
+  sites choose path rules with `path_os_current()` (P1). `pkg/tls` is not
+  imported or called in `src/`; no TLS transport exists. The MCP stream
+  review found F3 and F4. Open items O1–O11 (no HTTPS/DNS/redirects, no OS
+  confinement, missing output/memory/fd limits, stub secrets, FNV-1a
+  fingerprints, in-memory capability audit, CLI `tool call` default grants,
+  path case handling, no grant files/profiles/`--ask`, fake-only model
+  provider, unlocked registry state) are listed with mitigations in
+  `docs/14-security-review.md` §14.4.
+- **`tempo doctor`** (`src/m7.blood`, `Command.Doctor` in `src/cli.blood`):
+  six one-line checks, each with pass/fail and a next step; exits 1 when a
+  required check fails. Real output on the Linux test host with
+  `BLOOD_CC=/tmp/zigbin/clang`, run from the repository root:
+
+  ```
+  [PASS] blood: blood 0.0.26 (#9278c48e, store vintage #33f2e756)
+  [PASS] clang: /tmp/zigbin/clang: clang version 22.1.8
+  [PASS] native: build path ok: src/package.blood, entry tempo.main
+  [PASS] registry: not created yet (/workspace/homes/a8b661c8b75cb683cb72b080/.tempo/registry/registry-v1.txt)
+  [PASS] memory: writable (/tmp/tempo-m3-memory)
+  [PASS] model: local fake provider ready; remote off
+  ```
+
+  Exit code was 0. From an empty directory the same binary reports the
+  native build path `[FAIL]` with a "run from the repository root" next step
+  and exits 1 (tested). The native test `m7 real: tempo doctor prints one line
+  per check and exits non-zero on failure` covers both cases.
+- **Cross-platform CI matrix** (`.github/workflows/ci.yml`, Blood 0.0.26
+  pinned with SHA-256 verification): run
+  [`52763216321`](https://github.com/Nom-nom-hub/tempo/actions/runs/52763216321)
+  on commit `2d4ccde4`:
+
+  | Leg | `blood check` | VM suite | Native build | Native suite |
+  | --- | --- | --- | --- | --- |
+  | `ubuntu-latest` (Ubuntu 26.04, Clang 21.1.8) | pass | 202 picked, 170 executed, 170 passed, 0 failed, 32 refused | pass (`tempo 0.1.0`) | 202 picked, 145 executed, 145 passed, 0 failed, 57 refused |
+  | `macos-15` (arm64) | pass | 202 picked, 170 executed, 170 passed, 0 failed, 32 refused | pass (`tempo 0.1.0`) | 202 picked, 145 executed, 145 passed, 0 failed, 57 refused |
+  | `windows-latest` (Windows Server 2025, Clang 20.1.8) | pass | 202 picked, 170 executed, 170 passed, 0 failed, 32 refused | pass (`tempo 0.1.0`) | 202 picked, 145 executed, 114 passed, 31 failed, 0 skipped, 57 refused |
+
+  All three jobs completed `success`. On Windows the 31 native failures are
+  documented POSIX-fixture failures: the tests call `/bin/sh`, `/tmp`,
+  `ps`/`kill`/signals, or Unix symlink/permission helpers. The workflow prints
+  the failing names, emits a warning, marks the native row as `known failures`
+  in the job summary, and still requires check, VM, and build to pass. The
+  exact 31 test names and reasons are in `docs/12-platform.md` §12.4. The
+  Windows build was run on the GitHub-hosted runner only, not on a physical
+  Windows machine. The owner needs Blood 0.0.26 and Clang 16+ (LLVM) to build
+  or run it locally; set `BLOOD_CC=clang` if Clang is not on `PATH`.
+  After this run, the 31 Windows native fixtures were ported and the
+  known-failure override was removed; current CI results and the one remaining
+  Windows skip (task cancellation) are in `docs/12-platform.md` §12.4.
+- **Fixes found during CI validation:** kill helpers use `ps -A -o pid=,ppid=`
+  (no `--ppid`), detect zombies with `ps -o stat= -p` where `/proc` is absent
+  (macOS), and `path_os_current()` replaced hardcoded `PathOs.Linux` in tests.
+  `m5_disk.blood` now releases the shared state lock between mailbox receive
+  polls instead of holding the exclusive lock for the whole wait, so a sender
+  is not blocked by a receiver's timeout. `.gitattributes` forces LF line
+  endings. The M5 real workflow test now passes reliably on Linux and macOS
+  and no longer hits the 30 s per-case timeout. The M4 persistent-worker
+  native test now cleans only its own worker directories instead of deleting
+  `/tmp/tempo-m4-workers`, which raced with other parallel native tests on
+  macOS.
+- **Release 0.1.0:** `tempo version` prints `tempo 0.1.0`;
+  `docs/CHANGELOG.md` has the milestone history and 0.1.0 notes.
+  `.github/workflows/release.yml` builds three archives on tag `v0.1.0` with
+  `.sha256` files and creates the GitHub release:
+  `tempo-0.1.0-linux-x86_64.tar.gz`, `tempo-0.1.0-macos-arm64.tar.gz`, and
+  `tempo-0.1.0-windows-x86_64.zip` (contains `tempo.exe`). Release:
+  https://github.com/Nom-nom-hub/tempo/releases/tag/v0.1.0.
+- **Docs site:** static site in `site/`, published to the `gh-pages` branch
+  by `.github/workflows/pages.yml` and served by GitHub Pages at
+  https://nom-nom-hub.github.io/tempo/. Pages checked in a browser at phone
+  width (375 px) and desktop width (1280 px).
+- **Tests:** `src/m7_tests.blood` adds 4 VM unit tests and
+  `src/m7_real_tests.blood` adds 7 native tests. Local Linux x86-64 results:
+  `blood check` ok; VM 202 picked, 170 executed, 170 passed, 0 failed, 32
+  refused; native 202 picked, 145 executed, 145 passed, 0 failed, 57 refused;
+  `-k "m7 unit"` 4/4 and `-k "m7 real"` 7/7.
+- **Benchmarks** (`tempo m6-bench` and `tempo tool bench`), Linux x86_64
+  (AMD Ryzen 7 3800X, 2 vCPUs, 3.8 GiB RAM, Blood 0.0.26, Clang 22.1.8),
+  medians of three interleaved runs before (`4c3760aa`) vs after the security
+  fixes (code commit `1bd7b2cb`; the benchmark code is unchanged by later M7
+  fixes):
+
+  | Metric | Before | After | Method |
+  | --- | ---: | ---: | --- |
+  | Gate expression evaluation | 737 ns/gate | 768 ns/gate | 2000 evaluations of `tests("bench_cases").all_pass` over `M6GateCtx` |
+  | Model validation | 2472 ns/call | 2482 ns/call | 1000 JSON parse + value conversion runs |
+  | `Outcome` construction | 2602 ns/call | 2604 ns/call | 1000 success/error outcome builds |
+  | Model wrapper overhead | 5084 ns/call | 5086 ns/call | validation + outcome, excluding provider synthesis |
+  | Fake provider synthesis | 1830 ns/call | 1849 ns/call | 1000 `m6_fake_answer_json` calls |
+  | Model call total | 6925 ns/call | 6936 ns/call | wrapper + fake provider |
+  | Registry lookup | 374 ns/call | 355 ns/call | `tool bench`, 3-run median |
+  | Schema validation | 1339 ns/call | 1349 ns/call | `tool bench`, 3-run median |
+  | In-process tool call | 4627 ns/call | 4582 ns/call | `tool bench`, 3-run median |
+  | Persistent worker call | ~9.7 ms/call | ~7.2 ms/call | `tool bench`, noisy on the shared VM |
+  | Fresh worker call | ~11.2 ms/call | ~10.5 ms/call | `tool bench`, noisy on the shared VM |
+
+  No regression gate is inferred from the shared-VM noise; the security fixes
+  add no measurable overhead in the gate/model wrapper path (within run-to-run
+  noise). Absolute values vary with host load.
+- **Not tested / limits:** no physical Windows machine; no physical macOS
+  machine (macOS only on the GitHub `macos-15` runner); no real local model
+  provider (fake deterministic local provider only); OS confinement, TLS,
+  real secrets, output/memory/fd limits, and the other O1–O11 items remain
+  open; full examples gallery and wasm/remote runners are M8 items.
 
 ## 13.3 Risks and mitigations
 

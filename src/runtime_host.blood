@@ -137,7 +137,7 @@ pub fn cap_do_host(grants: Vec<str>, uses: Vec<str>, host: HostSim, module: str,
         atom = "fs.write".clone()
     }
     if module == "fs" && method == "delete" {
-        atom = "fs.write".clone()
+        atom = "fs.delete".clone()
     }
     let audit: Vec<AuditEntry> = Vec.new()
     let target = cap_target(module.clone(), method.clone(), argv.clone())
@@ -276,6 +276,53 @@ pub fn real_path(host: HostSim, target: str) -> str {
     "${host.fs_root}/${target}"
 }
 
+fn real_resolve(p: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let r: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(p.clone())? }
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(io_msg(e)),
+    }
+}
+
+fn cmp_path(p: str, os: PathOs) -> str {
+    match os {
+        .Windows => ascii_lower(p.replace("\\".clone(), "/".clone())),
+        _ => p.clone(),
+    }
+}
+
+fn path_under_root(root: str, p: str, os: PathOs) -> bool {
+    let r = cmp_path(root, os.clone())
+    let t = cmp_path(p, os.clone())
+    let r2 = if r.len() > 1u64 && r.ends_with("/") { r[0u64..r.len() - 1u64].clone() } else { r }
+    if t == r2 {
+        return true
+    }
+    t.starts_with("${r2}/")
+}
+
+/// Resolve the target physically (symlinks and `..` folded) and require the
+/// result to stay under the resolved sandbox root. Lexical normalization in
+/// cap_do_host rejects `..` and absolute paths; this check rejects link escapes.
+fn real_checked_path(host: HostSim, target: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let root_in = if host.fs_root.len == 0u64 { ".".clone() } else { host.fs_root.clone() }
+    let root_r = real_resolve(root_in.clone())
+    let root = match root_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err("cannot resolve root '${root_in}': ${e}"),
+    }
+    let joined = real_path(host.clone(), target.clone())
+    let p_r = real_resolve(joined)
+    let p = match p_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err("cannot resolve '${target}': ${e}"),
+    }
+    if !path_under_root(root, p.clone(), host.os.clone()) {
+        return .Err("path '${target}' escapes the granted root through a link")
+    }
+    .Ok(p)
+}
+
 fn io_msg(e: std.sys.IoError) -> str {
     let s: str = ""
     e.show(mut s)
@@ -320,7 +367,11 @@ fn real_remove(p: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Cloc
 }
 
 fn real_fs(host: HostSim, method: str, target: str, argv: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    let p = real_path(host.clone(), target.clone())
+    let p0 = real_checked_path(host.clone(), target.clone())
+    let p = match p0 {
+        .Ok(v) => v,
+        .Err(reason) => return real_err("Denied", reason),
+    }
     if method == "read" {
         let r: Result<str, std.sys.IoError> = try { real_read_text(p.clone())? }
         match r {
@@ -369,9 +420,11 @@ fn real_fs(host: HostSim, method: str, target: str, argv: Vec<Value>) -> Value n
 }
 
 fn real_process(host: HostSim, target: str, argv: Vec<Value>) -> Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    let _ = host
     let prog = target.clone()
     let cmd: std.sys.Command = std.sys.command(prog.clone())
+    // Child environment is an allowlist: only PATH, never secrets or TEMPO_* host state.
+    let path_env = host_env_get(host.clone(), "PATH".clone()) ?? "/usr/bin:/bin".clone()
+    cmd.env = .Some(["PATH=${path_env}".clone()].clone())
     if argv.len() > 1u64 {
         let av = argv[1u64].clone()
         match av {
@@ -761,7 +814,7 @@ fn real_task_cancel(handle: str) -> Value needs { std.sys.Fs, std.sys.Process, s
     std.sys.arg(mut cmd, "-c".clone())
     // Kill each direct child's process group too (a process.run child leads
     // its own group), then the task child's own group.
-    std.sys.arg(mut cmd, "for c in $$(ps -o pid= --ppid ${pid} 2>/dev/null); do kill -9 -$$c 2>/dev/null; kill -9 $$c 2>/dev/null; done; kill -9 -${pid} 2>/dev/null; kill -9 ${pid} 2>/dev/null; exit 0".clone())
+    std.sys.arg(mut cmd, "ps -A -o pid=,ppid= 2>/dev/null | while read p pp; do if [ \"$$pp\" = \"${pid}\" ]; then kill -9 -$$p 2>/dev/null; kill -9 $$p 2>/dev/null; fi; done; kill -9 -${pid} 2>/dev/null; kill -9 ${pid} 2>/dev/null; exit 0".clone())
     let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
     match r {
         .Ok(ch) => {
@@ -949,7 +1002,7 @@ pub fn cmd_tool_worker_real(program: Program, tool: str, arg: str, grants: Vec<s
         .None => return CliOut { code: 0u8, out: "__TEMPO_TOOL_ERR__unknown tool '${tool}'\n", err: "" },
     }
     let env = std.sys.Env.vars()
-    let h0 = host_real_env(PathOs.Linux, fs_root.clone(), path.clone(), 0u64, env)
+    let h0 = host_real_env(path_os_current(), fs_root.clone(), path.clone(), 0u64, env)
     let h = h0.clone()
     h.env.push(("TEMPO_INPROC_TOOLS".clone(), "1".clone()))
     let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), wf: "".clone(), host: h.clone() }

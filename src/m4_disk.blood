@@ -367,7 +367,7 @@ fn m4_worker_eval(program: Program, d: FnDecl, tool: str, input: str, grants: Ve
         i = i + 1u64
     }
     let env = std.sys.Env.vars()
-    let h0 = host_real_env(PathOs.Linux, fs_root.clone(), path.clone(), 0u64, env)
+    let h0 = host_real_env(path_os_current(), fs_root.clone(), path.clone(), 0u64, env)
     let h = h0.clone()
     h.env.push(("TEMPO_INPROC_TOOLS".clone(), "1".clone()))
     let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), wf: "".clone(), host: h.clone() }
@@ -417,6 +417,21 @@ fn m4_file_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+fn m4_ps_state(pid: u64) -> str needs { std.sys.Host } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, "ps -o stat= -p ${pid} 2>/dev/null".clone())
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    match r {
+        .Ok(ch) => {
+            let _w: Result<Option<std.sys.Exit>, std.sys.IoError> = try { ch.wait_within(500000000u64)? }
+            let out: std.sys.Output = ch.close() ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 }
+            out.stdout.trim()
+        },
+        .Err(_) => "".clone(),
+    }
+}
+
 fn m4_pid_alive(pid: u64) -> bool needs { std.sys.Host } {
     if worker_pid_gone(pid) {
         return false
@@ -426,6 +441,12 @@ fn m4_pid_alive(pid: u64) -> bool needs { std.sys.Host } {
         let idx = std.text.find(stat.clone(), ") ".clone()) ?? 0u64
         let at = idx + 2u64
         if idx > 0u64 && at < stat.len() && stat[at..at + 1u64] == "Z" {
+            return false
+        }
+    }
+    if stat == "" {
+        let ps = m4_ps_state(pid)
+        if ps.starts_with("Z") {
             return false
         }
     }
@@ -441,7 +462,7 @@ fn m4_worker_pid(dir: str) -> u64 needs { std.sys.Host } {
 
 fn m4_kill_pid(pid: u64) needs { std.sys.Host } {
     let pid_s = "${pid}"
-    let script = "for c in $$(ps -o pid= --ppid ${pid_s} 2>/dev/null); do kill -9 -$$c 2>/dev/null; kill -9 $$c 2>/dev/null; done; kill -9 -${pid_s} 2>/dev/null; kill -9 ${pid_s} 2>/dev/null; exit 0"
+    let script = "ps -A -o pid=,ppid= 2>/dev/null | while read p pp; do if [ \"$$pp\" = \"${pid_s}\" ]; then kill -9 -$$p 2>/dev/null; kill -9 $$p 2>/dev/null; fi; done; kill -9 -${pid_s} 2>/dev/null; kill -9 ${pid_s} 2>/dev/null; exit 0"
     let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
     std.sys.arg(mut cmd, "-c".clone())
     std.sys.arg(mut cmd, script.clone())
@@ -731,6 +752,26 @@ pub fn m4_caller_grants(default_uses: Vec<str>) -> Vec<str> needs { std.sys.Host
     out
 }
 
+pub const M4_MCP_MAX_LINE: u64 = 1048576u64
+
+/// MCP is an untrusted input boundary: it gets its own explicit host grant
+/// list (TEMPO_MCP_GRANTS, `;;` separated), never the tool's own uses row.
+pub fn m4_mcp_caller_grants() -> Vec<str> needs { std.sys.Host } {
+    let g = m4_env("TEMPO_MCP_GRANTS".clone())
+    let out: Vec<str> = Vec.new()
+    if g != "" {
+        let parts = g.split(";;")
+        let k = 0u64
+        while k < parts.len() {
+            if parts[k] != "" {
+                out.push(parts[k].clone())
+            }
+            k = k + 1u64
+        }
+    }
+    out
+}
+
 pub fn cmd_m4_tool_call(name: str, input: str) -> CliOut needs { std.sys.Host } {
     let reg = m4_reg_load(m4_registry_file())
     let rec = match m4_reg_inspect(reg, name.clone(), "".clone()) {
@@ -848,7 +889,8 @@ pub fn m4_mcp_handle_line(line: str) -> str needs { std.sys.Host, std.tasks.Task
                             out = "${out}${m4_mcp_result(id, m4_mcp_call_result(false, co.err.clone()))}\n"
                         },
                         .Ok(program) => {
-                            let r = m4_pipeline_call(program, rec.clone(), m4_jdump(args, 0u64), rec.uses.clone(), m4_timeout_ns())
+                            let grants = m4_mcp_caller_grants()
+                            let r = m4_pipeline_call(program, rec.clone(), m4_jdump(args, 0u64), grants, m4_timeout_ns())
                             if r.ok {
                                 out = "${out}${m4_mcp_result(id, m4_mcp_call_result(true, r.value_json.clone()))}\n"
                             } else {
@@ -900,6 +942,11 @@ pub fn cmd_m4_serve_mcp() -> CliOut needs { std.sys.Host, std.tasks.Tasks, HostO
                 } else {
                     more = false
                 }
+            }
+            if pending.len() > M4_MCP_MAX_LINE {
+                let err_resp = m4_mcp_error(JVal.JNull, -32600i64, "request line exceeds ${M4_MCP_MAX_LINE} bytes".clone())
+                std.sys.Stdio.write_out("${err_resp}\n") ?? ()
+                return CliOut { code: 1u8, out: "", err: "tempo: MCP request line exceeds ${M4_MCP_MAX_LINE} bytes\n" }
             }
         }
     }

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quickstart</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+<a class="brand" href="index.html">Tempo</a>
+<nav aria-label="Site">
+<a href="install.html">Install</a>
+<a href="quickstart.html">Quickstart</a>
+<a href="language.html">Language</a>
+<a href="tools.html">Tools</a>
+<a href="agents.html">Agents</a>
+<a href="security.html">Security</a>
+</nav>
+</header>
+<main>
+<h1>Quickstart</h1>
+<h2>Run the examples</h2>
+<p>From a checkout of the repository with Blood 0.0.26 or newer:</p>
+<pre><code>cd src
+blood check
+blood test --engine vm
+blood run tempo.main -- run ../examples/tool.tempo
+blood run tempo.main -- check ../examples/tool.tempo
+blood run tempo.main -- test ../examples/verify.tempo</code></pre>
+<p>The VM test run needs no Clang. Native tests and native builds need Clang 16 or newer on <code>PATH</code>, or set <code>BLOOD_CC</code> to the compiler path.</p>
+<h2>Your first program</h2>
+<pre><code>fn add(a: int, b: int) -&gt; int {
+    a + b
+}
+
+test "add works" {
+    verify add(2, 3) == 5 else raise Unverified("2 + 3 should be 5")
+}
+
+print("result: ${add(2, 3)}")</code></pre>
+<p>Save it as <code>hello.tempo</code>, then run:</p>
+<pre><code>tempo run hello.tempo
+tempo check hello.tempo
+tempo test hello.tempo</code></pre>
+<h2>Use a tool</h2>
+<p>A tool declares its inputs, outputs, version, and capabilities. The runtime checks the input schema, the caller grants, the body, and the output schema.</p>
+<pre><code>tool read_guide(name: text) -&gt; text
+    version 1.0.0
+    purpose "Read one file inside docs/."
+    uses fs.read("docs/**")
+{
+    fs.read("docs/${name}") ?? "missing"
+}
+
+let text = read_guide("03-grammar.md") ?? "missing"
+print("bytes: ${text.len()}")</code></pre>
+<h2>Use variables</h2>
+<p>The CLI reads these environment variables in addition to the default paths:</p>
+<table>
+<tr><th>Variable</th><th>Meaning</th></tr>
+<tr><td><code>TEMPO_REGISTRY_DIR</code></td><td>Registry and M6 state directory (default <code>$HOME/.tempo/registry</code>).</td></tr>
+<tr><td><code>TEMPO_STATE_DIR</code></td><td>Workflow journal, agents, and M5 state.</td></tr>
+<tr><td><code>TEMPO_MEMORY_DIR</code></td><td>File memory backend directory.</td></tr>
+<tr><td><code>TEMPO_MCP_GRANTS</code></td><td>Grants for MCP <code>tools/call</code>, separated by <code>;;</code>. Empty by default.</td></tr>
+<tr><td><code>TEMPO_CALLER_GRANTS</code></td><td>Grants for CLI <code>tempo tool call</code>, separated by <code>;;</code>.</td></tr>
+<tr><td><code>TEMPO_BIN</code></td><td>Binary path used to start workers.</td></tr>
+</table>
+<h2>Where to read more</h2>
+<ul>
+<li><a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/README.md">README</a></li>
+<li><a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/13-roadmap.md">Roadmap and measured results</a></li>
+<li><a href="language.html">Language reference</a></li>
+</ul>
+</main>
+<footer><p><a href="index.html">Back to index</a></p></footer>
+</body>
+</html>

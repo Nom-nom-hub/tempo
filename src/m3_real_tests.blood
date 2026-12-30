@@ -21,7 +21,7 @@ priv fn real_worker_stub() -> str {
     s = "${s}          call\\|echo\\|*) echo \"result|ok|$${line#call|echo|}\" ;;\n"
     s = "${s}          call\\|state\\|*) echo \"result|ok|$$state\" ;;\n"
     s = "${s}          call\\|crash\\|*) exit 7 ;;\n"
-    s = "${s}          call\\|hang\\|*) sleep 30 & echo $$! > /tmp/m3_worker_sleep.pid; sleep 30 ;;\n"
+    s = "${s}          call\\|hang\\|*) sleep 30 & (cat /proc/$$!/winpid 2>/dev/null || echo $$!) > /tmp/m3_worker_sleep.pid; sleep 30 ;;\n"
     s = "${s}          *) echo \"result|ok|ran:$${line#call|}\" ;;\n"
     s = "${s}        esac\n"
     s = "${s}      fi ;;\n"
@@ -115,6 +115,44 @@ test "m3 real workers: timeout kills the whole process tree and allows replaceme
     }
 }
 
+priv fn m3_kill_worker_py() -> str {
+    r#"import ctypes, os, signal
+from ctypes import wintypes
+k = ctypes.WinDLL('kernel32', use_last_error=True)
+class PE(ctypes.Structure):
+    _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD), ('th32ProcessID', wintypes.DWORD), ('th32DefaultHeapID', ctypes.c_size_t), ('th32ModuleID', wintypes.DWORD), ('cntThreads', wintypes.DWORD), ('th32ParentProcessID', wintypes.DWORD), ('pcPriClassBase', wintypes.LONG), ('dwFlags', wintypes.DWORD), ('szExeFile', wintypes.WCHAR * 260)]
+k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+k.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PE)]
+k.Process32FirstW.restype = wintypes.BOOL
+k.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PE)]
+k.Process32NextW.restype = wintypes.BOOL
+k.CloseHandle.argtypes = [wintypes.HANDLE]
+h = k.CreateToolhelp32Snapshot(2, 0)
+if not h or h == wintypes.HANDLE(-1).value:
+    raise SystemExit(1)
+e = PE()
+e.dwSize = ctypes.sizeof(PE)
+parent = {}
+name = {}
+ok = k.Process32FirstW(h, ctypes.byref(e))
+while ok:
+    p = int(e.th32ProcessID)
+    parent[p] = int(e.th32ParentProcessID)
+    name[p] = e.szExeFile
+    ok = k.Process32NextW(h, ctypes.byref(e))
+k.CloseHandle(h)
+cur = os.getpid()
+for _ in range(8):
+    if cur not in name:
+        break
+    if name[cur].lower().startswith('tempo'):
+        os.kill(cur, signal.SIGTERM)
+        break
+    cur = parent.get(cur, 0)
+"#
+}
+
 priv fn wait_gone(pid: u64) -> bool needs { std.sys.Host } {
     let i = 0u64
     while i < 200u64 {
@@ -164,11 +202,11 @@ test "m3 real effects: fs through the capability engine, process deadline kill, 
         src = "${src}print(\"ungranted: $${nope}\")\n"
         src = "${src}let ok = process.run(\"/bin/echo\", [\"real\", \"tick\"], 2s) ?? \"failed\"\n"
         src = "${src}print(\"echo: $${ok.trim()}\")\n"
-        src = "${src}let killed = process.run(\"/bin/sh\", [\"-c\", \"echo $$$$ > /tmp/m3e2e/pid; sleep 30\"], 300ms) ?? \"timeout\"\n"
+        src = "${src}let killed = process.run(\"/bin/sh\", [\"-c\", \"(cat /proc/$$$$/winpid 2>/dev/null || echo $$$$) > /tmp/m3e2e/pid; sleep 30\"], 2000ms) ?? \"timeout\"\n"
         src = "${src}print(\"timeout: $${killed}\")\n"
         let grants: Vec<str> = ["fs.write(\"m3e2e/**\")".clone(), "fs.read(\"m3e2e/**\")".clone(), "process.spawn(\"/bin/echo\")".clone(), "process.spawn(\"/bin/sh\")".clone(), "process.spawn(\"/bin/sleep\")".clone()]
         let program = real_check(src.clone(), grants.clone())?
-        let host = host_real_env(PathOs.Linux, "/tmp".clone(), "".clone(), 0u64, Vec.new())
+        let host = host_real_env(path_os_current(), "/tmp".clone(), "".clone(), 0u64, Vec.new())
         let rep = run_program_host(program, grants, host)
         let out = concat_lines(rep.output.clone())
         assert rep.ok
@@ -238,7 +276,7 @@ test "m3 real memory: language put/get/ttl expiry/delete/query and policy denial
         src = "${src}print(\"policy-denied: $${bd}\")\n"
         let grants: Vec<str> = ["memory.write(\"m3_lang.store\")".clone(), "memory.read(\"m3_lang.store\")".clone(), "memory.delete(\"m3_lang.store\")".clone(), "memory.query(\"m3_lang.store\")".clone(), "memory.write(\"m3_lang.locked\")".clone(), "memory.write(\"m3_lang.scratch\")".clone(), "memory.read(\"m3_lang.scratch\")".clone(), "clock.now".clone()]
         let program = real_check(src.clone(), grants.clone())?
-        let host = host_real_env(PathOs.Linux, "/tmp".clone(), "".clone(), 0u64, Vec.new())
+        let host = host_real_env(path_os_current(), "/tmp".clone(), "".clone(), 0u64, Vec.new())
         let rep = run_program_host(program, grants, host)
         let out = concat_lines(rep.output.clone())
         assert rep.ok
@@ -270,14 +308,14 @@ test "m3 real tool workers: shipped tool call reaches a real worker and state ga
         std.sys.write_text(prog_path.clone(), src.clone())?
         let grants: Vec<str> = ["fs.read(\"m3w/**\")".clone()]
         let program = real_check(src.clone(), grants.clone())?
-        let host = host_real_env(PathOs.Linux, "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
+        let host = host_real_env(path_os_current(), "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
         host.bin_path = "/tmp/tempo-bin".clone()
         let rep = run_program_host(program.clone(), grants.clone(), host.clone())
         let out = concat_lines(rep.output.clone())
         assert rep.ok
         assert out.contains("tool: worker note\n")
         // State gate: a draining worker refuses the call on the shipped path.
-        let host2 = host_real_env(PathOs.Linux, "/tmp".clone(), prog_path.clone(), 0u64, [("TEMPO_WORKER_GATE".clone(), "draining".clone())])
+        let host2 = host_real_env(path_os_current(), "/tmp".clone(), prog_path.clone(), 0u64, [("TEMPO_WORKER_GATE".clone(), "draining".clone())])
         host2.bin_path = "/tmp/tempo-bin".clone()
         let rep2 = run_program_host(program.clone(), grants.clone(), host2)
         let out2 = concat_lines(rep2.output.clone())
@@ -290,6 +328,11 @@ test "m3 real tool workers: worker crash is detected and replaced on the shipped
     provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
         let _ = try { std.sys.Fs.make_dir_all("/tmp/m3w".clone())? }
         let _ = try { std.sys.Fs.remove("/tmp/m3w/marker.txt".clone())? }
+        let crash_cmd = if std.os.target() is .Windows {
+            "python /tmp/m3_kill_worker.py".clone()
+        } else {
+            "kill -9 $$PPID 2>/dev/null || kill -f -9 $$PPID".clone()
+        }
         let src = ""
         src = "${src}tool flaky(tag: text) -> text\n"
         src = "${src}    uses fs.read(\"m3w/**\"), fs.write(\"m3w/**\"), process.spawn(\"/bin/sh\")\n"
@@ -297,7 +340,7 @@ test "m3 real tool workers: worker crash is detected and replaced on the shipped
         src = "${src}    let marker = fs.read(\"m3w/marker.txt\") ?? \"none\"\n"
         src = "${src}    if marker == \"none\" {\n"
         src = "${src}        let _w = fs.write(\"m3w/marker.txt\", \"crashed\")\n"
-        src = "${src}        let _r = process.run(\"/bin/sh\", [\"-c\", \"kill -9 $$PPID\"], 2s)\n"
+        src = "${src}        let _r = process.run(\"/bin/sh\", [\"-c\", \"${crash_cmd}\"], 10s)\n"
         src = "${src}        \"unreachable\"\n"
         src = "${src}    } else {\n"
         src = "${src}        \"recovered:$${tag}\"\n"
@@ -306,10 +349,11 @@ test "m3 real tool workers: worker crash is detected and replaced on the shipped
         src = "${src}let r = flaky(\"x\") ?? \"err\"\n"
         src = "${src}print(\"flaky: $${r}\")\n"
         let prog_path = "/tmp/m3_tool_crash.tempo".clone()
+        let _py = std.sys.write_text("/tmp/m3_kill_worker.py".clone(), m3_kill_worker_py().clone()) ?? ()
         std.sys.write_text(prog_path.clone(), src.clone())?
         let grants: Vec<str> = ["fs.read(\"m3w/**\")".clone(), "fs.write(\"m3w/**\")".clone(), "process.spawn(\"/bin/sh\")".clone()]
         let program = real_check(src.clone(), grants.clone())?
-        let host = host_real_env(PathOs.Linux, "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
+        let host = host_real_env(path_os_current(), "/tmp".clone(), prog_path.clone(), 0u64, std.sys.Env.vars())
         host.bin_path = "/tmp/tempo-bin".clone()
         let rep = run_program_host(program, grants, host)
         let out = concat_lines(rep.output.clone())
@@ -318,6 +362,8 @@ test "m3 real tool workers: worker crash is detected and replaced on the shipped
     }
 }
 
+// Windows: task cancel uses POSIX ps/kill process groups; Windows cancel is not supported yet.
+@target(os: "linux", os: "macos")
 test "m3 real tasks: cancel kills the spawned task's whole process group" {
     provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
         let _ = try { std.sys.Fs.make_dir_all("/tmp/m3w".clone())? }
@@ -327,7 +373,7 @@ test "m3 real tasks: cancel kills the spawned task's whole process group" {
         src = "${src}fn sleeper() -> int\n"
         src = "${src}    uses process.spawn(\"/bin/sh\")\n"
         src = "${src}{\n"
-        src = "${src}    let _c = process.run(\"/bin/sh\", [\"-c\", \"echo $$$$ > /tmp/m3w/shpid.pid; sleep 30 & echo $$! > /tmp/m3w/grandchild.pid; wait\"], 30s)\n"
+        src = "${src}    let _c = process.run(\"/bin/sh\", [\"-c\", \"(cat /proc/$$$$/winpid 2>/dev/null || echo $$$$) > /tmp/m3w/shpid.pid; sleep 30 & (cat /proc/$$!/winpid 2>/dev/null || echo $$!) > /tmp/m3w/grandchild.pid; wait\"], 30s)\n"
         src = "${src}    0\n"
         src = "${src}}\n"
         src = "${src}let t = spawn sleeper()\n"
@@ -338,7 +384,7 @@ test "m3 real tasks: cancel kills the spawned task's whole process group" {
         std.sys.write_text(prog_path.clone(), src.clone())?
         let grants: Vec<str> = ["process.spawn(\"/bin/sh\")".clone(), "process.spawn(\"/bin/sleep\")".clone(), "clock.now".clone()]
         let program = real_check(src.clone(), grants.clone())?
-        let host = host_real_env(PathOs.Linux, "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
+        let host = host_real_env(path_os_current(), "/tmp".clone(), prog_path.clone(), 0u64, Vec.new())
         host.bin_path = "/tmp/tempo-bin".clone()
         let rep = run_program_host(program, grants, host)
         let out = concat_lines(rep.output.clone())

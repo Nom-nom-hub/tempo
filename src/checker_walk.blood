@@ -781,7 +781,7 @@ pub fn check_raise_ty(vt: Ty, line: u64, col: u64) -> () fails { Raised } {
 
 pub fn check_cap_atom_of(module: str, method: str) -> str {
     if module == "fs" && method == "delete" {
-        return "fs.write".clone()
+        return "fs.delete".clone()
     }
     if module == "fs" && (method == "read" || method == "write" || method == "list" || method == "exists") {
         return "fs.${method}"

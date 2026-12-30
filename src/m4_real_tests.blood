@@ -27,11 +27,41 @@ priv fn m4_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn m4_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process } {
-    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+priv fn m4_shell_path() -> str {
+    if std.os.target() is .Windows {
+        return "C:/Program Files/Git/usr/bin/sh.exe".clone()
+    }
+    "/bin/sh".clone()
+}
+
+priv fn m4_shell_env(env: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    if !(std.os.target() is .Windows) {
+        return env.clone()
+    }
+    let orig = match std.sys.Env.var("PATH".clone()) {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+    let pathval = "C:/Program Files/Git/usr/bin;C:/Program Files/Git/mingw64/bin;C:/Program Files/Git/cmd;C:/Windows/System32;C:/Windows;${orig}"
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < env.len() {
+        if env[i].starts_with("PATH=".clone()) {
+            out.push("PATH=${pathval}".clone())
+        } else {
+            out.push(env[i].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn m4_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
+    let sc = if std.os.target() is .Windows { script.replace("python3 ".clone(), "python ".clone()) } else { script.clone() }
+    let cmd: std.sys.Command = std.sys.command(m4_shell_path())
     std.sys.arg(mut cmd, "-c".clone())
-    std.sys.arg(mut cmd, script.clone())
-    cmd.env = .Some(env.clone())
+    std.sys.arg(mut cmd, sc)
+    cmd.env = .Some(m4_shell_env(env))
     let gr: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
     match gr {
         .Ok(o) => o.stdout.clone(),
@@ -73,8 +103,15 @@ priv fn m4_mk_src(prog: Program, src_path: str, fn_name: str, uses: Vec<str>) ->
     }
 }
 
+priv fn m4_crash_cmd() -> str {
+    if std.os.target() is .Windows {
+        return "/bin/sh /tmp/m4_kill.sh".clone()
+    }
+    "kill -9 $$PPID 2>/dev/null || kill -f -9 $$PPID".clone()
+}
+
 priv fn m4_tool_src() -> str {
-    r#"tool m4_add(x: int) -> int
+    let raw = r#"tool m4_add(x: int) -> int
     version 1.0.0
     purpose "Add one."
     ensures result == x + 1
@@ -113,7 +150,7 @@ tool m4_crash(x: int) -> int
     purpose "Crash the worker."
     uses process.spawn("/bin/sh")
 {
-    let _r = process.run("/bin/sh", ["-c", "kill -9 $PPID"], 2s)
+    let _r = process.run("/bin/sh", ["-c", "__CRASH_CMD__"], 10s)
     x
 }
 
@@ -122,7 +159,7 @@ tool m4_flaky(x: int) -> int
     purpose "Succeed once, crash once, then succeed on a replacement worker."
     uses process.spawn("/bin/sh")
 {
-    let _r = process.run("/bin/sh", ["-c", "if [ ! -f /tmp/m4_flaky_mark ]; then : > /tmp/m4_flaky_mark; elif [ ! -f /tmp/m4_flaky_done ]; then : > /tmp/m4_flaky_done; kill -9 $PPID; fi"], 2s)
+    let _r = process.run("/bin/sh", ["-c", "if [ ! -f /tmp/m4_flaky_mark ]; then : > /tmp/m4_flaky_mark; elif [ ! -f /tmp/m4_flaky_done ]; then : > /tmp/m4_flaky_done; __CRASH_CMD__; fi"], 10s)
     x + 1
 }
 
@@ -135,18 +172,20 @@ tool m4_slow(x: int) -> int
     x
 }
 "#
+    raw.replace("__CRASH_CMD__".clone(), m4_crash_cmd())
 }
 
 test "m4 real: persistent worker reuse, crash replacement, and pipeline failures" {
     provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
         let base: Vec<str> = ["PATH=/usr/bin:/bin".clone(), "HOME=/tmp".clone()]
-        m4_sh("rm -rf /tmp/tempo-m4-workers /tmp/m4_pre_side.txt /tmp/m4_flaky_mark /tmp/m4_flaky_done".clone(), base.clone())
+        m4_sh("rm -f /tmp/m4_pre_side.txt /tmp/m4_flaky_mark /tmp/m4_flaky_done".clone(), base.clone())
         let path = "/tmp/m4_t_tool.tempo".clone()
         assert m4w(path.clone(), m4_tool_src())
         let prog = m4_load_prog(path.clone())
         let no_uses: Vec<str> = Vec.new()
         let rec_add = m4_mk_src(prog.clone(), path.clone(), "m4_add".clone(), no_uses.clone())
         assert rec_add.name == "m4_add"
+        m4_worker_cleanup(m4_worker_dir_for(rec_add.clone()))
 
         // Two calls on the same tool version reuse one persistent worker.
         let a1 = m4_pipeline_call(prog.clone(), rec_add.clone(), "{\"x\":41}".clone(), no_uses.clone(), 5000000000u64)
@@ -170,6 +209,7 @@ test "m4 real: persistent worker reuse, crash replacement, and pipeline failures
         // Missing grant fails before the worker starts (E_CAP): no pid file.
         let use_uses: Vec<str> = ["clock.now".clone()]
         let rec_use = m4_mk_src(prog.clone(), path.clone(), "m4_use".clone(), use_uses.clone())
+        m4_worker_cleanup(m4_worker_dir_for(rec_use.clone()))
         let denied = m4_pipeline_call(prog.clone(), rec_use.clone(), "{\"x\":1}".clone(), no_uses.clone(), 5000000000u64)
         assert !denied.ok
         assert denied.kind == "Denied"
@@ -179,6 +219,7 @@ test "m4 real: persistent worker reuse, crash replacement, and pipeline failures
         // Precondition failure happens before the body's side effect (E_PRE).
         let sh_uses: Vec<str> = ["process.spawn(\"/bin/sh\")".clone()]
         let rec_pre = m4_mk_src(prog.clone(), path.clone(), "m4_pre".clone(), sh_uses.clone())
+        m4_worker_cleanup(m4_worker_dir_for(rec_pre.clone()))
         let pre = m4_pipeline_call(prog.clone(), rec_pre.clone(), "{\"x\":0}".clone(), sh_uses.clone(), 5000000000u64)
         assert !pre.ok
         assert pre.kind == "PreconditionFailed"
@@ -191,6 +232,7 @@ test "m4 real: persistent worker reuse, crash replacement, and pipeline failures
 
         // Postcondition failure (E_POST).
         let rec_post = m4_mk_src(prog.clone(), path.clone(), "m4_post".clone(), no_uses.clone())
+        m4_worker_cleanup(m4_worker_dir_for(rec_post.clone()))
         let post = m4_pipeline_call(prog.clone(), rec_post.clone(), "{\"x\":1}".clone(), no_uses.clone(), 5000000000u64)
         assert !post.ok
         assert post.kind == "PostconditionFailed"
@@ -198,11 +240,13 @@ test "m4 real: persistent worker reuse, crash replacement, and pipeline failures
 
         // Crash: worker dies; the next call spawns a replacement worker (E_CRASH).
         let rec_flaky = m4_mk_src(prog.clone(), path.clone(), "m4_flaky".clone(), sh_uses.clone())
+        m4_worker_cleanup(m4_worker_dir_for(rec_flaky.clone()))
         let f1 = m4_pipeline_call(prog.clone(), rec_flaky.clone(), "{\"x\":1}".clone(), sh_uses.clone(), 5000000000u64)
         assert f1.ok
         let flaky_pid_path = join_path(m4_worker_dir_for(rec_flaky.clone()), "pid".clone())
         let old_pid = m4r(flaky_pid_path.clone())
         assert old_pid.len() > 0u64
+        let _ks = std.sys.write_text("/tmp/m4_kill.sh".clone(), "#!/bin/sh\n/c/Windows/System32/taskkill.exe //F //PID ${old_pid} >/dev/null 2>&1\n".clone()) ?? ()
         let f2 = m4_pipeline_call(prog.clone(), rec_flaky.clone(), "{\"x\":1}".clone(), sh_uses.clone(), 5000000000u64)
         assert !f2.ok
         assert f2.kind == "Crash"
@@ -216,6 +260,7 @@ test "m4 real: persistent worker reuse, crash replacement, and pipeline failures
         // Timeout kills the worker (E_TIMEOUT).
         let sleep_uses: Vec<str> = ["process.spawn(\"/bin/sleep\")".clone()]
         let rec_slow = m4_mk_src(prog.clone(), path.clone(), "m4_slow".clone(), sleep_uses.clone())
+        m4_worker_cleanup(m4_worker_dir_for(rec_slow.clone()))
         let slow = m4_pipeline_call(prog.clone(), rec_slow.clone(), "{\"x\":1}".clone(), sleep_uses.clone(), 300000000u64)
         assert !slow.ok
         assert slow.kind == "Timeout"

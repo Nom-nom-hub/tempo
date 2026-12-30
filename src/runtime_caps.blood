@@ -48,6 +48,18 @@ pub fn path_os_name(os: PathOs) -> str {
     }
 }
 
+/// Host path rules for the running target; used by the real host layer so
+/// Windows and macOS get their own path checks instead of Linux rules.
+pub fn path_os_current() -> PathOs {
+    if std.os.target() is .Windows {
+        return PathOs.Windows
+    }
+    if std.os.target() is .MacOs {
+        return PathOs.Macos
+    }
+    PathOs.Linux
+}
+
 pub fn cap_is_atom(atom: str) -> bool {
     atom == "fs.read" || atom == "fs.write" || atom == "fs.delete"
         || atom == "net.get" || atom == "net.post" || atom == "net.http"
@@ -624,9 +636,12 @@ pub fn cap_do(grants: Vec<str>, uses: Vec<str>, host: HostSim, module: str, meth
     if module == "fs" && method == "write" {
         atom = "fs.write".clone()
     }
+    if module == "fs" && method == "delete" {
+        atom = "fs.delete".clone()
+    }
     let audit: Vec<AuditEntry> = Vec.new()
     let target = cap_target(module.clone(), method.clone(), argv.clone())
-    let known = (module == "fs" && (method == "read" || method == "write" || method == "list" || method == "exists"))
+    let known = (module == "fs" && (method == "read" || method == "write" || method == "list" || method == "exists" || method == "delete"))
         || (module == "net" && (method == "get" || method == "post"))
         || (module == "process" && method == "run")
         || (module == "env" && method == "read")
@@ -731,6 +746,20 @@ pub fn cap_sim_perform(host: HostSim, module: str, method: str, atom: str, targe
         if method == "write" {
             let text = if argv.len() > 1u64 { text_arg(argv[1u64].clone()) } else { "" }
             let nh = host_with_file(host, target, text)
+            return (ok_unit(), nh)
+        }
+        if method == "delete" {
+            let kept: Vec<(str, str)> = Vec.new()
+            let i = 0u64
+            while i < host.fs.len() {
+                let f = host.fs[i].clone()
+                if f.0 != target {
+                    kept.push(f)
+                }
+                i = i + 1u64
+            }
+            let nh = host.clone()
+            nh.fs = kept
             return (ok_unit(), nh)
         }
         if method == "exists" {

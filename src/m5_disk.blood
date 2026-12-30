@@ -105,10 +105,49 @@ fn m5_agent_log(dir: str, inst: str, kind: str, state: str, left: i64, limit: i6
 
 /// Real host operations for M5. The convention is direct Values:
 /// Bool / Unit / Some / None, or Ok/Err for fallible agent and mailbox ops.
+fn m5_mailbox_take_locked(dir: str, a: str) -> Option<str> needs { std.sys.Fs } {
+    let mpath = "${dir}/mailbox-${a}.txt"
+    let txt = m5_read(mpath.clone())
+    let (head, rest) = m5_mailbox_pop(txt)
+    match head {
+        .Some(m) => {
+            let _ = m5_write(mpath, rest)
+            .Some(m)
+        },
+        .None => .None,
+    }
+}
+
 pub fn real_m5_op(host: HostSim, op: str, a: str, b: str, c: str, d: str) -> Value needs { std.sys.Fs, std.sys.Clock } {
     let dir0 = m5_state_dir_host(host.clone())
     m5_mkdirs(dir0.clone())
     let lock_path = "${dir0}/.state.lock"
+    if op == "mailbox_recv" {
+        let timeout = std.text.parse_i64(b.clone()) ?? 0i64
+        let start = std.sys.Clock.now().to_i64()
+        let done = false
+        while !done {
+            let lr: Result<Option<str>, std.sys.IoError> = try {
+                std.sys.Fs.with_lock(lock_path.clone(), std.os.FlockMode.Exclusive, { => m5_mailbox_take_locked(dir0.clone(), a.clone()) })?
+            }
+            match lr {
+                .Ok(h) => {
+                    match h {
+                        .Some(m) => { return Value.Some(Value.Text(m)) },
+                        .None => {},
+                    }
+                },
+                .Err(_) => { return m5_mkerr("Storage".clone(), "cannot lock state directory '${dir0}'".clone()) },
+            }
+            let t = std.sys.Clock.now().to_i64()
+            if timeout <= 0i64 || t - start >= timeout {
+                done = true
+            } else {
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+        }
+        return Value.NoneV
+    }
     let r: Result<Value, std.sys.IoError> = try {
         std.sys.Fs.with_lock(lock_path.clone(), std.os.FlockMode.Exclusive, { => real_m5_op_unlocked(host.clone(), op.clone(), a.clone(), b.clone(), c.clone(), d.clone()) })?
     }
@@ -194,30 +233,6 @@ fn real_m5_op_unlocked(host: HostSim, op: str, a: str, b: str, c: str, d: str) -
         let (txt, _seq) = m5_mailbox_push(m5_read(mpath.clone()), b.clone())
         let _ = m5_write(mpath, txt)
         return Value.Ok { value: Value.Unit, report: make_report(true, true, 1u64, 0i64, .None) }
-    }
-    if op == "mailbox_recv" {
-        let mpath = "${dir}/mailbox-${a}.txt"
-        let timeout = std.text.parse_i64(b.clone()) ?? 0i64
-        let start = now
-        let done = false
-        while !done {
-            let txt = m5_read(mpath.clone())
-            let (head, rest) = m5_mailbox_pop(txt)
-            match head {
-                .Some(m) => {
-                    let _ = m5_write(mpath.clone(), rest)
-                    return Value.Some(Value.Text(m))
-                },
-                .None => {},
-            }
-            let t = std.sys.Clock.now().to_i64()
-            if timeout <= 0i64 || t - start >= timeout {
-                done = true
-            } else {
-                std.sys.Clock.sleep(std.time.millis(1i64))
-            }
-        }
-        return Value.NoneV
     }
     if op == "ctx_set" {
         let cpath = "${dir}/context-${run}.txt"
@@ -537,7 +552,7 @@ pub fn cmd_m5_agent_show(name: str) -> CliOut needs { std.sys.Env, std.sys.Fs } 
 
 pub fn cmd_m5_bench() -> CliOut needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let env: Vec<(str, str)> = [("TEMPO_STATE_DIR".clone(), "/tmp/m5-bench-state".clone()), ("TEMPO_MEMORY_DIR".clone(), "/tmp/m5-bench-mem".clone())]
-    let host = host_real_env(PathOs.Linux, "".clone(), "".clone(), 0u64, env)
+    let host = host_real_env(path_os_current(), "".clone(), "".clone(), 0u64, env)
     let _ = m5_read("".clone())
     std.sys.Fs.remove("/tmp/m5-bench-state/agents.txt".clone()) ?? ()
     std.sys.Fs.remove("/tmp/m5-bench-mem/m5_bench.mem".clone()) ?? ()

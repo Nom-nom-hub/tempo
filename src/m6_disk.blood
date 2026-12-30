@@ -268,7 +268,7 @@ pub fn cmd_m6_suite(path: str, suite: str) -> CliOut needs { std.sys.Host, std.s
     let grants = tool_d.uses.clone()
     let env_vars = std.sys.Env.vars()
     let fs_root = m4_env("TEMPO_M4_FS_ROOT".clone())
-    let h = host_real_env(PathOs.Linux, fs_root.clone(), path.clone(), 0u64, env_vars)
+    let h = host_real_env(path_os_current(), fs_root.clone(), path.clone(), 0u64, env_vars)
     let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), wf: "candidate".clone(), host: h }
     let const_env = Env { vars: Vec.new() }
     let ci = 0u64
@@ -432,7 +432,7 @@ fn m6_cand_cleanup(dir: str) needs { std.sys.Host } {
     let pid = m6_cand_pid(dir.clone())
     if m6_cand_alive(pid) {
         let ps = "${pid}"
-        let script = "for c in $$(ps -o pid= --ppid ${ps} 2>/dev/null); do kill -9 -$$c 2>/dev/null; kill -9 $$c 2>/dev/null; done; kill -9 -${ps} 2>/dev/null; kill -9 ${ps} 2>/dev/null; exit 0"
+        let script = "ps -A -o pid=,ppid= 2>/dev/null | while read p pp; do if [ \"$$pp\" = \"${ps}\" ]; then kill -9 -$$p 2>/dev/null; kill -9 $$p 2>/dev/null; fi; done; kill -9 -${ps} 2>/dev/null; kill -9 ${ps} 2>/dev/null; exit 0"
         let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
         std.sys.arg(mut cmd, "-c".clone())
         std.sys.arg(mut cmd, script.clone())

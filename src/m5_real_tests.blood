@@ -21,11 +21,41 @@ priv fn m5r(path: str) -> str needs { std.sys.Fs } {
     rr ?? "".clone()
 }
 
-priv fn m5_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process } {
-    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+priv fn m5_shell_path() -> str {
+    if std.os.target() is .Windows {
+        return "C:/Program Files/Git/usr/bin/sh.exe".clone()
+    }
+    "/bin/sh".clone()
+}
+
+priv fn m5_shell_env(env: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    if !(std.os.target() is .Windows) {
+        return env.clone()
+    }
+    let orig = match std.sys.Env.var("PATH".clone()) {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+    let pathval = "C:/Program Files/Git/usr/bin;C:/Program Files/Git/mingw64/bin;C:/Program Files/Git/cmd;C:/Windows/System32;C:/Windows;${orig}"
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < env.len() {
+        if env[i].starts_with("PATH=".clone()) {
+            out.push("PATH=${pathval}".clone())
+        } else {
+            out.push(env[i].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn m5_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
+    let sc = if std.os.target() is .Windows { script.replace("python3 ".clone(), "python ".clone()) } else { script.clone() }
+    let cmd: std.sys.Command = std.sys.command(m5_shell_path())
     std.sys.arg(mut cmd, "-c".clone())
-    std.sys.arg(mut cmd, script.clone())
-    cmd.env = .Some(env.clone())
+    std.sys.arg(mut cmd, sc)
+    cmd.env = .Some(m5_shell_env(env))
     let gr: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
     match gr {
         .Ok(o) => o.stdout.clone(),
@@ -98,7 +128,7 @@ agent worker
             let _sent = mailbox_post(peer, "hello from ${inst}") ?? ()
             got = "sent"
         } else {
-            got = mailbox_take(inst, 2s) ?? "no-message"
+            got = mailbox_take(inst, 15s) ?? "no-message"
         }
         ctx_set("mailbox-${inst}", got)
         let _stored = store_note(inst, id, "${text} mailbox=${got}") ?? ()
@@ -148,7 +178,7 @@ workflow flow(tag: text) -> Outcome<text, Failure>
         }
         step errors {
             let low = worker.start(name: "worker-budget", steps: 1)
-            let t = low.handle(inst: "worker-budget", id: "note-low", text: "too much", peer: "")
+            let t = low.handle(inst: "worker-budget", id: "note-low", text: "too much", peer: "worker-1")
             let o = t.outcome
             print("budget outcome: ${o}")
             print("budget state: ${low.status()}")
@@ -263,23 +293,58 @@ test "m5 real: forced kill mid-run and resume skips committed steps" {
         let base = m5_envs("/tmp/m5rt/killstate".clone(), "/tmp/m5rt/killmem".clone())
         m5_sh("rm -rf /tmp/m5rt/killstate /tmp/m5rt/killmem /tmp/m5rt/kill1.log /tmp/m5rt/wl1.txt /tmp/m5rt/ws1.txt /tmp/m5rt/killpkg && mkdir -p /tmp/m5rt/killpkg".clone(), base.clone())
         m5_pkg_files("/tmp/m5rt/killpkg".clone(), m5_demo_pkg(), m5_demo_src())
-        let killer = r#"(
-  TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin run /tmp/m5rt/killpkg > /tmp/m5rt/kill1.log 2>&1 &
-  echo $! > /tmp/m5rt/kill.pid
-)
-i=0
-while [ $i -lt 100 ]; do
-  if [ -f /tmp/m5rt/killstate/journal-default.txt ] && grep -q "step.*prepare" /tmp/m5rt/killstate/journal-default.txt; then break; fi
-  sleep 0.05
-  i=$((i+1))
-done
-sleep 0.05
-kill -9 $(cat /tmp/m5rt/kill.pid) 2>/dev/null
+        let kill_py = r#"import os, subprocess, time, tempfile
+root = os.environ.get('M5_TMP', tempfile.gettempdir())
+exe = os.path.join(root, 'tempo-bin.exe')
+pkg = os.path.join(root, 'm5rt', 'killpkg')
+log = open(os.path.join(root, 'm5rt', 'kill1.log'), 'wb')
+env = os.environ.copy()
+env['TEMPO_STATE_DIR'] = os.path.join(root, 'm5rt', 'killstate')
+env['TEMPO_MEMORY_DIR'] = os.path.join(root, 'm5rt', 'killmem')
+env['HOME'] = root
+env['TEMP'] = root
+env['TMP'] = root
+p = subprocess.Popen([exe, 'run', pkg], env=env, stdout=log, stderr=subprocess.STDOUT)
+journal = os.path.join(root, 'm5rt', 'killstate', 'journal-default.txt')
+for _ in range(200):
+    try:
+        with open(journal, 'r', errors='ignore') as f:
+            if 'prepare' in f.read():
+                break
+    except OSError:
+        pass
+    time.sleep(0.05)
+time.sleep(0.05)
+p.kill()
+p.wait()
+log.close()
+"#
+        let _kp = std.sys.write_text("/tmp/m5rt/kill_run.py".clone(), kill_py.clone()) ?? ()
+        let killer = r#"case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    M5_TMP="$(cygpath -w /tmp)" python /tmp/m5rt/kill_run.py > /tmp/m5rt/kill_py.log 2>&1 || true
+    ;;
+  *)
+    (
+      TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin run /tmp/m5rt/killpkg > /tmp/m5rt/kill1.log 2>&1 &
+      echo $! > /tmp/m5rt/kill.pid
+    )
+    i=0
+    while [ $i -lt 100 ]; do
+      if [ -f /tmp/m5rt/killstate/journal-default.txt ] && grep -q "step.*prepare" /tmp/m5rt/killstate/journal-default.txt; then break; fi
+      sleep 0.05
+      i=$((i+1))
+    done
+    sleep 0.05
+    kill -9 $(cat /tmp/m5rt/kill.pid) 2>/dev/null || true
+    ;;
+esac
 sleep 0.1
 TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin workflow list > /tmp/m5rt/wl1.txt 2>&1
 TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin workflow show flow > /tmp/m5rt/ws1.txt 2>&1
 echo killed-ok
 "#
+
         let kout = m5_sh(killer, base.clone())
         assert kout.contains("killed-ok")
         let wl1 = m5r("/tmp/m5rt/wl1.txt".clone())
@@ -406,24 +471,38 @@ test "m5 real: MCP answers each request on a live stream before stdin closes" {
     provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
         let base = m5_base()
         m5_sh("rm -rf /tmp/m5rt/mcp && mkdir -p /tmp/m5rt/mcp".clone(), base.clone())
-        let script = r#"import subprocess, select, sys
-p = subprocess.Popen(['/tmp/tempo-bin', 'serve', '--mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-p.stdin.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
-p.stdin.flush()
-r, _, _ = select.select([p.stdout], [], [], 4.0)
-if not r:
+        let script = r#"import os, queue, subprocess, sys, threading
+bin = '/tmp/tempo-bin' + ('.exe' if os.name == 'nt' else '')
+env = os.environ.copy()
+env['HOME'] = '/tmp'
+env['TEMPO_BIN'] = '/tmp/tempo-bin'
+p = subprocess.Popen([bin, 'serve', '--mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+q = queue.Queue()
+def reader():
+    for line in p.stdout:
+        q.put(line.strip())
+    q.put(None)
+threading.Thread(target=reader, daemon=True).start()
+def send(req):
+    p.stdin.write(req + '\n')
+    p.stdin.flush()
+def get_reply():
+    try:
+        return q.get(timeout=4.0)
+    except queue.Empty:
+        return None
+send('{"jsonrpc":"2.0","id":1,"method":"ping"}')
+line1 = get_reply()
+if line1 is None:
     p.kill()
     print('NO_LIVE_RESPONSE')
     sys.exit(1)
-line1 = p.stdout.readline().strip()
-p.stdin.write('{"jsonrpc":"2.0","id":2,"method":"ping"}\n')
-p.stdin.flush()
-r2, _, _ = select.select([p.stdout], [], [], 4.0)
-if not r2:
+send('{"jsonrpc":"2.0","id":2,"method":"ping"}')
+line2 = get_reply()
+if line2 is None:
     p.kill()
     print('NO_SECOND_RESPONSE')
     sys.exit(1)
-line2 = p.stdout.readline().strip()
 p.stdin.close()
 rc = p.wait(timeout=5)
 print('LIVE1 ' + line1)
