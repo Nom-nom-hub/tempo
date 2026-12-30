@@ -1,0 +1,60 @@
+# Tempo example: verified results, pre/postconditions, and safe tool evolution.
+
+record MergeReceipt {
+    merged: bool
+    sha: text
+    reason: text = ""
+}
+
+## Merge a pull request only after the remote confirms the merge; never report success early.
+tool merge_pull_request(repo: text, number: int, confirm: bool) -> MergeReceipt
+    version 1.2.0
+    purpose "Merge one pull request and return the remote's receipt."
+    uses net.post("api.github.com"), secret("github.token")
+    raises ToolError
+    requires confirm == true
+    ensures result.merged or result.reason != ""
+{
+    let receipt = http.post_json(
+        "https://api.github.com/repos/${repo}/pulls/${number}/merge",
+        token: secret("github.token")?,
+        body: { confirm: confirm },
+        timeout: 15s,
+    )?
+    verify receipt.status is ok(_) else raise ToolError("merge call failed: ${receipt.status}")
+    receipt.body
+}
+
+fn merge_and_confirm(repo: text, number: int) -> Outcome<MergeReceipt, Failure>
+    uses net.post("api.github.com"), secret("github.token")
+{
+    # `verified` records every step and check; the block's value is an Outcome with .report.
+    verified {
+        let receipt = merge_pull_request(repo, number, confirm: true)?
+        verify receipt.merged else raise Unverified("remote did not confirm the merge (${receipt.reason})")
+        receipt
+    }
+}
+
+# The evidence an agent can inspect:
+# outcome.ok, outcome.report.verified, outcome.report.steps, outcome.report.duration,
+# outcome.report.trace, outcome.report.checks, outcome.report.failed_step
+
+test merge_pull_request "does nothing without confirm" {
+    let answer = merge_pull_request("acme/app", 42, confirm: false)
+    verify answer is err(PreconditionFailed) else raise "side effect without confirmation"
+}
+
+# Evolve the tool safely. Candidates are isolated; every gate must pass; the block
+# must end with `else keep current`; a failed gate changes nothing.
+revise merge_pull_request {
+    candidate merge_v2 from "tools/merge_v2.tempo" as 2.0.0-rc.1
+    gate tests("merge_cases").all_pass
+    gate bench("merge_bench").p95 <= current.bench("merge_bench").p95 * 0.9
+    gate permissions(merge_v2) within permissions(merge_pull_request)
+    gate verified("merge_cases").all_pass
+    gate review_approved
+    promote 2.0.0-rc.1 when all_gates_pass and review_approved
+    else keep current
+    rollback to 1.2.0 when canary("merge_prod").error_rate > 0.01
+}
