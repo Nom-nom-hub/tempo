@@ -1,1 +1,802 @@
-placeholder
+namespace tempo
+
+// Tempo M1 evaluator, part 1: runtime values, display, environments, and
+// pattern matching. Runtime failures travel as `Throw` carrying a Tempo value.
+
+pub enum Value {
+    Unit
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Dur(i64)
+    Text(str)
+    List(Vec<Value>)
+    Map(Vec<(Value, Value)>)
+    Rec { ty: str, fields: Vec<(str, Value)> }
+    Enum { ty: str, case: str, fields: Vec<(str, Value)> }
+    Some(Value)
+    NoneV
+    Ok { value: Value, report: Value }
+    Err { error: Value, report: Value }
+    Fail { kind: str, message: str, retryable: bool }
+}
+
+pub struct Throw {
+    pub value: Value
+    pub line: u64
+    pub col: u64
+    pub out: Vec<str>
+}
+
+pub enum Flow {
+    Return(Value)
+    Break
+    Continue
+}
+
+pub struct Evaluated {
+    pub val: Value
+    pub out: Vec<str>
+    pub steps: u64
+    pub flow: Option<Flow>
+}
+
+pub struct Env {
+    pub vars: Vec<(str, Value)>
+}
+
+pub struct Ev {
+    pub fns: Vec<FnDecl>
+    pub records: Vec<RecordDecl>
+    pub enums: Vec<EnumDecl>
+    pub consts: Vec<(str, Value)>
+}
+
+pub fn mk_eval(val: Value, steps: u64) -> Evaluated {
+    Evaluated { val: val.clone(), out: Vec.new(), steps: steps, flow: .None }
+}
+
+pub fn mk_fail(kind: str, message: str, retryable: bool) -> Value {
+    Value.Fail { kind: kind.clone(), message: message.clone(), retryable: retryable }
+}
+
+pub fn throw_fail(kind: str, message: str, line: u64, col: u64) -> Throw {
+    Throw { value: mk_fail(kind.clone(), message.clone(), false), line: line, col: col, out: Vec.new() }
+}
+
+pub fn throw_value(value: Value, line: u64, col: u64) -> Throw {
+    Throw { value: value.clone(), line: line, col: col, out: Vec.new() }
+}
+
+pub fn fail_message(kind: str, message: str) -> str {
+    if message == "" {
+        kind.clone()
+    } else {
+        "${kind}: ${message}"
+    }
+}
+
+/// Human text for any failure value.
+pub fn fail_text(v: Value) -> str {
+    match v {
+        .Fail { kind, message, .. } => fail_message(kind, message),
+        other => show(other),
+    }
+}
+
+pub fn dur_text(ns: i64) -> str {
+    if ns == 0i64 {
+        return "0ns"
+    }
+    if ns > 0i64 {
+        let day: i64 = 86_400_000_000_000i64
+        let hour: i64 = 3_600_000_000_000i64
+        let minute: i64 = 60_000_000_000i64
+        let second: i64 = 1_000_000_000i64
+        let milli: i64 = 1_000_000i64
+        let micro: i64 = 1_000i64
+        if ns % day == 0i64 {
+            return "${ns / day}d"
+        }
+        if ns % hour == 0i64 {
+            return "${ns / hour}h"
+        }
+        if ns % minute == 0i64 {
+            return "${ns / minute}m"
+        }
+        if ns % second == 0i64 {
+            return "${ns / second}s"
+        }
+        if ns % milli == 0i64 {
+            return "${ns / milli}ms"
+        }
+        if ns % micro == 0i64 {
+            return "${ns / micro}us"
+        }
+    }
+    "${ns}ns"
+}
+
+pub fn show(v: Value) -> str {
+    let vv = v.clone()
+    match vv {
+        .Unit => "()",
+        .Bool(b) => {
+            if b {
+                "true"
+            } else {
+                "false"
+            }
+        },
+        .Int(n) => "${n}",
+        .Float(f) => "${f}",
+        .Dur(ns) => dur_text(ns),
+        .Text(t) => t,
+        .Some(inner) => {
+            let s = show(inner)
+            "some(${s})"
+        },
+        .NoneV => "none",
+        .Ok { value, .. } => {
+            let s = show(value)
+            "ok(${s})"
+        },
+        .Err { error, .. } => {
+            let s = show(error)
+            "err(${s})"
+        },
+        .Fail { kind, message, .. } => {
+            if message == "" {
+                kind
+            } else {
+                "${kind}(${message})"
+            }
+        },
+        .List(items) => {
+            let s = "["
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    s = "${s}, "
+                }
+                let it = show(items[i].clone())
+                s = "${s}${it}"
+                i = i + 1u64
+            }
+            "${s}]"
+        },
+        .Map(entries) => {
+            let s = "map {"
+            let i = 0u64
+            while i < entries.len() {
+                if i > 0u64 {
+                    s = "${s},"
+                }
+                let k = show(entries[i].0.clone())
+                let val = show(entries[i].1.clone())
+                s = "${s} ${k}: ${val}"
+                i = i + 1u64
+            }
+            "${s} }"
+        },
+        .Rec { ty, fields } => {
+            let s = if ty == "" { "{" } else { "${ty} {" }
+            let i = 0u64
+            while i < fields.len() {
+                if i > 0u64 {
+                    s = "${s},"
+                }
+                let fv = show(fields[i].1.clone())
+                s = "${s} ${fields[i].0}: ${fv}"
+                i = i + 1u64
+            }
+            "${s} }"
+        },
+        .Enum { case, fields, .. } => show_enum(case.clone(), fields),
+    }
+}
+
+pub fn show_enum(case: str, fields: Vec<(str, Value)>) -> str {
+    if fields.len() == 0u64 {
+        return case.clone()
+    }
+    let positional = fields[0u64].0 == "0"
+    if positional {
+        let s = "${case}("
+        let i = 0u64
+        while i < fields.len() {
+            if i > 0u64 {
+                s = "${s}, "
+            }
+            let fv = show(fields[i].1.clone())
+            s = "${s}${fv}"
+            i = i + 1u64
+        }
+        return "${s})"
+    }
+    let s = "${case} {"
+    let i = 0u64
+    while i < fields.len() {
+        if i > 0u64 {
+            s = "${s},"
+        }
+        let fv = show(fields[i].1.clone())
+        s = "${s} ${fields[i].0}: ${fv}"
+        i = i + 1u64
+    }
+    "${s} }"
+}
+
+// ---------------------------------------------------------------------------
+// Environments
+// ---------------------------------------------------------------------------
+
+pub fn env_get(env: Env, name: str) -> Option<Value> {
+    let found: Option<Value> = .None
+    let i = env.vars.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if env.vars[i].0 == name {
+            return .Some(env.vars[i].1.clone())
+        }
+    }
+    found
+}
+
+pub fn env_set(mut env: Env, name: str, val: Value) -> bool {
+    let i = env.vars.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if env.vars[i].0 == name {
+            env.vars[i].1 = val.clone()
+            return true
+        }
+    }
+    false
+}
+
+pub fn env_push(mut env: Env, name: str, val: Value) {
+    env.vars.push((name.clone(), val.clone()))
+}
+
+pub fn env_truncate(mut env: Env, mark: u64) {
+    env.vars.truncate(mark)
+}
+
+pub fn merge_out(mut acc: Evaluated, more: Vec<str>) {
+    let i = 0u64
+    while i < more.len() {
+        acc.out.push(more[i].clone())
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reports (docs/04-semantics.md section 4.5, reduced for M1)
+// ---------------------------------------------------------------------------
+
+pub fn make_report(ok: bool, verified: bool, steps: u64, duration_ns: i64, failed_step: Option<str>) -> Value {
+    let fs: Value = match failed_step {
+        .Some(s) => Value.Some(Value.Text(s.clone())),
+        .None => Value.NoneV,
+    }
+    let trace: Vec<Value> = Vec.new()
+    let checks: Vec<Value> = Vec.new()
+    let caps: Vec<Value> = Vec.new()
+    let fields: Vec<(str, Value)> = [
+        ("ok", Value.Bool(ok)),
+        ("verified", Value.Bool(verified)),
+        ("steps", Value.Int(steps.to_i64())),
+        ("duration", Value.Dur(duration_ns)),
+        ("trace", Value.List(trace)),
+        ("checks", Value.List(checks)),
+        ("capabilities_used", Value.List(caps)),
+        ("failed_step", fs),
+    ]
+    Value.Rec { ty: "Report", fields: fields }
+}
+
+pub fn plain_outcome(v: Value) -> Value {
+    let vv = v.clone()
+    match vv {
+        .Ok { .. } => vv.clone(),
+        .Err { .. } => vv.clone(),
+        _ => Value.Ok { value: v.clone(), report: make_report(true, true, 1u64, 0i64, .None) },
+    }
+}
+
+pub fn ok_val(v: Value) -> Value {
+    Value.Ok { value: v.clone(), report: make_report(true, true, 1u64, 0i64, .None) }
+}
+
+pub fn err_val(e: Value) -> Value {
+    Value.Err { error: e.clone(), report: make_report(false, true, 1u64, 0i64, .None) }
+}
+
+pub fn is_fail(v: Value) -> bool {
+    match v {
+        .Fail { .. } => true,
+        _ => false,
+    }
+}
+
+/// Turn a raised value into an error value. Custom error enums and records
+/// (M2) stay as values so err(...) patterns and reports see the real error.
+pub fn to_failure(v: Value) -> Value {
+    match v {
+        .Fail { .. } => v.clone(),
+        .Enum { .. } => v.clone(),
+        .Rec { .. } => v.clone(),
+        .Text(t) => mk_fail("Internal", t, false),
+        other => {
+            let s = show(other)
+            mk_fail("Internal", s, false)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Equality and numeric helpers
+// ---------------------------------------------------------------------------
+
+pub fn values_equal(a: Value, b: Value) -> bool {
+    match a.clone() {
+        .Unit => match b {
+            .Unit => true,
+            _ => false,
+        },
+        .Bool(x) => match b {
+            .Bool(y) => x == y,
+            _ => false,
+        },
+        .Int(x) => match b {
+            .Int(y) => x == y,
+            _ => false,
+        },
+        .Float(x) => match b {
+            .Float(y) => x == y,
+            _ => false,
+        },
+        .Dur(x) => match b {
+            .Dur(y) => x == y,
+            _ => false,
+        },
+        .Text(x) => match b {
+            .Text(y) => x == y,
+            _ => false,
+        },
+        .NoneV => match b {
+            .NoneV => true,
+            _ => false,
+        },
+        .Some(x) => match b {
+            .Some(y) => values_equal(x, y),
+            _ => false,
+        },
+        .Ok { value, .. } => match b {
+            .Ok { value: y, .. } => values_equal(value, y),
+            _ => false,
+        },
+        .Err { error, .. } => match b {
+            .Err { error: y, .. } => values_equal(error, y),
+            _ => false,
+        },
+        .Fail { kind, message, retryable } => match b {
+            .Fail { kind: k2, message: m2, retryable: r2 } => kind == k2 && message == m2 && retryable == r2,
+            _ => false,
+        },
+        .List(xs) => match b {
+            .List(ys) => lists_equal(xs, ys),
+            _ => false,
+        },
+        .Map(xs) => match b {
+            .Map(ys) => maps_equal(xs, ys),
+            _ => false,
+        },
+        .Rec { ty, fields } => match b {
+            .Rec { ty: t2, fields: f2 } => ty == t2 && fields_equal(fields, f2),
+            _ => false,
+        },
+        .Enum { ty, case, fields } => match b {
+            .Enum { ty: t2, case: c2, fields: f2 } => ty == t2 && case == c2 && fields_equal(fields, f2),
+            _ => false,
+        },
+    }
+}
+
+pub fn lists_equal(xs: Vec<Value>, ys: Vec<Value>) -> bool {
+    if xs.len() != ys.len() {
+        return false
+    }
+    let i = 0u64
+    while i < xs.len() {
+        if !values_equal(xs[i].clone(), ys[i].clone()) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn fields_equal(xs: Vec<(str, Value)>, ys: Vec<(str, Value)>) -> bool {
+    if xs.len() != ys.len() {
+        return false
+    }
+    let i = 0u64
+    while i < xs.len() {
+        let x = xs[i].clone()
+        let y = ys[i].clone()
+        if x.0 != y.0 {
+            return false
+        }
+        if !values_equal(x.1, y.1) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn maps_equal(xs: Vec<(Value, Value)>, ys: Vec<(Value, Value)>) -> bool {
+    if xs.len() != ys.len() {
+        return false
+    }
+    let i = 0u64
+    while i < xs.len() {
+        let x = xs[i].clone()
+        let found = false
+        let j = 0u64
+        while j < ys.len() {
+            let y = ys[j].clone()
+            if values_equal(x.0.clone(), y.0.clone()) && values_equal(x.1.clone(), y.1.clone()) {
+                found = true
+            }
+            j = j + 1u64
+        }
+        if !found {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn int_add(a: i64, b: i64, line: u64, col: u64) -> i64 fails { Throw } {
+    let r: Option<i64> = try a.checked_add(b)
+    match r {
+        .Some(v) => v,
+        .None => fail throw_fail("ArithmeticError", "integer overflow", line, col),
+    }
+}
+
+pub fn int_sub(a: i64, b: i64, line: u64, col: u64) -> i64 fails { Throw } {
+    let r: Option<i64> = try a.checked_sub(b)
+    match r {
+        .Some(v) => v,
+        .None => fail throw_fail("ArithmeticError", "integer overflow", line, col),
+    }
+}
+
+pub fn int_mul(a: i64, b: i64, line: u64, col: u64) -> i64 fails { Throw } {
+    let r: Option<i64> = try a.checked_mul(b)
+    match r {
+        .Some(v) => v,
+        .None => fail throw_fail("ArithmeticError", "integer overflow", line, col),
+    }
+}
+
+pub fn int_div(a: i64, b: i64, line: u64, col: u64) -> i64 fails { Throw } {
+    if b == 0i64 {
+        fail throw_fail("ArithmeticError", "division by zero", line, col)
+    }
+    let min_i: i64 = -9223372036854775807i64 - 1i64
+    if a == min_i && b == -1i64 {
+        fail throw_fail("ArithmeticError", "integer overflow", line, col)
+    }
+    a / b
+}
+
+pub fn int_rem(a: i64, b: i64, line: u64, col: u64) -> i64 fails { Throw } {
+    if b == 0i64 {
+        fail throw_fail("ArithmeticError", "remainder by zero", line, col)
+    }
+    let min_i: i64 = -9223372036854775807i64 - 1i64
+    if a == min_i && b == -1i64 {
+        return 0i64
+    }
+    a % b
+}
+
+// ---------------------------------------------------------------------------
+// Pattern matching
+// ---------------------------------------------------------------------------
+
+pub fn lit_eq(lit: Lit, val: Value) -> bool {
+    match lit {
+        .Int(n) => match val {
+            .Int(m) => n == m,
+            _ => false,
+        },
+        .Float(f) => match val {
+            .Float(g) => f == g,
+            _ => false,
+        },
+        .Dur(d) => match val {
+            .Dur(e) => d == e,
+            _ => false,
+        },
+        .Text(t) => match val {
+            .Text(u) => t == u,
+            _ => false,
+        },
+        .Bool(b) => match val {
+            .Bool(c) => b == c,
+            _ => false,
+        },
+    }
+}
+
+pub fn enum_field(fields: Vec<(str, Value)>, name: str) -> Option<Value> {
+    let found: Option<Value> = .None
+    let i = 0u64
+    while i < fields.len() {
+        if fields[i].0 == name {
+            found = .Some(fields[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn bind_match(mut b: Env, pat: Pattern, val: Value) -> bool {
+    let pat_o = pat.clone()
+    match pat_o {
+        .Wild { .. } => true,
+        .Ident { name, .. } => {
+            b.vars.push((name, val.clone()))
+            true
+        },
+        .Lit { lit, .. } => lit_eq(lit, val),
+        .NoneP { .. } => {
+            let v0 = val.clone()
+            match v0 {
+                .NoneV => true,
+                _ => false,
+            }
+        },
+        .SomeP { inner, .. } => {
+            let v0 = val.clone()
+            match v0 {
+                .Some(v) => bind_match(mut b, inner, v),
+                _ => false,
+            }
+        },
+        .OkP { inner, .. } => {
+            let v0 = val.clone()
+            match v0 {
+                .Ok { value, .. } => bind_match(mut b, inner, value.clone()),
+                _ => false,
+            }
+        },
+        .ErrP { inner, .. } => {
+            let v0 = val.clone()
+            match v0 {
+                .Err { error, .. } => bind_match(mut b, inner, error.clone()),
+                _ => false,
+            }
+        },
+        .Ctor { name, args, fields, .. } => {
+            let v0 = val.clone()
+            match v0 {
+                .Fail { kind, message, retryable } => {
+                    if kind != name {
+                        return false
+                    }
+                    if args.len() == 1u64 {
+                        return bind_match(mut b, args[0u64].clone(), Value.Text(message))
+                    }
+                    if args.len() > 1u64 {
+                        return false
+                    }
+                    let j = 0u64
+                    while j < fields.len() {
+                        let f = fields[j].clone()
+                        if f.0 == "message" {
+                            if !bind_match(mut b, f.1, Value.Text(message.clone())) {
+                                return false
+                            }
+                        } else if f.0 == "kind" {
+                            if !bind_match(mut b, f.1, Value.Text(kind.clone())) {
+                                return false
+                            }
+                        } else if f.0 == "retryable" {
+                            if !bind_match(mut b, f.1, Value.Bool(retryable)) {
+                                return false
+                            }
+                        } else {
+                            return false
+                        }
+                        j = j + 1u64
+                    }
+                    true
+                }
+                .Enum { ty, case, fields: ef } => {
+                    let _ = ty
+                    if case != name {
+                        return false
+                    }
+                    if args.len() > 0u64 {
+                        if fields.len() > 0u64 {
+                            return false
+                        }
+                        if args.len() != ef.len() {
+                            return false
+                        }
+                        let j = 0u64
+                        while j < args.len() {
+                            match enum_field(ef.clone(), "${j}") {
+                                .Some(v) => {
+                                    if !bind_match(mut b, args[j].clone(), v) {
+                                        return false
+                                    }
+                                }
+                                .None => return false,
+                            }
+                            j = j + 1u64
+                        }
+                        return true
+                    }
+                    let j = 0u64
+                    while j < fields.len() {
+                        let f = fields[j].clone()
+                        match enum_field(ef.clone(), f.0.clone()) {
+                            .Some(v) => {
+                                if !bind_match(mut b, f.1, v) {
+                                    return false
+                                }
+                            }
+                            .None => return false,
+                        }
+                        j = j + 1u64
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+        .RecordP { name, fields, .. } => {
+            let v0 = val.clone()
+            match v0 {
+                .Rec { ty, fields: vf } => {
+                    if name != "" && name != ty {
+                        return false
+                    }
+                    let j = 0u64
+                    while j < fields.len() {
+                        let pf = fields[j].clone()
+                        match enum_field(vf.clone(), pf.0.clone()) {
+                            .Some(x) => {
+                                if !bind_match(mut b, pf.1, x) {
+                                    return false
+                                }
+                            }
+                            .None => return false,
+                        }
+                        j = j + 1u64
+                    }
+                    true
+                }
+                .Enum { ty, case, fields: vf } => {
+                    let _ = ty
+                    if name != case {
+                        return false
+                    }
+                    let j = 0u64
+                    while j < fields.len() {
+                        let pf = fields[j].clone()
+                        match enum_field(vf.clone(), pf.0.clone()) {
+                            .Some(x) => {
+                                if !bind_match(mut b, pf.1, x) {
+                                    return false
+                                }
+                            }
+                            .None => return false,
+                        }
+                        j = j + 1u64
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+pub fn is_match(val: Value, tp: TestPattern) -> bool {
+    match tp {
+        .Wild => true,
+        .Lit(lit) => lit_eq(lit, val),
+        .NoneT => {
+            let v0 = val.clone()
+            match v0 {
+                .NoneV => true,
+                _ => false,
+            }
+        },
+        .SomeT(inner) => {
+            let v0 = val.clone()
+            match v0 {
+                .Some(v) => is_match(v, inner),
+                _ => false,
+            }
+        },
+        .OkT(inner) => {
+            let v0 = val.clone()
+            match v0 {
+                .Ok { value, .. } => is_match(value.clone(), inner),
+                _ => false,
+            }
+        },
+        .ErrT(inner) => {
+            let v0 = val.clone()
+            match v0 {
+                .Err { error, .. } => is_match(error.clone(), inner),
+                _ => false,
+            }
+        },
+        .OrT(items) => {
+            let i = 0u64
+            while i < items.len() {
+                if is_match(val.clone(), items[i].clone()) {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        },
+        .IdentT(name) => {
+            let v0 = val.clone()
+            match v0 {
+                .Fail { kind, .. } => kind == name,
+                .Enum { case, .. } => case == name,
+                _ => false,
+            }
+        },
+        .CtorT { name, args } => {
+            let v0 = val.clone()
+            match v0 {
+                .Fail { kind, message } => {
+                    if kind != name {
+                        return false
+                    }
+                    if args.len() == 1u64 {
+                        return is_match(Value.Text(message), args[0u64].clone())
+                    }
+                    args.len() == 0u64
+                }
+                .Enum { case, fields, .. } => {
+                    if case != name {
+                        return false
+                    }
+                    if args.len() != fields.len() {
+                        return false
+                    }
+                    let i = 0u64
+                    while i < args.len() {
+                        match enum_field(fields.clone(), "${i}") {
+                            .Some(v) => {
+                                if !is_match(v, args[i].clone()) {
+                                    return false
+                                }
+                            }
+                            .None => return false,
+                        }
+                        i = i + 1u64
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+}
