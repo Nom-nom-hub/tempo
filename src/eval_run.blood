@@ -337,6 +337,535 @@ pub fn eval_all_arm(ev: Ev, e: Expr, env: Env) -> Evaluated needs { std.tasks.Ta
     }
 }
 
+// ---------------------------------------------------------------------------
+// M2: arm dependency analysis (data-flow references between sibling arms)
+// ---------------------------------------------------------------------------
+
+pub fn ev_name_in(xs: Vec<str>, name: str) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn ev_add_ref(mut out: Vec<str>, name: str) {
+    if !ev_name_in(out.clone(), name.clone()) {
+        out.push(name.clone())
+    }
+}
+
+pub fn ev_union_refs(mut out: Vec<str>, more: Vec<str>) {
+    let i = 0u64
+    while i < more.len() {
+        ev_add_ref(mut out, more[i].clone())
+        i = i + 1u64
+    }
+}
+
+pub fn ev_pattern_binds_in(mut out: Vec<str>, pat: Pattern) {
+    match pat {
+        .Wild { .. } => {}
+        .Ident { name, .. } => ev_add_ref(mut out, name),
+        .Lit { .. } => {}
+        .NoneP { .. } => {}
+        .SomeP { inner, .. } => ev_pattern_binds_in(mut out, inner),
+        .OkP { inner, .. } => ev_pattern_binds_in(mut out, inner),
+        .ErrP { inner, .. } => ev_pattern_binds_in(mut out, inner),
+        .Ctor { args, fields, .. } => {
+            let i = 0u64
+            while i < args.len() {
+                ev_pattern_binds_in(mut out, args[i].clone())
+                i = i + 1u64
+            }
+            let j = 0u64
+            while j < fields.len() {
+                ev_pattern_binds_in(mut out, fields[j].1.clone())
+                j = j + 1u64
+            }
+        }
+        .RecordP { fields, .. } => {
+            let j = 0u64
+            while j < fields.len() {
+                ev_pattern_binds_in(mut out, fields[j].1.clone())
+                j = j + 1u64
+            }
+        }
+    }
+}
+
+pub fn ev_bind_pattern(bound: Vec<str>, pat: Pattern) -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    ev_pattern_binds_in(mut names, pat)
+    let out = bound.clone()
+    ev_union_refs(mut out, names)
+    out
+}
+
+pub fn ev_refs_place(place: Place, bound: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match place {
+        .Name { name, .. } => {
+            if !ev_name_in(bound, name.clone()) {
+                ev_add_ref(mut out, name)
+            }
+        }
+        .Field { base, .. } => {
+            ev_union_refs(mut out, ev_refs_place(base, bound))
+        }
+        .Index { base, index, .. } => {
+            ev_union_refs(mut out, ev_refs_place(base, bound.clone()))
+            ev_union_refs(mut out, ev_refs_expr(index, bound))
+        }
+    }
+    out
+}
+
+pub fn ev_refs_expr(e: Expr, bound: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match e {
+        .UnitLit { .. } => {}
+        .BoolLit { .. } => {}
+        .IntLit { .. } => {}
+        .FloatLit { .. } => {}
+        .DurLit { .. } => {}
+        .TextLit { .. } => {}
+        .NoneLit { .. } => {}
+        .Ident { name, .. } => {
+            if !ev_name_in(bound.clone(), name.clone()) {
+                ev_add_ref(mut out, name)
+            }
+        }
+        .Interp { parts, .. } => {
+            let i = 0u64
+            while i < parts.len() {
+                ev_union_refs(mut out, ev_refs_expr(parts[i].clone(), bound.clone()))
+                i = i + 1u64
+            }
+        }
+        .ListLit { items, .. } => {
+            let i = 0u64
+            while i < items.len() {
+                ev_union_refs(mut out, ev_refs_expr(items[i].clone(), bound.clone()))
+                i = i + 1u64
+            }
+        }
+        .RecordLit { fields, .. } => {
+            let i = 0u64
+            while i < fields.len() {
+                ev_union_refs(mut out, ev_refs_expr(fields[i].1.clone(), bound.clone()))
+                i = i + 1u64
+            }
+        }
+        .Unary { expr, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(expr, bound))
+        }
+        .Binary { left, right, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(left, bound.clone()))
+            ev_union_refs(mut out, ev_refs_expr(right, bound))
+        }
+        .Fallback { left, right, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(left, bound.clone()))
+            ev_union_refs(mut out, ev_refs_expr(right, bound))
+        }
+        .Is { value, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(value, bound))
+        }
+        .Try { expr, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(expr, bound))
+        }
+        .Call { callee, args, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(callee, bound.clone()))
+            let i = 0u64
+            while i < args.len() {
+                ev_union_refs(mut out, ev_refs_expr(args[i].value.clone(), bound.clone()))
+                i = i + 1u64
+            }
+        }
+        .Field { base, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(base, bound))
+        }
+        .Index { base, index, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(base, bound.clone()))
+            ev_union_refs(mut out, ev_refs_expr(index, bound))
+        }
+        .If { cond, yes, no, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(cond, bound.clone()))
+            ev_union_refs(mut out, ev_refs_stmts(yes, bound.clone()))
+            match no {
+                .Some(br) => match br {
+                    .Block(stmts) => ev_union_refs(mut out, ev_refs_stmts(stmts, bound.clone())),
+                    .If(nested) => ev_union_refs(mut out, ev_refs_expr(nested, bound.clone())),
+                },
+                .None => {}
+            }
+        }
+        .When { subject, arms, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(subject, bound.clone()))
+            let i = 0u64
+            while i < arms.len() {
+                let a = arms[i].clone()
+                let ab = ev_bind_pattern(bound.clone(), a.pat.clone())
+                match a.guard.clone() {
+                    .Some(g) => ev_union_refs(mut out, ev_refs_expr(g, ab.clone())),
+                    .None => {}
+                }
+                ev_union_refs(mut out, ev_refs_expr(a.body.clone(), ab.clone()))
+                i = i + 1u64
+            }
+        }
+        .Parallel { limit, arms, .. } => {
+            match limit {
+                .Some(le) => ev_union_refs(mut out, ev_refs_expr(le, bound.clone())),
+                .None => {}
+            }
+            let arm_names: Vec<str> = Vec.new()
+            let k = 0u64
+            while k < arms.len() {
+                arm_names.push(arms[k].0.clone())
+                k = k + 1u64
+            }
+            let inner_bound = bound.clone()
+            ev_union_refs(mut inner_bound, arm_names)
+            let i = 0u64
+            while i < arms.len() {
+                ev_union_refs(mut out, ev_refs_expr(arms[i].1.clone(), inner_bound.clone()))
+                i = i + 1u64
+            }
+        }
+        .All { arms, .. } => {
+            let arm_names: Vec<str> = Vec.new()
+            let k = 0u64
+            while k < arms.len() {
+                arm_names.push(arms[k].0.clone())
+                k = k + 1u64
+            }
+            let inner_bound = bound.clone()
+            ev_union_refs(mut inner_bound, arm_names)
+            let i = 0u64
+            while i < arms.len() {
+                ev_union_refs(mut out, ev_refs_expr(arms[i].1.clone(), inner_bound.clone()))
+                i = i + 1u64
+            }
+        }
+        .Race { arms, .. } => {
+            let i = 0u64
+            while i < arms.len() {
+                ev_union_refs(mut out, ev_refs_expr(arms[i].1.clone(), bound.clone()))
+                i = i + 1u64
+            }
+        }
+        .Sequence { body, .. } => {
+            ev_union_refs(mut out, ev_refs_stmts(body, bound))
+        }
+        .Timeout { dur, body, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(dur, bound.clone()))
+            ev_union_refs(mut out, ev_refs_stmts(body, bound))
+        }
+        .Verified { body, .. } => {
+            ev_union_refs(mut out, ev_refs_stmts(body, bound))
+        }
+        .Spawn { expr, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(expr, bound))
+        }
+        .Cancel { expr, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(expr, bound))
+        }
+        .Await { expr, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(expr, bound))
+        }
+        .With { layer, body, .. } => {
+            ev_union_refs(mut out, ev_refs_expr(layer, bound.clone()))
+            ev_union_refs(mut out, ev_refs_stmts(body, bound))
+        }
+        .Block { body, .. } => {
+            ev_union_refs(mut out, ev_refs_stmts(body, bound))
+        }
+    }
+    out
+}
+
+pub fn ev_refs_stmts(stmts: Vec<Stmt>, bound: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = bound.clone()
+    let i = 0u64
+    while i < stmts.len() {
+        let st = stmts[i].clone()
+        match st {
+            .Let { pat, value, .. } => {
+                ev_union_refs(mut out, ev_refs_expr(value, cur.clone()))
+                cur = ev_bind_pattern(cur.clone(), pat)
+            }
+            .Assign { target, value, .. } => {
+                ev_union_refs(mut out, ev_refs_place(target, cur.clone()))
+                ev_union_refs(mut out, ev_refs_expr(value, cur.clone()))
+            }
+            .Return { value, .. } => match value {
+                .Some(e) => ev_union_refs(mut out, ev_refs_expr(e, cur.clone())),
+                .None => {}
+            },
+            .Raise { value, .. } => {
+                ev_union_refs(mut out, ev_refs_expr(value, cur.clone()))
+            }
+            .Verify { cond, otherwise, .. } => {
+                ev_union_refs(mut out, ev_refs_expr(cond, cur.clone()))
+                match otherwise {
+                    .NoneE => {}
+                    .RaiseE { value } => ev_union_refs(mut out, ev_refs_expr(value, cur.clone())),
+                    .BlockE { body } => ev_union_refs(mut out, ev_refs_stmts(body, cur.clone())),
+                }
+            }
+            .For { pat, iter, body, .. } => {
+                ev_union_refs(mut out, ev_refs_expr(iter, cur.clone()))
+                let b2 = ev_bind_pattern(cur.clone(), pat)
+                ev_union_refs(mut out, ev_refs_stmts(body, b2))
+            }
+            .While { cond, body, .. } => {
+                ev_union_refs(mut out, ev_refs_expr(cond, cur.clone()))
+                ev_union_refs(mut out, ev_refs_stmts(body, cur.clone()))
+            }
+            .Break { .. } => {}
+            .Continue { .. } => {}
+            .ExprStmt { expr, .. } => {
+                ev_union_refs(mut out, ev_refs_expr(expr, cur.clone()))
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Dependencies of arm `i`: indices of sibling arms whose names it mentions.
+pub fn ev_arm_deps(arms: Vec<(str, Expr)>, i: u64) -> Vec<u64> {
+    let refs = ev_refs_expr(arms[i].1.clone(), Vec.new())
+    let deps: Vec<u64> = Vec.new()
+    let j = 0u64
+    while j < arms.len() {
+        if ev_name_in(refs.clone(), arms[j].0.clone()) {
+            deps.push(j)
+        }
+        j = j + 1u64
+    }
+    deps
+}
+
+pub fn ev_all_arm_deps(arms: Vec<(str, Expr)>) -> Vec<Vec<u64>> {
+    let deps: Vec<Vec<u64>> = Vec.new()
+    let i = 0u64
+    while i < arms.len() {
+        deps.push(ev_arm_deps(arms.clone(), i))
+        i = i + 1u64
+    }
+    deps
+}
+
+pub fn ev_any_deps(deps: Vec<Vec<u64>>) -> bool {
+    let i = 0u64
+    while i < deps.len() {
+        if deps[i].len() > 0u64 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Topological order, declaration order for ties; None when a cycle exists.
+pub fn ev_topo_order(n: u64, deps: Vec<Vec<u64>>) -> Option<Vec<u64>> {
+    let order: Vec<u64> = Vec.new()
+    let done: Vec<bool> = Vec.new()
+    let i = 0u64
+    while i < n {
+        done.push(false)
+        i = i + 1u64
+    }
+    let progress = true
+    while order.len() < n && progress {
+        progress = false
+        let a = 0u64
+        while a < n {
+            if !done[a] {
+                let ready = true
+                let d = 0u64
+                while d < deps[a].len() {
+                    let di = deps[a][d]
+                    if !done[di] {
+                        ready = false
+                    }
+                    d = d + 1u64
+                }
+                if ready {
+                    order.push(a)
+                    done[a] = true
+                    progress = true
+                }
+            }
+            a = a + 1u64
+        }
+    }
+    if order.len() < n {
+        Option.None
+    } else {
+        Option.Some(order)
+    }
+}
+
+/// Parallel with dependencies: deterministic sequential topological order.
+pub fn ev_eval_parallel_dep(ev: Ev, arms: Vec<(str, Expr)>, env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    let n = arms.len()
+    let deps = ev_all_arm_deps(arms.clone())
+    let order = match ev_topo_order(n, deps.clone()) {
+        .Some(o) => o,
+        .None => fail throw_fail("Internal", "parallel dependency cycle", line, col),
+    }
+    let placeholder = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
+    let results: Vec<Evaluated> = Vec.new()
+    let i = 0u64
+    while i < n {
+        results.push(placeholder.clone())
+        i = i + 1u64
+    }
+    let oi = 0u64
+    while oi < order.len() {
+        let idx = order[oi]
+        let failed = false
+        let failure: Value = Value.Unit
+        let d = 0u64
+        while d < deps[idx].len() {
+            let di = deps[idx][d]
+            let dv = results[di].val.clone()
+            match dv.clone() {
+                .Err { .. } => {
+                    if !failed {
+                        failed = true
+                        failure = dv.clone()
+                    }
+                }
+                _ => {}
+            }
+            d = d + 1u64
+        }
+        if failed {
+            results[idx] = Evaluated { val: failure.clone(), out: Vec.new(), steps: 1u64, flow: .None }
+        } else {
+            let arm_env = Env { vars: env.vars.clone() }
+            let d2 = 0u64
+            while d2 < deps[idx].len() {
+                let di = deps[idx][d2]
+                let dv = results[di].val.clone()
+                match dv.clone() {
+                    .Ok { value, .. } => env_push(mut arm_env, arms[di].0.clone(), value),
+                    other => env_push(mut arm_env, arms[di].0.clone(), other),
+                }
+                d2 = d2 + 1u64
+            }
+            results[idx] = eval_par_arm(ev.clone(), arms[idx].1.clone(), arm_env.clone())
+        }
+        oi = oi + 1u64
+    }
+    let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
+    let fields: Vec<(str, Value)> = Vec.new()
+    let f = 0u64
+    while f < n {
+        merge_out(mut acc, results[f].out.clone())
+        acc.steps = acc.steps + results[f].steps
+        fields.push((arms[f].0.clone(), results[f].val.clone()))
+        f = f + 1u64
+    }
+    acc.val = Value.Rec { ty: "", fields: fields }
+    acc
+}
+
+/// `all` with dependencies: deterministic sequential topological order.
+pub fn ev_eval_all_dep(ev: Ev, arms: Vec<(str, Expr)>, env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    let n = arms.len()
+    let deps = ev_all_arm_deps(arms.clone())
+    let order = match ev_topo_order(n, deps.clone()) {
+        .Some(o) => o,
+        .None => fail throw_fail("Internal", "parallel dependency cycle", line, col),
+    }
+    let placeholder = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
+    let results: Vec<Evaluated> = Vec.new()
+    let i = 0u64
+    while i < n {
+        results.push(placeholder.clone())
+        i = i + 1u64
+    }
+    let oi = 0u64
+    while oi < order.len() {
+        let idx = order[oi]
+        let failed = false
+        let failure: Value = Value.Unit
+        let d = 0u64
+        while d < deps[idx].len() {
+            let di = deps[idx][d]
+            let dv = results[di].val.clone()
+            match dv.clone() {
+                .Err { error, .. } => {
+                    if !failed {
+                        failed = true
+                        failure = error.clone()
+                    }
+                }
+                _ => {}
+            }
+            d = d + 1u64
+        }
+        if failed {
+            results[idx] = Evaluated { val: Value.Err { error: failure.clone(), report: Value.Unit }, out: Vec.new(), steps: 1u64, flow: .None }
+        } else {
+            let arm_env = Env { vars: env.vars.clone() }
+            let d2 = 0u64
+            while d2 < deps[idx].len() {
+                let di = deps[idx][d2]
+                let dv = results[di].val.clone()
+                match dv.clone() {
+                    .Ok { value, .. } => env_push(mut arm_env, arms[di].0.clone(), value),
+                    other => env_push(mut arm_env, arms[di].0.clone(), other),
+                }
+                d2 = d2 + 1u64
+            }
+            results[idx] = eval_all_arm(ev.clone(), arms[idx].1.clone(), arm_env.clone())
+        }
+        oi = oi + 1u64
+    }
+    let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
+    let fields: Vec<(str, Value)> = Vec.new()
+    let failed = false
+    let failure: Value = Value.Unit
+    let i = 0u64
+    while i < n {
+        let rv = results[i].val.clone()
+        match rv {
+            .Ok { value, .. } => {
+                fields.push((arms[i].0.clone(), value))
+            }
+            .Err { error, .. } => {
+                if !failed {
+                    failed = true
+                    failure = error
+                }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    if failed {
+        fail Throw { value: failure, line: line, col: col, out: Vec.new() }
+    }
+    let i = 0u64
+    while i < n {
+        merge_out(mut acc, results[i].out.clone())
+        acc.steps = acc.steps + results[i].steps
+        i = i + 1u64
+    }
+    acc.val = Value.Rec { ty: "", fields: fields }
+    acc
+}
+
 pub fn eval_parallel(ev: Ev, limit: Option<Expr>, arms: Vec<(str, Expr)>, mut env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
     let n = arms.len()
     let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
@@ -369,6 +898,9 @@ pub fn eval_parallel(ev: Ev, limit: Option<Expr>, arms: Vec<(str, Expr)>, mut en
         acc.val = Value.Rec { ty: "", fields: empty }
         return acc
     }
+    if ev_any_deps(ev_all_arm_deps(arms.clone())) {
+        return ev_eval_parallel_dep(ev, arms, env, line, col)?
+    }
     let w0 = if lim < n { lim } else { n }
     let workers = if w0 > 64u64 { 64u64 } else { w0 }
     let results: Vec<Evaluated> = std.tasks.for_n_bounded<Evaluated>(n, workers, |i: u64| -> Evaluated {
@@ -393,6 +925,9 @@ pub fn eval_all(ev: Ev, arms: Vec<(str, Expr)>, mut env: Env, line: u64, col: u6
         let empty: Vec<(str, Value)> = Vec.new()
         acc.val = Value.Rec { ty: "", fields: empty }
         return acc
+    }
+    if ev_any_deps(ev_all_arm_deps(arms.clone())) {
+        return ev_eval_all_dep(ev, arms, env, line, col)?
     }
     let workers = if n > 64u64 { 64u64 } else { n }
     let results: Vec<Evaluated> = std.tasks.for_n_bounded<Evaluated>(n, workers, |i: u64| -> Evaluated {
@@ -652,6 +1187,26 @@ pub struct TestOutcome {
     pub ok: bool
     pub error: str
     pub steps: u64
+    pub stubbed: Vec<str>
+}
+
+/// Capability stubs a test runs with: for `test tool_name "..."` the tool's
+/// declared `uses` row is the stub capability set; other tests get none.
+pub fn test_stub_caps(program: Program, t: TestDecl) -> Vec<str> {
+    match t.target.clone() {
+        .Some(tn) => {
+            let i = 0u64
+            while i < program.fns.len() {
+                let d = program.fns[i].clone()
+                if d.kind == "tool" && d.name == tn {
+                    return d.uses.clone()
+                }
+                i = i + 1u64
+            }
+            Vec.new()
+        },
+        .None => Vec::new(),
+    }
 }
 
 pub struct TestReport {
@@ -698,15 +1253,16 @@ pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks } {
             tenv.vars.push(ev.consts[c].clone())
             c = c + 1u64
         }
+        let stubs = test_stub_caps(program.clone(), td.clone())
         let tr: Result<Evaluated, Throw> = try eval_block(mut tenv, ev.clone(), td.body.clone())
         match tr {
             .Ok(te) => {
                 passed = passed + 1u64
-                outcomes.push(TestOutcome { name: td.name.clone(), target: target, ok: true, error: "", steps: te.steps })
+                outcomes.push(TestOutcome { name: td.name.clone(), target: target, ok: true, error: "", steps: te.steps, stubbed: stubs })
             },
             .Err(er) => {
                 failed = failed + 1u64
-                outcomes.push(TestOutcome { name: td.name.clone(), target: target, ok: false, error: fail_text(er.value), steps: 1u64 })
+                outcomes.push(TestOutcome { name: td.name.clone(), target: target, ok: false, error: fail_text(er.value), steps: 1u64, stubbed: stubs })
             }
         }
         t = t + 1u64
