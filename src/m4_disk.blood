@@ -1,0 +1,983 @@
+namespace tempo
+
+// ---------------------------------------------------------------------------
+// M4 disk registry, persistent tool workers, invocation pipeline and CLI
+// ---------------------------------------------------------------------------
+
+pub fn m4_env(key: str) -> str needs { std.sys.Host } {
+    let vars = std.sys.Env.vars()
+    let i = 0u64
+    let out = "".clone()
+    while i < vars.len() {
+        let kv = vars[i].clone()
+        if kv.0 == key {
+            out = kv.1.clone()
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn m4_registry_file() -> str needs { std.sys.Host } {
+    let d = m4_registry_path(m4_env("TEMPO_REGISTRY_DIR".clone()), m4_env("HOME".clone()))
+    join_path(d, "registry-v1.txt".clone())
+}
+
+pub fn m4_reg_load(path: str) -> M4Registry needs { std.sys.Host } {
+    let rr: Option<str> = try std.sys.Fs.read_text(path)
+    match rr {
+        .None => m4_reg_empty(),
+        .Some(text) => match m4_reg_decode(text) {
+            .Ok(r) => r,
+            .Err(_) => m4_reg_empty(),
+        },
+    }
+}
+
+pub fn m4_reg_save(path: str, reg: M4Registry) -> Result<(), str> needs { std.sys.Host } {
+    let parent = ""
+    let i = path.len()
+    let slash = false
+    let at = 0u64
+    while i > 0u64 && !slash {
+        i = i - 1u64
+        if path.byte(i) == 47u8 {
+            slash = true
+            at = i
+        }
+    }
+    if slash && at > 0u64 {
+        parent = path[0u64..at].clone()
+        let mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(parent.clone())? }
+        let _ = mk
+    }
+    let wr: Result<(), std.sys.IoError> = try { std.sys.write_text(path.clone(), m4_reg_encode(reg.clone()))? }
+    match wr {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            let s = ""
+            e.show(mut s)
+            .Err("cannot write registry: ${s}".clone())
+        },
+    }
+}
+
+fn m4_read_opt(path: str) -> Option<str> needs { std.sys.Host } {
+    let r: Option<str> = try std.sys.Fs.read_text(path)
+    r
+}
+
+fn m4_write_io(path: str, text: str) -> bool needs { std.sys.Host } {
+    let r: Result<(), std.sys.IoError> = try { std.sys.write_text(path.clone(), text.clone())? }
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn m4_program_for(source: str) -> Result<Program, CliOut> needs { std.sys.Host } {
+    if source.ends_with(".tempo") {
+        let src = match m4_read_opt(source.clone()) {
+            .Some(s) => s,
+            .None => return .Err(CliOut { code: 2u8, out: "", err: "tempo: cannot read '${source}'\n" }),
+        }
+        match parse(src) {
+            .Err(e) => .Err(CliOut { code: 2u8, out: "", err: diag_line(source.clone(), e) }),
+            .Ok(p) => match check(p) {
+                .Err(e) => .Err(CliOut { code: 2u8, out: "", err: diag_line(source.clone(), e) }),
+                .Ok(cp) => .Ok(cp),
+            },
+        }
+    } else {
+        match read_pkg_dir(source.clone(), true) {
+            .Err(co) => .Err(co),
+            .Ok(pf) => match pcmd_load_program(pf) {
+                .Err(e) => .Err(pcmd_diag(e.code.clone(), e)),
+                .Ok(p) => .Ok(p),
+            },
+        }
+    }
+}
+
+// Find a tool declaration by stored function name, or by plain name suffix.
+pub fn m4_find_tool_decl(program: Program, func_name: str) -> Option<FnDecl> {
+    let i = 0u64
+    while i < program.fns.len() {
+        let d = program.fns[i].clone()
+        if d.kind == "tool" {
+            if d.name == func_name || d.name.ends_with("__${func_name}".clone()) {
+                return .Some(d)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn m4_find_tool_plain(program: Program, plain: str) -> Option<FnDecl> {
+    let i = 0u64
+    while i < program.fns.len() {
+        let d = program.fns[i].clone()
+        if d.kind == "tool" && d.name == plain {
+            return .Some(d)
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < program.fns.len() {
+        let d = program.fns[i].clone()
+        if d.kind == "tool" && d.name.ends_with("__${plain}".clone()) {
+            return .Some(d)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn m4_plain_tool_name(name: str) -> str {
+    let sep = std.text.find(name.clone(), "__".clone()) ?? 999999u64
+    if sep < name.len() {
+        return name[sep + 2u64..name.len()].clone()
+    }
+    name.clone()
+}
+
+pub fn cmd_m4_tool_register(source: str) -> CliOut needs { std.sys.Host } {
+    let program = match m4_program_for(source.clone()) {
+        .Err(co) => return co,
+        .Ok(p) => p,
+    }
+    let reg_path = m4_registry_file()
+    let reg0 = m4_reg_load(reg_path.clone())
+    let reg = reg0.clone()
+    let out = "${source}:".clone()
+    let i = 0u64
+    while i < program.fns.len() {
+        let d = program.fns[i].clone()
+        if d.kind == "tool" {
+            let pair_r: Result<(str, str), Raised> = try reg_decl_schemas(program.clone(), d.clone())
+            let pair = match pair_r {
+                .Ok(x) => x,
+                .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line(source.clone(), e) },
+            }
+            let fp_r: Result<str, Raised> = try reg_decl_fingerprint(program.clone(), d.clone())
+            let fp = match fp_r {
+                .Ok(x) => x,
+                .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line(source.clone(), e) },
+            }
+            let plain = m4_plain_tool_name(d.name.clone())
+            let tests = reg_tool_tests(program.clone(), d.name.clone())
+            let rec = ToolRec {
+                name: plain.clone(),
+                version: d.version.clone(),
+                purpose: d.purpose.clone(),
+                uses: d.uses.clone(),
+                raises: tool_raises_label(d.clone()),
+                input_schema: pair.0,
+                output_schema: pair.1,
+                fingerprint: fp.clone(),
+                tests: tests,
+                state: "candidate".clone(),
+                source_path: source.clone(),
+                func_name: d.name.clone(),
+            }
+            let next = match m4_reg_register(reg.clone(), rec.clone()) {
+                .Ok(r) => r,
+                .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line("tempo-registry".clone(), e) },
+            }
+            reg.tools = next.tools.clone()
+            reg.active = next.active.clone()
+            out = "${out} registered ${plain}@${d.version} ${fp}"
+        }
+        i = i + 1u64
+    }
+    match m4_reg_save(reg_path, reg) {
+        .Err(e) => CliOut { code: 2u8, out: "", err: "tempo: ${e}\n" },
+        .Ok(_) => CliOut { code: 0u8, out: "${out}\n", err: "" },
+    }
+}
+
+pub fn cmd_m4_tool_list(query: str) -> CliOut needs { std.sys.Host } {
+    let path = m4_registry_file()
+    let reg = m4_reg_load(path.clone())
+    let hits = m4_reg_find(reg.clone(), query.clone())
+    let out = ""
+    let i = 0u64
+    while i < hits.len() {
+        let t = hits[i].clone()
+        out = "${out}${t.name}\t${t.version}\t${t.state}\t${t.fingerprint}\t${t.purpose}\n"
+        i = i + 1u64
+    }
+    CliOut { code: 0u8, out: out, err: "" }
+}
+
+pub fn cmd_m4_tool_show(name: str, version: str) -> CliOut needs { std.sys.Host } {
+    let reg = m4_reg_load(m4_registry_file())
+    match m4_reg_inspect(reg, name.clone(), version.clone()) {
+        .Ok(t) => CliOut { code: 0u8, out: "${m4_card_json(t, true)}\n", err: "" },
+        .Err(e) => CliOut { code: 2u8, out: "", err: diag_line("tempo-registry".clone(), e) },
+    }
+}
+
+pub fn cmd_m4_tool_activate(name: str, version: str) -> CliOut needs { std.sys.Host } {
+    let path = m4_registry_file()
+    let reg = m4_reg_load(path.clone())
+    match m4_reg_activate(reg, name.clone(), version.clone()) {
+        .Err(e) => CliOut { code: 2u8, out: "", err: diag_line("tempo-registry".clone(), e) },
+        .Ok(next) => match m4_reg_save(path, next) {
+            .Err(e) => CliOut { code: 2u8, out: "", err: "tempo: ${e}\n" },
+            .Ok(_) => CliOut { code: 0u8, out: "active ${name}@${version}\n", err: "" },
+        },
+    }
+}
+
+pub fn cmd_m4_tool_schema_registry(name: str) -> CliOut needs { std.sys.Host } {
+    let reg = m4_reg_load(m4_registry_file())
+    match m4_reg_inspect(reg, name.clone(), "".clone()) {
+        .Ok(t) => {
+            let s = "{\n  \"name\": ${tool_json_str(t.name)},\n  \"version\": ${tool_json_str(t.version)},\n  \"input\": ${t.input_schema},\n  \"output\": ${t.output_schema}\n}\n"
+            CliOut { code: 0u8, out: s, err: "" }
+        },
+        .Err(e) => CliOut { code: 2u8, out: "", err: diag_line("tempo-registry".clone(), e) },
+    }
+}
+
+pub fn cmd_m4_tool_test(source: str) -> CliOut needs { std.sys.Host, std.tasks.Tasks, HostOps } {
+    let program = match m4_program_for(source.clone()) {
+        .Err(co) => return co,
+        .Ok(p) => p,
+    }
+    let rep = run_tests(program)
+    let out = ""
+    let failed = 0u64
+    let total = 0u64
+    let i = 0u64
+    while i < rep.outcomes.len() {
+        let oc = rep.outcomes[i].clone()
+        if oc.target != "" {
+            total = total + 1u64
+            if oc.ok {
+                out = "${out}ok   tool ${oc.name}\n"
+            } else {
+                failed = failed + 1u64
+                out = "${out}FAIL tool ${oc.name}\n     ${oc.error}\n"
+            }
+        }
+        i = i + 1u64
+    }
+    if rep.error != "" {
+        return CliOut { code: 2u8, out: out, err: "tempo: ${rep.error}\n" }
+    }
+    out = "${out}${total - failed} passed, ${failed} failed, ${total} total tool tests\n"
+    CliOut { code: if failed > 0u64 { 1u8 } else { 0u8 }, out: out, err: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent worker per tool version (file queue + long-lived tempo process)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_m4_worker(path: str, dir: str, tool: str) -> CliOut needs { std.sys.Host, std.tasks.Tasks, HostOps } {
+    let gtxt = m4_env("TEMPO_M4_GRANTS".clone())
+    let grants: Vec<str> = Vec.new()
+    if gtxt != "" {
+        let parts = gtxt.split(";;")
+        let i = 0u64
+        while i < parts.len() {
+            if parts[i] != "" {
+                grants.push(parts[i].clone())
+            }
+            i = i + 1u64
+        }
+    }
+    let fs_root = m4_env("TEMPO_M4_FS_ROOT".clone())
+    let mut_prog: Result<Program, CliOut> = m4_program_for(path.clone())
+    if path.ends_with(".tempo") {
+        // Single-file owners are checked with the grants in the worker env.
+        let src = m4_read_opt(path.clone()) ?? "".clone()
+        match parse(src) {
+            .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line(path, e) },
+            .Ok(p) => match check_with(p, CheckOpts { grants: grants.clone(), enforce_grants: false }) {
+                .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line(path, e) },
+                .Ok(cp) => { mut_prog = .Ok(cp) },
+            },
+        }
+    }
+    let program = match mut_prog {
+        .Ok(p) => p,
+        .Err(co) => return co,
+    }
+    let d = match m4_find_tool_decl(program.clone(), tool.clone()) {
+        .Some(x) => x,
+        .None => match m4_find_tool_plain(program.clone(), tool.clone()) {
+            .Some(x) => x,
+            .None => return CliOut { code: 2u8, out: "", err: "tempo worker: unknown tool '${tool}'\n" },
+        },
+    }
+    let gate = m4_env("TEMPO_WORKER_GATE".clone())
+    if gate != "" && gate != "active" {
+        m4_write_io(join_path(dir.clone(), "ready".clone()), "gated\n".clone())
+    } else {
+        m4_write_io(join_path(dir.clone(), "ready".clone()), "ready\n".clone())
+    }
+    let env0 = std.sys.Env.vars()
+    let stop_path = join_path(dir.clone(), "stop".clone())
+    let req_path = join_path(dir.clone(), "req".clone())
+    let running = true
+    while running {
+        let ex_r: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(stop_path.clone())? }
+        let has_stop = match ex_r {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        if has_stop {
+            running = false
+            continue
+        }
+        let req_opt = m4_read_opt(req_path.clone())
+        match req_opt {
+            .Some(req) => {
+                let _rem: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(req_path.clone())? }
+                let nl = std.text.find(req.clone(), "\n".clone()) ?? 0u64
+                let id = if nl > 0u64 { req[0u64..nl].clone() } else { "0".clone() }
+                let input = if nl + 1u64 <= req.len() { req[nl + 1u64..req.len()].clone() } else { "{}".clone() }
+                let resp = m4_worker_eval(program.clone(), d.clone(), tool.clone(), input, grants.clone(), fs_root.clone(), path.clone(), gate.clone())
+                m4_write_io(join_path(dir.clone(), "resp.${id}".clone()), resp.clone())
+            },
+            .None => {},
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    CliOut { code: 0u8, out: "", err: "" }
+}
+
+fn m4_worker_eval(program: Program, d: FnDecl, tool: str, input: str, grants: Vec<str>, fs_root: str, path: str, gate: str) -> str needs { std.sys.Env, std.tasks.Tasks, HostOps } {
+    if gate != "" && gate != "active" {
+        return "{\"ok\":false,\"kind\":\"Denied\",\"message\":\"state-gated: ${gate}\"}".clone()
+    }
+    let args = match m4_parse_input(program.clone(), d.clone(), input) {
+        .Ok(a) => a,
+        .Err(e) => return "{\"ok\":false,\"kind\":\"InvalidInput\",\"message\":${tool_json_str(e)}}".clone(),
+    }
+    let names: Vec<Option<str>> = Vec.new()
+    let vals: Vec<Value> = Vec.new()
+    let i = 0u64
+    while i < args.len() {
+        names.push(.Some(args[i].0.clone()))
+        vals.push(args[i].1.clone())
+        i = i + 1u64
+    }
+    let env = std.sys.Env.vars()
+    let h0 = host_real_env(PathOs.Linux, fs_root.clone(), path.clone(), 0u64, env)
+    let h = h0.clone()
+    h.env.push(("TEMPO_INPROC_TOOLS".clone(), "1".clone()))
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), host: h.clone() }
+    let e = eval_tool(ev, d.clone(), names, vals, d.line, d.col)
+    let _ = tool
+    match e.val.clone() {
+        .Ok { value, .. } => {
+            let j = m4_value_json(value)
+            "{\"ok\":true,\"value\":${j}}".clone()
+        },
+        .Err { error, .. } => {
+            let kind = match error.clone() {
+                .Fail { kind, .. } => {
+                    if kind == "Unverified" {
+                        "PostconditionFailed".clone()
+                    } else {
+                        kind.clone()
+                    }
+                },
+                _ => "Failure".clone(),
+            }
+            let msg = fail_text(error)
+            "{\"ok\":false,\"kind\":${tool_json_str(kind)},\"message\":${tool_json_str(msg)}}".clone()
+        },
+        other => "{\"ok\":false,\"kind\":\"Failure\",\"message\":${tool_json_str(show(other))}}".clone(),
+    }
+}
+
+fn m4_worker_key(rec: ToolRec) -> str {
+    let canon = "${rec.source_path}|${rec.func_name}|${rec.version}|${rec.fingerprint}"
+    reg_fnv1a_hex(canon)
+}
+
+pub fn m4_worker_dir_for(rec: ToolRec) -> str {
+    m4_worker_dir(rec.clone())
+}
+
+fn m4_worker_dir(rec: ToolRec) -> str {
+    "/tmp/tempo-m4-workers/${m4_worker_key(rec.clone())}".clone()
+}
+
+fn m4_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(path)? }
+    match r {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+fn m4_pid_alive(pid: u64) -> bool needs { std.sys.Host } {
+    if worker_pid_gone(pid) {
+        return false
+    }
+    let stat = m4_read_opt("/proc/${pid}/stat".clone()) ?? ""
+    if stat != "" {
+        let idx = std.text.find(stat.clone(), ") ".clone()) ?? 0u64
+        let at = idx + 2u64
+        if idx > 0u64 && at < stat.len() && stat[at..at + 1u64] == "Z" {
+            return false
+        }
+    }
+    true
+}
+
+fn m4_worker_pid(dir: str) -> u64 needs { std.sys.Host } {
+    match m4_read_opt(join_path(dir.clone(), "pid".clone())) {
+        .Some(p) => m4_parse_i64(p) ?? 0i64,
+        .None => 0i64,
+    }.to_u64()
+}
+
+fn m4_kill_pid(pid: u64) needs { std.sys.Host } {
+    let pid_s = "${pid}"
+    let script = "for c in $$(ps -o pid= --ppid ${pid_s} 2>/dev/null); do kill -9 -$$c 2>/dev/null; kill -9 $$c 2>/dev/null; done; kill -9 -${pid_s} 2>/dev/null; kill -9 ${pid_s} 2>/dev/null; exit 0"
+    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, script.clone())
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    match r {
+        .Ok(ch) => {
+            let _w: Result<Option<std.sys.Exit>, std.sys.IoError> = try { ch.wait_within(2000000000u64)? }
+            let _out: std.sys.Output = ch.close() ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 }
+        },
+        .Err(_) => {},
+    }
+}
+
+pub fn m4_worker_cleanup(dir: str) needs { std.sys.Host } {
+    let pid = m4_worker_pid(dir.clone())
+    if pid > 0u64 && m4_pid_alive(pid) {
+        m4_kill_pid(pid)
+    }
+    let names: Vec<str> = ["req".clone(), "resp".clone(), "pid".clone(), "ready".clone(), "stop".clone()]
+    let i = 0u64
+    while i < names.len() {
+        let _r: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(join_path(dir.clone(), names[i].clone()))? }
+        i = i + 1u64
+    }
+}
+
+fn m4_worker_bin() -> str needs { std.sys.Host } {
+    let b = m4_env("TEMPO_BIN".clone())
+    if b != "" {
+        return b
+    }
+    if m4_file_exists("/tmp/tempo-bin".clone()) {
+        return "/tmp/tempo-bin".clone()
+    }
+    let sp: Result<str, std.sys.IoError> = try { std.sys.Process.self_path()? }
+    match sp {
+        .Ok(p) => p.clone(),
+        .Err(_) => "".clone(),
+    }
+}
+
+fn m4_worker_start(dir: str, rec: ToolRec) -> bool needs { std.sys.Host } {
+    let bin = m4_worker_bin()
+    if bin == "" {
+        return false
+    }
+    let mk: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir.clone())? }
+    let _ = mk
+    let cmd: std.sys.Command = std.sys.command(bin.clone())
+    std.sys.arg(mut cmd, "m4-worker".clone())
+    std.sys.arg(mut cmd, rec.source_path.clone())
+    std.sys.arg(mut cmd, dir.clone())
+    std.sys.arg(mut cmd, rec.func_name.clone())
+    let gstr = ""
+    let gi = 0u64
+    while gi < rec.uses.len() {
+        if gi > 0u64 {
+            gstr = "${gstr};;"
+        }
+        gstr = "${gstr}${rec.uses[gi]}"
+        gi = gi + 1u64
+    }
+    let path_env = m4_env("PATH".clone())
+    let home_env = m4_env("HOME".clone())
+    let fs_root = m4_env("TEMPO_M4_FS_ROOT".clone())
+    let gate = m4_env("TEMPO_WORKER_GATE".clone())
+    let g = if gate == "" { "active".clone() } else { gate.clone() }
+    let env: Vec<str> = ["TEMPO_M4_GRANTS=${gstr}".clone(), "TEMPO_M4_FS_ROOT=${fs_root}".clone(), "TEMPO_WORKER_GATE=${g}".clone(), "PATH=${path_env}".clone(), "HOME=${home_env}".clone()]
+    cmd.env = .Some(env.clone())
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    match r {
+        .Ok(child) => {
+            let pid = child.pid().to_u64()
+            match std.sys.IoChild.detach(move child) {
+                std.Result.Ok { .. } => {},
+                std.Result.Err { error: std.sys.IoDetachError { child: ch2, .. } } => {
+                    std.sys.IoChild.abort(move ch2)
+                    return false
+                },
+            }
+            let _ = m4_write_io(join_path(dir.clone(), "pid".clone()), "${pid}".clone())
+            let ready = join_path(dir.clone(), "ready".clone())
+            let spins = 0u64
+            let ok = false
+            while spins < 1000u64 {
+                if m4_file_exists(ready.clone()) {
+                    ok = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+                spins = spins + 1u64
+            }
+            ok
+        },
+        .Err(_) => false,
+    }
+}
+
+fn m4_worker_ensure(rec: ToolRec) -> bool needs { std.sys.Host } {
+    let dir = m4_worker_dir(rec.clone())
+    let pid = m4_worker_pid(dir.clone())
+    if pid > 0u64 && m4_pid_alive(pid) && m4_file_exists(join_path(dir.clone(), "ready".clone())) {
+        return true
+    }
+    m4_worker_cleanup(dir.clone())
+    m4_worker_start(dir, rec)
+}
+
+// Send one JSON call to the persistent worker for this tool version. Returns
+// the response JSON text, or an error kind ("Crash" or "Timeout").
+pub fn m4_worker_request(rec: ToolRec, input_json: str, timeout_ns: u64) -> Result<str, str> needs { std.sys.Host } {
+    let dir = m4_worker_dir(rec.clone())
+    if !m4_worker_ensure(rec.clone()) {
+        return .Err("Crash".clone())
+    }
+    let pid = m4_worker_pid(dir.clone())
+    let now = std.sys.Clock.now().to_i64()
+    let id = "${now}"
+    let req = "${id}\n${input_json}"
+    if !m4_write_io(join_path(dir.clone(), "req".clone()), req.clone()) {
+        return .Err("Crash".clone())
+    }
+    let resp_path = join_path(dir.clone(), "resp.${id}".clone())
+    let start = std.sys.Clock.now()
+    let done = false
+    let reply = "".clone()
+    let failure = "".clone()
+    while !done {
+        if m4_file_exists(resp_path.clone()) {
+            match m4_read_opt(resp_path.clone()) {
+                .Some(r) => {
+                    reply = r.clone()
+                    let _rm: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(resp_path.clone())? }
+                    done = true
+                },
+                .None => {},
+            }
+        }
+        if !done {
+            if !m4_pid_alive(pid) {
+                failure = "Crash".clone()
+                done = true
+            } else if std.sys.Clock.now() - start > timeout_ns {
+                failure = "Timeout".clone()
+                done = true
+            } else {
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+        }
+    }
+    if failure != "" {
+        m4_worker_cleanup(dir)
+        return .Err(failure)
+    }
+    .Ok(reply)
+}
+
+pub struct M4CallResult {
+    pub ok: bool
+    pub kind: str
+    pub message: str
+    pub value_json: str
+}
+
+fn m4_pipeline_fail(kind: str, message: str) -> M4CallResult {
+    M4CallResult { ok: false, kind: kind.clone(), message: message.clone(), value_json: "" }
+}
+
+// Full invocation pipeline: resolve (caller did), input schema validation,
+// capability grant check, worker execution (precondition/body/postcondition),
+// output schema validation, postcondition result.
+pub fn m4_pipeline_call(program: Program, rec: ToolRec, input_json: str, caller_grants: Vec<str>, timeout_ns: u64) -> M4CallResult needs { std.sys.Host } {
+    let d = match m4_find_tool_decl(program.clone(), rec.func_name.clone()) {
+        .Some(x) => x,
+        .None => return m4_pipeline_fail("Internal".clone(), "tool declaration '${rec.func_name}' not found in ${rec.source_path}".clone()),
+    }
+    match m4_parse_input(program.clone(), d.clone(), input_json.clone()) {
+        .Ok(_) => {},
+        .Err(e) => return m4_pipeline_fail("InvalidInput".clone(), e),
+    }
+    match m4_tool_grants(caller_grants.clone(), rec.uses.clone()) {
+        .Ok(_) => {},
+        .Err(e) => return m4_pipeline_fail("Denied".clone(), e),
+    }
+    let reply = match m4_worker_request(rec.clone(), input_json, timeout_ns) {
+        .Ok(r) => r,
+        .Err(k) => {
+            if k == "Timeout" {
+                return m4_pipeline_fail("Timeout".clone(), "tool '${rec.name}@${rec.version}' timed out".clone())
+            }
+            return m4_pipeline_fail("Crash".clone(), "tool worker for '${rec.name}@${rec.version}' crashed".clone())
+        },
+    }
+    let jv = match m4_json_parse(reply.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return m4_pipeline_fail("Crash".clone(), "worker protocol error: ${e}".clone()),
+    }
+    let ok = match m4_jget(jv.clone(), "ok".clone()) {
+        .Some(v) => m4_jbool_of(v) ?? false,
+        .None => false,
+    }
+    if !ok {
+        let kind = match m4_jget(jv.clone(), "kind".clone()) {
+            .Some(v) => m4_jstr_of(v) ?? "Failure".clone(),
+            .None => "Failure".clone(),
+        }
+        let msg = match m4_jget(jv, "message".clone()) {
+            .Some(v) => m4_jstr_of(v) ?? "".clone(),
+            .None => "".clone(),
+        }
+        let mapped = if kind == "Unverified" { "PostconditionFailed".clone() } else { kind.clone() }
+        return m4_pipeline_fail(mapped, msg)
+    }
+    let value_json = match m4_jget(jv, "value".clone()) {
+        .Some(v) => m4_jdump(v, 0u64),
+        .None => "null".clone(),
+    }
+    match m4_validate_output(program, d.clone(), value_json.clone()) {
+        .Ok(_) => M4CallResult { ok: true, kind: "".clone(), message: "".clone(), value_json: value_json },
+        .Err(e) => m4_pipeline_fail("InvalidOutput".clone(), e),
+    }
+}
+
+pub fn m4_code_for_kind(kind: str) -> str {
+    m4_kind_code(kind.clone())
+}
+
+fn m4_kind_code(kind: str) -> str {
+    if kind == "InvalidInput" {
+        "E_INPUT".clone()
+    } else if kind == "Denied" {
+        "E_CAP".clone()
+    } else if kind == "PreconditionFailed" {
+        "E_PRE".clone()
+    } else if kind == "PostconditionFailed" {
+        "E_POST".clone()
+    } else if kind == "InvalidOutput" {
+        "E_OUTPUT".clone()
+    } else if kind == "Timeout" {
+        "E_TIMEOUT".clone()
+    } else if kind == "Crash" {
+        "E_CRASH".clone()
+    } else {
+        "E_TOOL".clone()
+    }
+}
+
+fn m4_timeout_ns() -> u64 needs { std.sys.Host } {
+    let s = m4_env("TEMPO_TOOL_TIMEOUT_MS".clone())
+    if s == "" {
+        return 10000000000u64
+    }
+    let ms = m4_parse_i64(s) ?? 10000i64
+    if ms <= 0i64 {
+        return 1000000000u64
+    }
+    (ms * 1000000i64).to_u64()
+}
+
+pub fn m4_caller_grants(default_uses: Vec<str>) -> Vec<str> needs { std.sys.Host } {
+    let has = false
+    let vars = std.sys.Env.vars()
+    let i = 0u64
+    let g = "".clone()
+    while i < vars.len() {
+        let kv = vars[i].clone()
+        if kv.0 == "TEMPO_CALLER_GRANTS" {
+            has = true
+            g = kv.1.clone()
+        }
+        i = i + 1u64
+    }
+    if !has {
+        return default_uses.clone()
+    }
+    let out: Vec<str> = Vec.new()
+    if g != "" {
+        let parts = g.split(";;")
+        let k = 0u64
+        while k < parts.len() {
+            if parts[k] != "" {
+                out.push(parts[k].clone())
+            }
+            k = k + 1u64
+        }
+    }
+    out
+}
+
+pub fn cmd_m4_tool_call(name: str, input: str) -> CliOut needs { std.sys.Host } {
+    let reg = m4_reg_load(m4_registry_file())
+    let rec = match m4_reg_inspect(reg, name.clone(), "".clone()) {
+        .Ok(t) => t,
+        .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line("tempo-registry".clone(), e) },
+    }
+    let program = match m4_program_for(rec.source_path.clone()) {
+        .Err(co) => return co,
+        .Ok(p) => p,
+    }
+    let grants = m4_caller_grants(rec.uses.clone())
+    let r = m4_pipeline_call(program, rec.clone(), input.clone(), grants, m4_timeout_ns())
+    if r.ok {
+        CliOut { code: 0u8, out: "${r.value_json}\n", err: "" }
+    } else {
+        CliOut { code: 3u8, out: "", err: "error[${m4_kind_code(r.kind.clone())}]: ${r.message}\n" }
+    }
+}
+
+// Strict pipeline call from an already loaded in-memory program and grants.
+// Used by MCP and benchmarks.
+pub fn m4_pipeline_call_native(program: Program, rec: ToolRec, input_json: str, grants: Vec<str>, timeout_ns: u64) -> M4CallResult needs { std.sys.Host } {
+    m4_pipeline_call(program, rec, input_json, grants, timeout_ns)
+}
+
+
+fn m4_stdin_all() -> str needs { std.sys.Host } {
+    let buf = std.bytes.Bytes.new()
+    let fin = false
+    while !fin {
+        let r: Result<u64, std.sys.IoError> = try { std.sys.Stdio.read_in(mut buf)? }
+        match r {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fin = true
+                }
+            },
+            .Err(_) => {
+                fin = true
+            },
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(buf)
+}
+
+fn m4_mcp_call_result(ok: bool, text: str) -> JVal {
+    let content: Vec<JVal> = Vec.new()
+    let item: Vec<(str, JVal)> = Vec.new()
+    item.push(("type".clone(), JVal.JStr("text".clone())))
+    item.push(("text".clone(), JVal.JStr(text.clone())))
+    content.push(JVal.JObj(item))
+    let fields: Vec<(str, JVal)> = Vec.new()
+    fields.push(("content".clone(), JVal.JArr(content)))
+    fields.push(("isError".clone(), JVal.JBool(!ok)))
+    JVal.JObj(fields)
+}
+
+pub fn cmd_m4_serve_mcp() -> CliOut needs { std.sys.Host, std.tasks.Tasks, HostOps } {
+    let input = m4_stdin_all()
+    let lines = input.split("\n")
+    let out = ""
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone().trim()
+        if line != "" {
+            let jv = match m4_json_parse(line.clone()) {
+                .Ok(v) => v,
+                .Err(e) => JVal.JObj(Vec.new()),
+            }
+            let id = match m4_jget(jv.clone(), "id".clone()) {
+                .Some(v) => v,
+                .None => JVal.JNull,
+            }
+            let method = match m4_jget(jv.clone(), "method".clone()) {
+                .Some(v) => m4_jstr_of(v) ?? "".clone(),
+                .None => "".clone(),
+            }
+            let params = match m4_jget(jv.clone(), "params".clone()) {
+                .Some(v) => v,
+                .None => JVal.JObj(Vec.new()),
+            }
+            if method == "initialize" {
+                let version = match m4_jget(params.clone(), "protocolVersion".clone()) {
+                    .Some(v) => m4_jstr_of(v) ?? "2025-06-18".clone(),
+                    .None => "2025-06-18".clone(),
+                }
+                let caps: Vec<(str, JVal)> = Vec.new()
+                caps.push(("tools".clone(), JVal.JObj(Vec.new())))
+                let info: Vec<(str, JVal)> = Vec.new()
+                info.push(("name".clone(), JVal.JStr("tempo".clone())))
+                info.push(("version".clone(), JVal.JStr("0.1.0".clone())))
+                let res: Vec<(str, JVal)> = Vec.new()
+                res.push(("protocolVersion".clone(), JVal.JStr(version)))
+                res.push(("capabilities".clone(), JVal.JObj(caps)))
+                res.push(("serverInfo".clone(), JVal.JObj(info)))
+                out = "${out}${m4_mcp_result(id, JVal.JObj(res))}\n"
+            } else if method == "notifications/initialized" {
+                // notification: no response
+            } else if method == "ping" {
+                out = "${out}${m4_mcp_result(id, JVal.JObj(Vec.new()))}\n"
+            } else if method == "tools/list" {
+                let reg = m4_reg_load(m4_registry_file())
+                out = "${out}${m4_mcp_result(id, m4_mcp_tools_result(reg))}\n"
+            } else if method == "tools/call" {
+                let name = match m4_jget(params.clone(), "name".clone()) {
+                    .Some(v) => m4_jstr_of(v) ?? "".clone(),
+                    .None => "".clone(),
+                }
+                let args = match m4_jget(params, "arguments".clone()) {
+                    .Some(v) => v,
+                    .None => JVal.JObj(Vec.new()),
+                }
+                let reg = m4_reg_load(m4_registry_file())
+                match m4_reg_inspect(reg, name.clone(), "".clone()) {
+                    .Err(e) => {
+                        out = "${out}${m4_mcp_result(id, m4_mcp_call_result(false, "E_TOOL: ${e.message}".clone()))}\n"
+                    },
+                    .Ok(rec) => match m4_program_for(rec.source_path.clone()) {
+                        .Err(co) => {
+                            out = "${out}${m4_mcp_result(id, m4_mcp_call_result(false, co.err.clone()))}\n"
+                        },
+                        .Ok(program) => {
+                            let r = m4_pipeline_call(program, rec.clone(), m4_jdump(args, 0u64), rec.uses.clone(), m4_timeout_ns())
+                            if r.ok {
+                                out = "${out}${m4_mcp_result(id, m4_mcp_call_result(true, r.value_json.clone()))}\n"
+                            } else {
+                                out = "${out}${m4_mcp_result(id, m4_mcp_call_result(false, "${m4_kind_code(r.kind.clone())}: ${r.message}".clone()))}\n"
+                            }
+                        },
+                    },
+                }
+            } else {
+                out = "${out}${m4_mcp_error(id, -32601i64, "method not found: ${method}".clone())}\n"
+            }
+        }
+        i = i + 1u64
+    }
+    std.sys.Stdio.write_out(out.clone()) ?? ()
+    CliOut { code: 0u8, out: "", err: "" }
+}
+
+pub fn cmd_m4_tool_bench() -> CliOut needs { std.sys.Host, std.tasks.Tasks, HostOps } {
+    let src = "tool add1(x: int) -> int\n    version 1.0.0\n    purpose \"Add one.\"\n{\n    x + 1\n}\n"
+    let path = "/tmp/tempo-m4-bench.tempo".clone()
+    let _ = m4_write_io(path.clone(), src.clone())
+    let program = match m4_program_for(path.clone()) {
+        .Err(co) => return co,
+        .Ok(p) => p,
+    }
+    let d = match m4_find_tool_plain(program.clone(), "add1".clone()) {
+        .Some(x) => x,
+        .None => return CliOut { code: 2u8, out: "", err: "bench tool missing\n" },
+    }
+    let pair_r: Result<(str, str), Raised> = try reg_decl_schemas(program.clone(), d.clone())
+    let pair = match pair_r {
+        .Ok(x) => x,
+        .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line(path.clone(), e) },
+    }
+    let fp_r: Result<str, Raised> = try reg_decl_fingerprint(program.clone(), d.clone())
+    let fp = match fp_r {
+        .Ok(x) => x,
+        .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line(path.clone(), e) },
+    }
+    let rec = ToolRec { name: "add1".clone(), version: "1.0.0".clone(), purpose: "Add one.".clone(), uses: Vec.new(), raises: "Failure".clone(), input_schema: pair.0, output_schema: pair.1, fingerprint: fp, tests: Vec.new(), state: "active".clone(), source_path: path.clone(), func_name: d.name.clone() }
+    let reg0 = m4_reg_empty()
+    let reg = match m4_reg_register(reg0, rec.clone()) {
+        .Ok(r) => r,
+        .Err(_) => reg0.clone(),
+    }
+    // 1. Registry lookup: inspect active entry.
+    let iters = 20000u64
+    let r0 = std.sys.Clock.now()
+    let i = 0u64
+    let sink = 0u64
+    while i < iters {
+        match m4_reg_inspect(reg.clone(), "add1".clone(), "".clone()) {
+            .Ok(t) => { sink = sink + t.fingerprint.len() },
+            .Err(_) => {},
+        }
+        i = i + 1u64
+    }
+    let r1 = std.sys.Clock.now()
+    let lookup_ns = (r1 - r0) / iters
+    // 2. Schema validation: parse input JSON and validate against params.
+    let siters = 5000u64
+    let s0 = std.sys.Clock.now()
+    let j = 0u64
+    while j < siters {
+        match m4_parse_input(program.clone(), d.clone(), "{\"x\": 41}".clone()) {
+            .Ok(a) => { sink = sink + a.len() },
+            .Err(_) => {},
+        }
+        j = j + 1u64
+    }
+    let s1 = std.sys.Clock.now()
+    let schema_ns = (s1 - s0) / siters
+    // 3. Pure in-process tool call through eval_tool with TEMPO_INPROC_TOOLS=1.
+    let hiters = 1000u64
+    let h = host_sim_new(PathOs.Linux)
+    h.env.push(("TEMPO_INPROC_TOOLS".clone(), "1".clone()))
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: Vec.new(), uses: Vec.new(), mems: program.mems.clone(), host: h.clone() }
+    let names: Vec<Option<str>> = [.Some("x".clone())]
+    let t0 = std.sys.Clock.now()
+    let k = 0u64
+    while k < hiters {
+        let e = eval_tool(ev.clone(), d.clone(), names.clone(), [Value.Int(41i64)].clone(), d.line, d.col)
+        match e.val {
+            .Ok { value, .. } => match value { .Int(n) => { sink = sink + n.to_u64() }, _ => {} },
+            _ => {},
+        }
+        k = k + 1u64
+    }
+    let t1 = std.sys.Clock.now()
+    let inproc_ns = (t1 - t0) / hiters
+    // 4. Persistent worker: warm one worker, then 100 calls; fresh worker: 5 calls.
+    let warm = m4_worker_request(rec.clone(), "{\"x\": 1}".clone(), 10000000000u64)
+    let _ = warm
+    let piters = 100u64
+    let p0 = std.sys.Clock.now()
+    let p = 0u64
+    while p < piters {
+        match m4_worker_request(rec.clone(), "{\"x\": 41}".clone(), 10000000000u64) {
+            .Ok(rep) => { sink = sink + rep.len() },
+            .Err(_) => {},
+        }
+        p = p + 1u64
+    }
+    let p1 = std.sys.Clock.now()
+    let worker_persist_ns = (p1 - p0) / piters
+    let fiters = 5u64
+    let fsum = 0u64
+    let f = 0u64
+    while f < fiters {
+        m4_worker_cleanup(m4_worker_dir(rec.clone()))
+        let f0 = std.sys.Clock.now()
+        match m4_worker_request(rec.clone(), "{\"x\": 41}".clone(), 10000000000u64) {
+            .Ok(rep) => { sink = sink + rep.len() },
+            .Err(_) => {},
+        }
+        let f1 = std.sys.Clock.now()
+        fsum = fsum + (f1 - f0)
+        f = f + 1u64
+    }
+    let worker_fresh_ns = fsum / fiters
+    m4_worker_cleanup(m4_worker_dir(rec.clone()))
+    let _ = sink
+    let res = "tool bench (Linux native, ns/call)\nregistry_lookup_ns=${lookup_ns}\nschema_validation_ns=${schema_ns}\ninproc_tool_call_ns=${inproc_ns}\nworker_persistent_call_ns=${worker_persist_ns}\nworker_fresh_call_ns=${worker_fresh_ns}\nworker_reuse_ratio_x100=${if worker_persist_ns > 0u64 { (worker_fresh_ns * 100u64) / worker_persist_ns } else { 0u64 }}\n"
+    let _ = m4_write_io("/tmp/m4_bench_result.txt".clone(), res.clone())
+    CliOut { code: 0u8, out: res.clone(), err: "" }
+}

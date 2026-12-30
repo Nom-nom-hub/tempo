@@ -1,0 +1,8 @@
+Package {
+    name: "toolpkg"
+    version: "0.1.0"
+    entry: "src/shout.tempo"
+    dependencies: []
+    enabled_tools: ["shout"]
+    grants: ["clock.now"]
+}

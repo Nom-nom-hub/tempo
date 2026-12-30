@@ -32,10 +32,15 @@ fn owner_of(component: text) -> maybe<Owner>
 fn refresh_owner(component: text, owner: Owner) -> Outcome<Owner, Failure>
     uses memory.read("team.owners"), memory.write("team.owners")
 {
-    team_owners.put(owner, ttl: 7d)?
-    let found = team_owners.get(component)
-    verify found is some(_) else raise Unverified("owner missing after put")
-    found
+    verified {
+        team_owners.put(owner, ttl: 7d)?
+        let found = team_owners.get(component)
+        verify found is some(_) else raise Unverified("owner missing after put")
+        when found {
+            some(owner) => owner,
+            none => { raise Unverified("owner missing after put") },
+        }
+    }
 }
 
 # Query by field (equality) with a limit; returns a list, never raises on "no rows".

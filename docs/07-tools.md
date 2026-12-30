@@ -249,3 +249,84 @@ prints. It is generated from the declaration; it cannot drift from the code.
   authority row (plus package grants), and `tempo test` prints `[stubs: ...]`
   on tool-test lines. `with net.stub(...)` layers are still rejected with
   `E_UNSUPPORTED`.
+
+
+## 7.8 M4 implementation notes (2026-12-30)
+
+- **Registry file and model.** `src/m4.blood` is the pure model; `src/m4_disk.blood`
+  reads/writes `$TEMPO_REGISTRY_DIR/registry-v1.txt` (default
+  `$HOME/.tempo/registry/registry-v1.txt`). Each `tool` line stores escaped
+  name, version, purpose, `|`-joined uses, raises, input schema, output schema,
+  fingerprint, `|`-joined test names, state, source path, and function name;
+  an `active` line stores the active version per tool. Two tools with the same
+  name and version but different fingerprints are refused with `E_TOOL`
+  ("conflicting fingerprints"); the same fingerprint re-registers idempotently.
+  New versions of an existing name start `candidate`; the first version is
+  `active`; `tempo tool activate <name> <version>` changes the active pointer.
+- **Tool records and cards.** `ToolRec` (name, version, purpose, uses, raises,
+  input_schema, output_schema, fingerprint, tests, state, source_path,
+  func_name) is the card source. `m4_card_json` prints name, version,
+  description, state, fingerprint, capabilities, tests, source, input_schema,
+  output_schema; `tempo tool list` prints one tab-separated summary line per
+  version; `tempo tool show <name> [version]` prints the card. `tempo tool
+  schema <name>` prints `{name, version, input, output}` from the registry;
+  `tempo tool schema <path> <tool>` keeps the M2 manifest-level form.
+  `tempo tool test [path]` runs the declared `test <tool>` blocks through
+  `run_tests` and prints `N passed, M failed, T total tool tests` (default path
+  is the current directory); `tempo tool bench` measures the benchmark numbers
+  in `docs/13-roadmap.md`.
+- **Invocation pipeline.** `m4_pipeline_call(program, rec, input_json,
+  caller_grants, timeout_ns)` runs in this order:
+  1. parse input JSON and validate it against the tool's parameter schema
+     (`InvalidInput` -> `E_INPUT`), including defaults, unknown fields, missing
+     required fields, records, lists, maybe, maps, enums;
+  2. check caller grants cover `rec.uses` (`Denied` -> `E_CAP`);
+  3. ensure/reuse the persistent worker for the tool version and send the
+     call: worker validates input again, runs `eval_tool` (requires -> body ->
+     ensures), replies JSON `{ok,value}` or `{ok:false,kind,message}`; missing
+     reply with dead/zombie worker -> `Crash` (`E_CRASH`), deadline ->
+     `Timeout` (`E_TIMEOUT`), `PreconditionFailed` -> `E_PRE`, `Unverified` ->
+     `PostconditionFailed` -> `E_POST`;
+  4. validate worker output JSON against the tool's return type
+     (`InvalidOutput` -> `E_OUTPUT`).
+  `tempo tool call` prints the JSON value and exits 0; pipeline failures print
+  `error[E_*]` on stderr and exit 3; usage/check errors exit 2. Caller grants
+  default to the tool's own `uses`; set `TEMPO_CALLER_GRANTS` (`;;`-separated)
+  to override (an empty value grants nothing). `TEMPO_TOOL_TIMEOUT_MS` sets
+  the deadline (default 10000 ms) and `TEMPO_BIN` selects the executable used
+  to spawn workers.
+- **Persistent workers.** `src/m4_disk.blood` spawns `tempo m4-worker <source>
+  <dir> <func>` detached per tool version, keyed by source+func+version+
+  fingerprint under `/tmp/tempo-m4-workers/<hash>/`. The parent writes `req`
+  (`<id>\n<json>`), polls for `resp.<id>` every 1 ms, and the worker loop polls
+  for `req` every 1 ms. The worker writes `pid`, `ready`; cleanup kills the pid
+  tree and removes `req`, `resp`, `pid`, `ready`, `stop`. A worker that exits is
+  detected via `kill(pid, 0)` and `/proc/<pid>/stat` Z state; cleanup runs and
+  the next call starts a replacement. Timeout sends the kill tree and returns
+  E_TIMEOUT.
+- **Cross-project reuse and grants.** Package manifests carry `enabled_tools`
+  and `grants`. `pcmd_load_program` checks that each enabled tool resolves to a
+  declaration in the package/dependencies (`E_TOOL`) and that the package
+  `grants` row covers every `uses` entry of that tool (`E_CAP`) before the
+  program runs; tool declarations are also checked against grants. A caller
+  can call only enabled tools; the tool's own `uses` still gate its body at
+  runtime. `github:owner/repo@tag` dependencies are fetched with `git clone -q
+  --depth 1 --branch <tag>` into `.tempo/pkg-cache/<dep>/<tag>` and listed in
+  `tempo.lock` with their files excluding `.tempo`.
+- **MCP.** `tempo serve --mcp` reads all stdin lines, then answers JSON-RPC 2.0
+  requests in order and writes one JSON line per request: `initialize` returns
+  protocolVersion `2025-06-18` plus `tools` capability; `notifications/
+  initialized` has no reply; `ping` returns `{}`; `tools/list` returns active
+  registry tools with `name`, `description`, `x-version`, `x-fingerprint`, and
+  `inputSchema`; `tools/call` runs `m4_pipeline_call` with caller grants defaulting
+  to the tool's uses and returns MCP `content: [{type:"text",text:...}]` and
+  `isError` on failure. Unknown methods return JSON-RPC error `-32601`.
+  Limitations: answers are buffered until stdin EOF (not interactive streaming),
+  and only these methods are implemented/tested.
+- **MCP and tool tests.** `src/m4_tests.blood` covers JSON parse/dump, schema
+  input/output validation, registry versions/fingerprints/conflicts/activation,
+  encode/decode, cards, grants, MCP builders, and diagnostic mapping;
+  `src/m4_real_tests.blood` covers real worker reuse/crash replacement and all
+  pipeline failures (including a side-effect file proving precondition failure
+  happens before the body), MCP over stdio, cross-project package enable/deny,
+  table memory config, and `tool bench`.

@@ -1,0 +1,10 @@
+Package {
+    name: "tooluser"
+    version: "0.1.0"
+    entry: "src/main.tempo"
+    dependencies: [
+        { name: "toolpkg", source: "path:../toolpkg", version: "0.1.0" },
+    ]
+    enabled_tools: ["shout"]
+    grants: ["clock.now"]
+}

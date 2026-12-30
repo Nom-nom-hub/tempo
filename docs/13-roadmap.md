@@ -220,9 +220,9 @@ end to end. A stage 1 proof already runs on Blood's VM engine (`proof/`).
 | Runtime spec | `docs/04-semantics.md`, `docs/11-runtime.md` | bytecode VM M3 |
 | Compiler | proof lexer/parser/evaluator (`proof/`) | M1 grammar, checker, evaluator (`src/`); M2 rows/generics/modules/packages/tools; bytecode M3 |
 | Parallel engine | proof `parallel`/`all`/`race`/`timeout`/`sequence` | full scheduler M3 |
-| Native tool system | spec `docs/07-tools.md`, sample `docs/samples/tool.tempo` | M2 (declared), M4 (registry/workers) |
+| Native tool system | spec `docs/07-tools.md`, sample `docs/samples/tool.tempo` | M2 (declared), M4 (registry/workers/MCP) done |
 | Agent primitives | spec `docs/08-agents.md`, sample `docs/samples/agent.tempo` | M5 |
-| Memory subsystem | spec `docs/09-memory.md`, sample `docs/samples/memory.tempo` | M3 (memory/file), M5 (table/session/migrations) |
+| Memory subsystem | spec `docs/09-memory.md`, sample `docs/samples/memory.tempo` | M3 (kv/file), M4 (table field queries + path/prefix config), M5 (session/migrations) |
 | Security model | `docs/10-security.md` | enforcement M3, hardening M7 |
 | Stdlib | spec `docs/11-runtime.md` §11.6 | M1 onward |
 | CLI | proof runner (test-based) | M1 `tempo run/check/test`; M2 `tool schema`, `pkg add/fetch/lock`; native binary per milestone |
@@ -305,6 +305,86 @@ M3 runtime pieces that run on the Blood VM engine and `blood check`:
   `net.*` only tested against local loopback; benchmark numbers Linux x86_64
   only (no Windows/macOS native run); no memory-per-task, fan-out, race-overhead
   or VM-vs-native throughput numbers; no Go/Tokio/Node/Python comparison runs.
+
+### M4 status (2026-12-30)
+
+M4 tool system and registry that runs on `blood check`, the Blood VM engine,
+and the native build:
+
+- **Registry on disk** (`src/m4.blood`, `src/m4_disk.blood`): file
+  `registry-v1.txt` under `$TEMPO_REGISTRY_DIR` (default
+  `$HOME/.tempo/registry/registry-v1.txt`) stores every version with purpose,
+  schemas, uses, raises, tests, state, source, func name, and 64-bit FNV-1a
+  fingerprint. `m4_reg_register` refuses same name+version with a different
+  fingerprint (`E_TOOL`); same fingerprint is idempotent. `activate` moves
+  the active pointer and flips states; `find`, `inspect`, `versions`, encode,
+  and decode are covered by VM unit tests.
+- **CLI** (`src/cli.blood`, `src/m4_disk.blood`): `tempo tool register|list|
+  show|activate|call|test|bench|schema`, `tempo serve --mcp`, hidden
+  `m4-worker`. `tool schema <name>` reads the registry; `tool schema <path>
+  <tool>` keeps the M2 file/package form. `tool bench` runs on native builds
+  and writes `/tmp/m4_bench_result.txt`.
+- **Pipeline**: parse/validate input JSON against params (`E_INPUT`), check
+  caller grants (`E_CAP`), send to persistent worker (requires -> body ->
+  ensures; `E_PRE`, `E_POST`, `E_CRASH`, `E_TIMEOUT`), validate output JSON
+  against the return type (`E_OUTPUT`). Input and grant failures return before
+  a worker starts; a precondition failure returns before body side effects
+  (native test checks the side-effect file does not exist).
+- **Persistent worker per tool version**: detached `tempo m4-worker` process
+  keyed by source+func+version+fingerprint under `/tmp/tempo-m4-workers/`,
+  file queue (`req`, `resp.<id>`, `pid`, `ready`, `stop`), poll 1 ms. Reused
+  across calls (native test asserts the same pid); crashed worker (detected
+  as gone or zombie via `/proc/<pid>/stat`) is cleaned and replaced on the
+  next call; timeout kills the tree and returns E_TIMEOUT.
+- **Tool cards**: `m4_card_json` includes name, version, description, state,
+  fingerprint, capabilities, tests, source, input_schema, output_schema;
+  `tempo tool show` prints the card and `tempo tool list` a summary line.
+- **Cross-project reuse**: package manifests gained `enabled_tools` +
+  `grants`; `pcmd_load_program` checks each enabled tool exists (`E_TOOL`) and
+  its `uses` are covered by grants (`E_CAP`) before running. The path from
+  `examples/tooluser` enables `examples/toolpkg`'s `shout`; native test
+  proves run/test/register/call and denial after removing grants. Dependencies
+  with `github:owner/repo@tag` clone with `git clone --depth 1 --branch` into
+  `.tempo/pkg-cache/<dep>/<tag>` (excluded from the lock file listing).
+- **MCP**: `tempo serve --mcp` handles `initialize`,
+  `notifications/initialized`, `ping`, `tools/list`, `tools/call` over
+  stdin/stdout JSON-RPC 2.0, listing active registry tools with name,
+  description, version, fingerprint, and `inputSchema`. It reads lines until
+  EOF then writes responses; interactive streaming is not implemented.
+- **Memory gaps fixed**: `kind table` supports field-keyed `get` (maybe<V>),
+  `put(value, ttl:)`, `put_if_absent`, `remove`, `find(field: value, limit:)`,
+  `list(limit:, after:)`, `count`, `keys`; values are stored as JSON and
+  decoded back to the declared record type in `src/memory_lang.blood`.
+  `TEMPO_MEMORY_DIR` sets the file backend directory and
+  `TEMPO_MEMORY_NS_PREFIX` prefixes stored namespaces (native test checks
+  `demo_team_owners.mem` appears under the configured dir). `docs/samples/
+  memory.tempo` checks and runs.
+- **Example packages**: `examples/toolpkg` (tool `shout`, own test, uses
+  `clock.now`, enabled+granted) and `examples/tooluser` (imports
+  `toolpkg.src.shout`, enabled_tools `shout`, grants `clock.now`, calls it
+  from a function and prints `M4!`). Tag `toolpkg-v1.0.0` on this branch allows
+  `github:Nom-nom-hub/tempo@toolpkg-v1.0.0` install.
+- **Tests**: `src/m4_tests.blood` (6 tests) and `src/m4_real_tests.blood`
+  (5 tests). Every new diagnostic code has a failure path: E_INPUT (invalid
+  input), E_CAP (missing grant, before worker), E_PRE (precondition with
+  side-effect check), E_POST (postcondition/Unverified), E_OUTPUT (invalid
+  output schema), E_CRASH (worker crash + replacement), E_TIMEOUT (deadline
+  kill), E_TOOL (registry fingerprint conflict and unknown version). Full VM:
+  142 executed, 142 passed, 14 native-only refused; full native: 99 executed,
+  99 passed, 57 VM-fiber refused; `-k "m4 real"` 5/5; `-k "m4 unit"` 6/6.
+- **Benchmarks** (`tempo tool bench`, commit `BENCH_COMMIT_PLACEHOLDER`,
+  Linux x86_64, AMD Ryzen 7 3800X, 2 vCPUs, Blood 0.0.26, tool `add1`,
+  ns/call): registry lookup 511; schema validation 1971; in-process tool call
+  4474; persistent worker call 8,122,681 (~8.1 ms); fresh worker call
+  14,937,164 (~14.9 ms); persistent is 1.83x faster than fresh (ratio
+  `worker_reuse_ratio_x100=183`). Three runs gave 6.8-8.3 ms persistent vs
+  12.4-14.9 ms fresh; host load shifts absolute numbers.
+- **Not done / not tested**: Windows and macOS native builds; interactive or
+  streaming MCP and MCP methods beyond the five above; MCP conformance beyond
+  the tested handshake/list/call; dependency fetch tested only with GitHub
+  tags/network; the tool worker queue polls files (not a socket); persistent
+  workers are detached and reaped only by cleanup/zombie check; no comparison
+  numbers against other runtimes.
 
 ## 13.3 Risks and mitigations
 

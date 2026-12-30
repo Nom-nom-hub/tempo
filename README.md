@@ -4,7 +4,7 @@ A scripting language engineered for AI agents: native primitives for parallel
 work, tools, agent coordination, persistent memory, verified results, and
 capability-scoped system access. Implemented in [Blood](https://github.com/anomalyco/blood).
 
-Status: **M3 runtime engine, scheduler, capabilities, workers (model), memory (model), and reports** on top of **M2 types, modules, packages, and tools as declarations**. The Blood
+Status: **M4 tool system and on-disk registry** on top of **M3 runtime engine, scheduler, capabilities, workers (model), memory (model), and reports**, **M2 types, modules, packages, and tools as declarations**, and **M1 grammar/checker/evaluator**. The Blood
 package in `src/` contains the M1 grammar/checker/evaluator plus the M2
 static checker, module linker, package manifest/lock, tool JSON Schema,
 declared-state registry, and the `tempo` CLI (`run`, `check`, `test`, `tool
@@ -221,11 +221,61 @@ run (`put`, `get`, `delete`/`remove`, `keys`/`query`), with TTL and policy check
 through the memory engine and capability engine; on native runs tool calls go to
 a real worker process (in-process only when `TEMPO_INPROC_TOOLS=1`), with the
 state gate and crash replacement; `spawn` cancel kills the task child's process
-group and its children. `src/m3_bench_tests.blood` is in the repo. Still open:
-table-kind field queries, persistent file config, comparisons with other
-runtimes, and non-Linux native runs. Benchmark numbers are Linux x86_64 only.
+group and its children. `src/m3_bench_tests.blood` is in the repo. Table-kind field queries and memory backend path/namespace configuration were
+completed in M4 (see above); still open: comparisons with other runtimes and
+non-Linux native runs. Benchmark numbers are Linux x86_64 only.
 See `docs/13-roadmap.md` M3 status and
 `docs/06-parallel.md` §6.12.
+
+## What M4 adds
+
+- **On-disk registry.** `tempo tool register <path>` stores tool versions in
+  `$TEMPO_REGISTRY_DIR/registry-v1.txt` (default `$HOME/.tempo/registry/`),
+  with name, version, purpose, schemas, capabilities, tests, source, and a
+  64-bit FNV-1a fingerprint. `tempo tool list [query]`, `tempo tool show
+  <name> [version]`, `tempo tool schema <name>`, `tempo tool test [path]`,
+  `tempo tool activate <name> <version>`, and `tempo tool call <name> <json>`
+  work from the command line. Re-registering the same name+version with a
+  different fingerprint fails with `E_TOOL`.
+- **Invocation pipeline.** Input JSON is validated against the tool schema
+  (`E_INPUT`), caller grants are checked (`E_CAP`), the tool runs in a
+  worker (`E_PRE`/`E_POST`/`E_CRASH`/`E_TIMEOUT`), and the output is validated
+  (`E_OUTPUT`). Invalid input and missing grants fail before a worker starts;
+  precondition failure happens before the body runs.
+- **Tool cards and workers.** Cards carry name, version, description, state,
+  fingerprint, capabilities, declared tests, source, input schema, and output
+  schema. Each tool version has a persistent worker process (file queue under
+  `/tmp/tempo-m4-workers/<key>/`) reused across calls; a crashed or timed-out
+  worker is killed and replaced on the next call.
+- **Cross-project reuse.** A package can enable a tool from a dependency with
+  `enabled_tools` and `grants`; missing grants fail with `E_CAP` before the
+  program runs. Dependencies can use `github:owner/repo@tag`, cloned into
+  `.tempo/pkg-cache/`. See `examples/toolpkg/` and `examples/tooluser/`.
+- **MCP.** `tempo serve --mcp` reads JSON-RPC 2.0 lines on stdin and answers
+  `initialize`, `notifications/initialized`, `ping`, `tools/list`, and
+  `tools/call` for active registry tools. It answers after stdin closes (it is
+  not yet streaming/interactive); only these methods are implemented.
+- **Memory gaps fixed.** `kind table` supports `get`, `put`, `remove`,
+  `put_if_absent`, `find(field: value, limit:)`, `list(limit:, after:)`,
+  `count`, and `keys` using the typed record key. The file backend path and
+  namespace prefix are configurable with `TEMPO_MEMORY_DIR` and
+  `TEMPO_MEMORY_NS_PREFIX`.
+- **Tests.** `src/m4_tests.blood` (6 VM/native unit tests: JSON, schema,
+  registry versions/fingerprints/conflicts/activation, cards/grants, MCP
+  builders, diagnostic codes) and `src/m4_real_tests.blood` (5 native tests:
+  worker reuse/crash replacement and pipeline failures, MCP over stdio,
+  cross-project tool package and denial, table memory config, tool bench).
+  Full runs: 142 VM executed + 14 native-only refused (142 passed, 0 failed);
+  99 native executed, 99 passed, 57 VM-fiber tests refused; `-k "m4 real"`
+  5/5 passed; `-k "m4 unit"` 6/6 passed both engines.
+
+Benchmarks (`tempo tool bench`, Linux x86_64, AMD Ryzen 7 3800X, 2 vCPUs,
+Blood 0.0.26, commit `BENCH_COMMIT_PLACEHOLDER`) on the `add1` tool, ns/call:
+registry lookup 511, schema validation 1971, in-process tool call 4474,
+persistent worker call 8,122,681 (~8.1 ms), fresh worker call 14,937,164
+(~14.9 ms), persistent/fresh ratio 1.83x faster. Numbers vary with host load.
+See `docs/13-roadmap.md` M4 status. Not tested: Windows/macOS native builds,
+interactive MCP, non-GitHub dependency hosts.
 
 ## What M1 covers
 

@@ -1,0 +1,1236 @@
+namespace tempo
+
+// ---------------------------------------------------------------------------
+// M4: tool system and on-disk registry
+//
+// Pure core: JSON parsing/printing, schema validation against tool
+// declarations, the versioned registry model with fingerprints and active
+// pointers, tool cards, invocation pipeline stage checks, and MCP replies.
+// The std.sys shell in cli.blood reads/writes the registry file and runs
+// workers through HostOps.
+// ---------------------------------------------------------------------------
+
+pub enum JVal {
+    JNull
+    JBool(bool)
+    JInt(i64)
+    JFloat(f64)
+    JStr(str)
+    JArr(Vec<JVal>)
+    JObj(Vec<(str, JVal)>)
+}
+
+pub struct JParse {
+    pub src: str
+    pub pos: u64
+    pub err: str
+}
+
+fn m4_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn m4_jskip(mut p: JParse) -> () {
+    let go = true
+    while go && p.pos < p.src.len() {
+        if m4_is_ws(p.src.byte(p.pos)) {
+            p.pos = p.pos + 1u64
+        } else {
+            go = false
+        }
+    }
+}
+
+fn m4_jhex(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i64()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 97u8).to_i64() + 10i64
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 65u8).to_i64() + 10i64
+    } else {
+        0i64
+    }
+}
+
+fn m4_jstring(mut p: JParse) -> Result<str, str> {
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != 34u8 {
+        return .Err("expected a string".clone())
+    }
+    p.pos = p.pos + 1u64
+    let out = ""
+    let done = false
+    while !done && p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == 34u8 {
+            p.pos = p.pos + 1u64
+            done = true
+        } else if b == 92u8 {
+            p.pos = p.pos + 1u64
+            if p.pos >= p.src.len() {
+                return .Err("unterminated escape".clone())
+            }
+            let e = p.src.byte(p.pos)
+            p.pos = p.pos + 1u64
+            if e == 110u8 {
+                out = "${out}\n"
+            } else if e == 116u8 {
+                out = "${out}\t"
+            } else if e == 114u8 {
+                out = "${out}\r"
+            } else if e == 34u8 {
+                out = "${out}\""
+            } else if e == 92u8 {
+                out = "${out}\\"
+            } else if e == 47u8 {
+                out = "${out}/"
+            } else if e == 117u8 && p.pos + 4u64 <= p.src.len() {
+                let c0 = m4_jhex(p.src.byte(p.pos))
+                let c1 = m4_jhex(p.src.byte(p.pos + 1u64))
+                let c2 = m4_jhex(p.src.byte(p.pos + 2u64))
+                let c3 = m4_jhex(p.src.byte(p.pos + 3u64))
+                p.pos = p.pos + 4u64
+                let cp = c0 * 4096i64 + c1 * 256i64 + c2 * 16i64 + c3
+                if cp < 128i64 {
+                    let one = "%08x".clone()
+                    let _ = one
+                    let bytes: Vec<u8> = Vec.new()
+                    bytes.push((cp + 0i64).to_u8())
+                    let wrapped = std.bytes.Bytes.from_vec(move bytes)
+                    out = "${out}${std.bytes.Bytes.into_str_lossy(wrapped)}"
+                }
+            } else {
+                out = "${out}${p.src[p.pos - 1u64..p.pos]}"
+            }
+        } else {
+            out = "${out}${p.src[p.pos..p.pos + 1u64]}"
+            p.pos = p.pos + 1u64
+        }
+    }
+    if !done {
+        return .Err("unterminated string".clone())
+    }
+    .Ok(out)
+}
+
+fn m4_jnumber(mut p: JParse) -> Result<JVal, str> {
+    let start = p.pos
+    if p.pos < p.src.len() && p.src.byte(p.pos) == 45u8 {
+        p.pos = p.pos + 1u64
+    }
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b >= 48u8 && b <= 57u8 {
+            p.pos = p.pos + 1u64
+        } else {
+            break
+        }
+    }
+    let isf = false
+    if p.pos < p.src.len() && p.src.byte(p.pos) == 46u8 {
+        isf = true
+        p.pos = p.pos + 1u64
+        while p.pos < p.src.len() {
+            let b = p.src.byte(p.pos)
+            if b >= 48u8 && b <= 57u8 {
+                p.pos = p.pos + 1u64
+            } else {
+                break
+            }
+        }
+    }
+    let text = p.src[start..p.pos].clone()
+    if text == "" || text == "-" {
+        return .Err("bad number".clone())
+    }
+    if isf {
+        let f = std.num.parse_f64(text) ?? 0.0
+        return .Ok(JVal.JFloat(f))
+    }
+    match m4_parse_i64(text.clone()) {
+        .Some(n) => .Ok(JVal.JInt(n)),
+        .None => .Err("bad integer '${text}'".clone()),
+    }
+}
+
+fn m4_jvalue(mut p: JParse) -> Result<JVal, str> {
+    m4_jskip(mut p)
+    if p.pos >= p.src.len() {
+        return .Err("unexpected end of JSON".clone())
+    }
+    let b = p.src.byte(p.pos)
+    if b == 34u8 {
+        match m4_jstring(mut p) {
+            .Ok(s) => return .Ok(JVal.JStr(s)),
+            .Err(e) => return .Err(e),
+        }
+    }
+    if b == 91u8 {
+        p.pos = p.pos + 1u64
+        let items: Vec<JVal> = Vec.new()
+        m4_jskip(mut p)
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 93u8 {
+            p.pos = p.pos + 1u64
+            return .Ok(JVal.JArr(items))
+        }
+        let go = true
+        while go {
+            match m4_jvalue(mut p) {
+                .Ok(v) => items.push(v),
+                .Err(e) => return .Err(e),
+            }
+            m4_jskip(mut p)
+            if p.pos >= p.src.len() {
+                return .Err("unterminated array".clone())
+            }
+            let c = p.src.byte(p.pos)
+            if c == 44u8 {
+                p.pos = p.pos + 1u64
+            } else if c == 93u8 {
+                p.pos = p.pos + 1u64
+                go = false
+            } else {
+                return .Err("expected ',' or ']'".clone())
+            }
+        }
+        return .Ok(JVal.JArr(items))
+    }
+    if b == 123u8 {
+        p.pos = p.pos + 1u64
+        let fields: Vec<(str, JVal)> = Vec.new()
+        m4_jskip(mut p)
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 125u8 {
+            p.pos = p.pos + 1u64
+            return .Ok(JVal.JObj(fields))
+        }
+        let go = true
+        while go {
+            m4_jskip(mut p)
+            match m4_jstring(mut p) {
+                .Ok(k) => {
+                    m4_jskip(mut p)
+                    if p.pos >= p.src.len() || p.src.byte(p.pos) != 58u8 {
+                        return .Err("expected ':'".clone())
+                    }
+                    p.pos = p.pos + 1u64
+                    match m4_jvalue(mut p) {
+                        .Ok(v) => fields.push((k, v)),
+                        .Err(e) => return .Err(e),
+                    }
+                },
+                .Err(e) => return .Err(e),
+            }
+            m4_jskip(mut p)
+            if p.pos >= p.src.len() {
+                return .Err("unterminated object".clone())
+            }
+            let c = p.src.byte(p.pos)
+            if c == 44u8 {
+                p.pos = p.pos + 1u64
+            } else if c == 125u8 {
+                p.pos = p.pos + 1u64
+                go = false
+            } else {
+                return .Err("expected ',' or '}'".clone())
+            }
+        }
+        return .Ok(JVal.JObj(fields))
+    }
+    if b == 116u8 && p.src[p.pos..p.src.len()].starts_with("true".clone()) {
+        p.pos = p.pos + 4u64
+        return .Ok(JVal.JBool(true))
+    }
+    if b == 102u8 && p.src[p.pos..p.src.len()].starts_with("false".clone()) {
+        p.pos = p.pos + 5u64
+        return .Ok(JVal.JBool(false))
+    }
+    if b == 110u8 && p.src[p.pos..p.src.len()].starts_with("null".clone()) {
+        p.pos = p.pos + 4u64
+        return .Ok(JVal.JNull)
+    }
+    if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        return m4_jnumber(mut p)
+    }
+    .Err("unexpected character '${p.src[p.pos..p.pos + 1u64]}' in JSON".clone())
+}
+
+pub fn m4_json_parse(src: str) -> Result<JVal, str> {
+    let p = JParse { src: src.clone(), pos: 0u64, err: "" }
+    match m4_jvalue(mut p) {
+        .Ok(v) => {
+            m4_jskip(mut p)
+            if p.pos != p.src.len() {
+                return .Err("trailing characters after JSON".clone())
+            }
+            .Ok(v)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn m4_jstr(s: str) -> str {
+    "{\"s\":${tool_json_str(s)}}".clone()
+}
+
+pub fn m4_jget(o: JVal, key: str) -> Option<JVal> {
+    match o {
+        .JObj(fields) => {
+            let i = 0u64
+            while i < fields.len() {
+                if fields[i].0 == key {
+                    return .Some(fields[i].1.clone())
+                }
+                i = i + 1u64
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn m4_jstr_of(v: JVal) -> Option<str> {
+    match v {
+        .JStr(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn m4_jint_of(v: JVal) -> Option<i64> {
+    match v {
+        .JInt(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+pub fn m4_jbool_of(v: JVal) -> Option<bool> {
+    match v {
+        .JBool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn m4_jdump(v: JVal, depth: u64) -> str {
+    match v {
+        .JNull => "null".clone(),
+        .JBool(b) => {
+            if b {
+                "true".clone()
+            } else {
+                "false".clone()
+            }
+        },
+        .JInt(n) => "${n}",
+        .JFloat(f) => "${f}",
+        .JStr(s) => tool_json_str(s),
+        .JArr(items) => {
+            let s = "["
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    s = "${s}, "
+                }
+                let one = m4_jdump(items[i].clone(), depth + 1u64)
+                s = "${s}${one}"
+                i = i + 1u64
+            }
+            "${s}]"
+        },
+        .JObj(fields) => {
+            let s = "{"
+            let i = 0u64
+            while i < fields.len() {
+                if i > 0u64 {
+                    s = "${s}, "
+                }
+                let f = fields[i].clone()
+                let one = m4_jdump(f.1.clone(), depth + 1u64)
+                s = "${s}${tool_json_str(f.0)}: ${one}"
+                i = i + 1u64
+            }
+            "${s}}"
+        },
+    }
+}
+
+// Convert an evaluator Value to JSON text (used by M4 workers and outputs).
+pub fn m4_value_to_jval(v: Value) -> JVal {
+    match v.clone() {
+        .Unit => JVal.JNull,
+        .Bool(b) => JVal.JBool(b),
+        .Int(n) => JVal.JInt(n),
+        .Float(f) => JVal.JFloat(f),
+        .Dur(ns) => JVal.JStr(dur_text(ns)),
+        .Text(t) => JVal.JStr(t.clone()),
+        .Some(inner) => m4_value_to_jval(inner.clone()),
+        .NoneV => JVal.JNull,
+        .List(items) => {
+            let out: Vec<JVal> = Vec.new()
+            let i = 0u64
+            while i < items.len() {
+                out.push(m4_value_to_jval(items[i].clone()))
+                i = i + 1u64
+            }
+            JVal.JArr(out)
+        },
+        .Map(entries) => {
+            let out: Vec<(str, JVal)> = Vec.new()
+            let i = 0u64
+            while i < entries.len() {
+                let e = entries[i].clone()
+                out.push((show(e.0.clone()), m4_value_to_jval(e.1.clone())))
+                i = i + 1u64
+            }
+            JVal.JObj(out)
+        },
+        .Rec { ty, fields } => {
+            let _ = ty
+            let out: Vec<(str, JVal)> = Vec.new()
+            let i = 0u64
+            while i < fields.len() {
+                let f = fields[i].clone()
+                out.push((f.0.clone(), m4_value_to_jval(f.1.clone())))
+                i = i + 1u64
+            }
+            JVal.JObj(out)
+        },
+        .Enum { case, fields, .. } => {
+            if fields.len() == 0u64 {
+                JVal.JStr(case.clone())
+            } else {
+                let out: Vec<(str, JVal)> = Vec.new()
+                out.push(("case".clone(), JVal.JStr(case.clone())))
+                let i = 0u64
+                while i < fields.len() {
+                    let f = fields[i].clone()
+                    out.push((f.0.clone(), m4_value_to_jval(f.1.clone())))
+                    i = i + 1u64
+                }
+                JVal.JObj(out)
+            }
+        },
+        .Ok { value, .. } => m4_value_to_jval(value.clone()),
+        .Err { error, .. } => {
+            let out: Vec<(str, JVal)> = Vec.new()
+            out.push(("error".clone(), JVal.JStr(fail_text(error.clone()))))
+            JVal.JObj(out)
+        },
+        .Fail { kind, message, .. } => JVal.JStr(fail_message(kind, message)),
+    }
+}
+
+pub fn m4_value_json(v: Value) -> str {
+    m4_jdump(m4_value_to_jval(v), 0u64)
+}
+
+fn m4_type_name(te: TypeExpr) -> str {
+    match te {
+        .Named { name, .. } => name.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn m4_find_record(program: Program, name: str) -> Option<RecordDecl> {
+    let i = 0u64
+    while i < program.records.len() {
+        let r = program.records[i].clone()
+        if r.name == name {
+            return .Some(r)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn m4_find_enum(program: Program, name: str) -> Option<EnumDecl> {
+    let i = 0u64
+    while i < program.enums.len() {
+        let e = program.enums[i].clone()
+        if e.name == name {
+            return .Some(e)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn m4_find_alias(program: Program, name: str) -> Option<TypeExpr> {
+    let i = 0u64
+    while i < program.aliases.len() {
+        let a = program.aliases[i].clone()
+        if a.name == name {
+            return .Some(a.ty.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// Validate a JSON value against a type and convert it to a Tempo Value.
+// `path` names the location in the input for the error message.
+pub fn m4_jval_to_value(program: Program, te: TypeExpr, jv: JVal, path: str) -> Result<Value, str> {
+    match te.clone() {
+        .Named { name, args, .. } => {
+            if name == "maybe" && args.len() > 0u64 {
+                match jv.clone() {
+                    .JNull => return .Ok(Value.NoneV),
+                    other => match m4_jval_to_value(program.clone(), args[0u64].clone(), other, path.clone()) {
+                        .Ok(v) => return .Ok(Value.Some(v)),
+                        .Err(e) => return .Err(e),
+                    },
+                }
+            }
+            if name == "list" && args.len() > 0u64 {
+                match jv.clone() {
+                    .JArr(items) => {
+                        let out: Vec<Value> = Vec.new()
+                        let i = 0u64
+                        while i < items.len() {
+                            match m4_jval_to_value(program.clone(), args[0u64].clone(), items[i].clone(), "${path}[${i}]") {
+                                .Ok(v) => out.push(v),
+                                .Err(e) => return .Err(e),
+                            }
+                            i = i + 1u64
+                        }
+                        return .Ok(Value.List(out))
+                    },
+                    _ => return .Err("${path}: expected an array".clone()),
+                }
+            }
+
+            if name == "int" || name == "uint" {
+                match jv.clone() {
+                    .JInt(n) => {
+                        if name == "uint" && n < 0i64 {
+                            return .Err("${path}: expected an unsigned integer".clone())
+                        }
+                        .Ok(Value.Int(n))
+                    },
+                    _ => .Err("${path}: expected an integer".clone()),
+                }
+            } else if name == "float" {
+                match jv.clone() {
+                    .JInt(n) => .Ok(Value.Float(n.to_f64())),
+                    .JFloat(f) => .Ok(Value.Float(f)),
+                    _ => .Err("${path}: expected a number".clone()),
+                }
+            } else if name == "bool" {
+                match jv.clone() {
+                    .JBool(b) => .Ok(Value.Bool(b)),
+                    _ => .Err("${path}: expected a boolean".clone()),
+                }
+            } else if name == "text" || name == "bytes" {
+                match jv.clone() {
+                    .JStr(s) => .Ok(Value.Text(s.clone())),
+                    _ => .Err("${path}: expected a string".clone()),
+                }
+            } else if name == "duration" {
+                match jv.clone() {
+                    .JStr(s) => match m4_parse_duration(s) {
+                        .Some(d) => .Ok(Value.Dur(d)),
+                        .None => .Err("${path}: invalid duration '${s}'".clone()),
+                    },
+                    .JInt(n) => .Ok(Value.Dur(n)),
+                    _ => .Err("${path}: expected a duration string".clone()),
+                }
+            } else if name == "unit" {
+                match jv.clone() {
+                    .JNull => .Ok(Value.Unit),
+                    _ => .Err("${path}: expected null".clone()),
+                }
+            } else if name == "map" {
+                match jv.clone() {
+                    .JObj(fields) => {
+                        let out: Vec<(Value, Value)> = Vec.new()
+                        let vt = if args.len() > 1u64 { args[1u64].clone() } else { TypeExpr.Named { name: "text".clone(), args: Vec.new(), line: 0u64, col: 0u64 } }
+                        let i = 0u64
+                        while i < fields.len() {
+                            let f = fields[i].clone()
+                            match m4_jval_to_value(program.clone(), vt.clone(), f.1.clone(), "${path}.${f.0}") {
+                                .Ok(v) => out.push((Value.Text(f.0.clone()), v)),
+                                .Err(e) => return .Err(e),
+                            }
+                            i = i + 1u64
+                        }
+                        .Ok(Value.Map(out))
+                    },
+                    _ => .Err("${path}: expected an object".clone()),
+                }
+            } else {
+                match m4_find_alias(program.clone(), name.clone()) {
+                    .Some(ali) => return m4_jval_to_value(program.clone(), ali, jv, path),
+                    .None => {},
+                }
+                match m4_find_record(program.clone(), name.clone()) {
+                    .Some(r) => match jv.clone() {
+                        .JObj(fields) => {
+                            let out_fields: Vec<(str, Value)> = Vec.new()
+                            let i = 0u64
+                            while i < fields.len() {
+                                let f = fields[i].clone()
+                                let known = false
+                                let j = 0u64
+                                while j < r.fields.len() {
+                                    if r.fields[j].name == f.0 {
+                                        known = true
+                                    }
+                                    j = j + 1u64
+                                }
+                                if !known {
+                                    return .Err("${path}: unknown field '${f.0}' for record ${name}".clone())
+                                }
+                                i = i + 1u64
+                            }
+                            let j2 = 0u64
+                            while j2 < r.fields.len() {
+                                let fd = r.fields[j2].clone()
+                                match m4_jget(JVal.JObj(fields.clone()), fd.name.clone()) {
+                                    .Some(fv) => match m4_jval_to_value(program.clone(), fd.ty.clone(), fv, "${path}.${fd.name}") {
+                                        .Ok(v) => out_fields.push((fd.name.clone(), v)),
+                                        .Err(e) => return .Err(e),
+                                    },
+                                    .None => match fd.default.clone() {
+                                        .Some(de) => out_fields.push((fd.name.clone(), m4_literal_value(de))),
+                                        .None => return .Err("${path}: missing required field '${fd.name}'".clone()),
+                                    },
+                                }
+                                j2 = j2 + 1u64
+                            }
+                            .Ok(Value.Rec { ty: name.clone(), fields: out_fields })
+                        },
+                        _ => .Err("${path}: expected an object for ${name}".clone()),
+                    },
+                    .None => match m4_find_enum(program.clone(), name.clone()) {
+                        .Some(en) => {
+                            match jv.clone() {
+                                .JStr(cs) => {
+                                    let cs = cs.clone();
+                                    let found = false
+                                    let k = 0u64
+                                    while k < en.cases.len() {
+                                        let c = en.cases[k].clone()
+                                        if c.name == cs && c.positional.len() == 0u64 && c.named.len() == 0u64 {
+                                            found = true
+                                        }
+                                        k = k + 1u64
+                                    }
+                                    if !found {
+                                        .Err("${path.clone()}: unknown ${name.clone()} case '${cs.clone()}'".clone())
+                                    } else {
+                                        .Ok(Value.Enum { ty: name.clone(), case: cs.clone(), fields: Vec.new() })
+                                    }
+                                },
+                                _ => .Err("${path}: expected a string case for ${name}".clone()),
+                            }
+                        },
+                        .None => .Err("${path}: unsupported schema type '${name}'".clone()),
+                    },
+                }
+            }
+        },
+        .Record { .. } => .Err("${path}: anonymous records are not supported in tool schemas".clone()),
+        .Fn { .. } => .Err("${path}: function types are not supported in tool schemas".clone()),
+    }
+}
+
+pub fn m4_parse_i64(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() == 0u64 {
+        return .None
+    }
+    let neg = false
+    let start = 0u64
+    if t.byte(0u64) == 45u8 {
+        neg = true
+        start = 1u64
+        if t.len() == 1u64 {
+            return .None
+        }
+    }
+    let acc = 0u64
+    let i = start
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let next = acc * 10u64 + (b - 48u8).to_u64()
+        if next / 10u64 != acc || next > 9223372036854775807u64 {
+            return .None
+        }
+        acc = next
+        i = i + 1u64
+    }
+    let v = acc.to_i64()
+    if neg {
+        return .Some(0i64 - v)
+    }
+    .Some(v)
+}
+
+pub fn m4_parse_duration(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.ends_with("ms") {
+        match m4_parse_i64(t[0u64..t.len() - 2u64]) { .Some(n) => return .Some(n * 1000000i64), .None => return .None }
+    }
+    if t.ends_with("us") {
+        match m4_parse_i64(t[0u64..t.len() - 2u64]) { .Some(n) => return .Some(n * 1000i64), .None => return .None }
+    }
+    if t.ends_with("ns") {
+        match m4_parse_i64(t[0u64..t.len() - 2u64]) { .Some(n) => return .Some(n), .None => return .None }
+    }
+    if t.ends_with("s") {
+        match m4_parse_i64(t[0u64..t.len() - 1u64]) { .Some(n) => return .Some(n * 1000000000i64), .None => return .None }
+    }
+    if t.ends_with("m") {
+        match m4_parse_i64(t[0u64..t.len() - 1u64]) { .Some(n) => return .Some(n * 60000000000i64), .None => return .None }
+    }
+    if t.ends_with("h") {
+        match m4_parse_i64(t[0u64..t.len() - 1u64]) { .Some(n) => return .Some(n * 3600000000000i64), .None => return .None }
+    }
+    .None
+}
+
+fn m4_literal_value(e: Expr) -> Value {
+    match e.clone() {
+        .TextLit { value, .. } => Value.Text(value.clone()),
+        .IntLit { value, .. } => Value.Int(value),
+        .FloatLit { value, .. } => Value.Float(value),
+        .BoolLit { value, .. } => Value.Bool(value),
+        .DurLit { value, .. } => Value.Dur(value),
+        .NoneLit { .. } => Value.NoneV,
+        .Unary { op, expr, .. } => {
+            if op == "-" {
+                match m4_literal_value(expr.clone()) {
+                    .Int(n) => Value.Int(0i64 - n),
+                    .Float(f) => Value.Float(0.0 - f),
+                    other => other.clone(),
+                }
+            } else {
+                Value.Unit
+            }
+        },
+        .ListLit { items, .. } => {
+            let out: Vec<Value> = Vec.new()
+            let i = 0u64
+            while i < items.len() {
+                out.push(m4_literal_value(items[i].clone()))
+                i = i + 1u64
+            }
+            Value.List(out)
+        },
+        _ => Value.Unit,
+    }
+}
+
+// Validate tool input object against the declaration's parameters.
+pub fn m4_parse_input(program: Program, d: FnDecl, input_json: str) -> Result<Vec<(str, Value)>, str> {
+    let jv = match m4_json_parse(input_json) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("input: invalid JSON: ${e}".clone()),
+    }
+    let fields = match jv {
+        .JObj(fs) => fs,
+        _ => return .Err("input: expected a JSON object".clone()),
+    }
+    let out: Vec<(str, Value)> = Vec.new()
+    let i = 0u64
+    while i < fields.len() {
+        let f = fields[i].clone()
+        let known = false
+        let k = 0u64
+        while k < d.params.len() {
+            if d.params[k].name == f.0 {
+                known = true
+            }
+            k = k + 1u64
+        }
+        if !known {
+            return .Err("input.${f.0}: unknown field".clone())
+        }
+        i = i + 1u64
+    }
+    let p = 0u64
+    while p < d.params.len() {
+        let pr = d.params[p].clone()
+        match m4_jget(jv.clone(), pr.name.clone()) {
+            .Some(fv) => match m4_jval_to_value(program.clone(), pr.ty.clone(), fv, "input.${pr.name}".clone()) {
+                .Ok(v) => out.push((pr.name.clone(), v)),
+                .Err(e) => return .Err(e),
+            },
+            .None => {
+                let is_maybe = match pr.ty.clone() {
+                    .Named { name, .. } => name == "maybe",
+                    _ => false,
+                }
+                if is_maybe {
+                    out.push((pr.name.clone(), Value.NoneV))
+                } else {
+                    match pr.default.clone() {
+                        .Some(de) => out.push((pr.name.clone(), m4_literal_value(de))),
+                        .None => return .Err("input.${pr.name}: missing required field".clone()),
+                    }
+                }
+            },
+        }
+        p = p + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn m4_validate_output(program: Program, d: FnDecl, output_json: str) -> Result<Value, str> {
+    let jv = match m4_json_parse(output_json) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("output: invalid JSON: ${e}".clone()),
+    }
+    let te = match d.ret.clone() {
+        .Some(t) => t,
+        .None => TypeExpr.Named { name: "unit".clone(), args: Vec.new(), line: d.line, col: d.col },
+    }
+    m4_jval_to_value(program, te, jv, "output".clone())
+}
+
+// ---------------------------------------------------------------------------
+// Registry model: versions, fingerprints, conflict refusal, active pointer
+// ---------------------------------------------------------------------------
+
+pub struct ToolRec {
+    pub name: str
+    pub version: str
+    pub purpose: str
+    pub uses: Vec<str>
+    pub raises: str
+    pub input_schema: str
+    pub output_schema: str
+    pub fingerprint: str
+    pub tests: Vec<str>
+    pub state: str
+    pub source_path: str
+    pub func_name: str
+}
+
+pub struct M4Registry {
+    pub tools: Vec<ToolRec>
+    pub active: Vec<(str, str)>
+}
+
+pub fn m4_reg_empty() -> M4Registry {
+    M4Registry { tools: Vec.new(), active: Vec.new() }
+}
+
+pub fn m4_esc(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 {
+            out = "${out}\\\\"
+        } else if b == 10u8 {
+            out = "${out}\\n"
+        } else if b == 13u8 {
+            out = "${out}\\r"
+        } else if b == 9u8 {
+            out = "${out}\\t"
+        } else if b == 124u8 {
+            out = "${out}\\p"
+        } else {
+            out = "${out}${s[i..i + 1u64]}"
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn m4_unesc(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1u64 < s.len() {
+            let n = s.byte(i + 1u64)
+            if n == 110u8 {
+                out = "${out}\n"
+            } else if n == 114u8 {
+                out = "${out}\r"
+            } else if n == 116u8 {
+                out = "${out}\t"
+            } else if n == 112u8 {
+                out = "${out}|"
+            } else {
+                out = "${out}\\"
+            }
+            i = i + 2u64
+        } else {
+            out = "${out}${s[i..i + 1u64]}"
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+fn m4_join_pipe(xs: Vec<str>) -> str {
+    let s = ""
+    let i = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            s = "${s}|"
+        }
+        s = "${s}${m4_esc(xs[i].clone())}"
+        i = i + 1u64
+    }
+    s
+}
+
+fn m4_split_pipe(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if s == "" {
+        return out
+    }
+    let cur = ""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1u64 < s.len() {
+            cur = "${cur}${s[i..i + 2u64]}"
+            i = i + 2u64
+        } else if b == 124u8 {
+            out.push(m4_unesc(cur.clone()))
+            cur = ""
+            i = i + 1u64
+        } else {
+            cur = "${cur}${s[i..i + 1u64]}"
+            i = i + 1u64
+        }
+    }
+    out.push(m4_unesc(cur.clone()))
+    out
+}
+
+pub fn m4_reg_encode(reg: M4Registry) -> str {
+    let out = "tempo-registry-v1\n"
+    let i = 0u64
+    while i < reg.tools.len() {
+        let t = reg.tools[i].clone()
+        out = "${out}tool|${m4_esc(t.name)}|${m4_esc(t.version)}|${m4_esc(t.purpose)}|${m4_join_pipe(t.uses.clone())}|${m4_esc(t.raises)}|${m4_esc(t.input_schema)}|${m4_esc(t.output_schema)}|${m4_esc(t.fingerprint)}|${m4_join_pipe(t.tests.clone())}|${m4_esc(t.state)}|${m4_esc(t.source_path)}|${m4_esc(t.func_name)}\n"
+        i = i + 1u64
+    }
+    let a = 0u64
+    while a < reg.active.len() {
+        let one = reg.active[a].clone()
+        out = "${out}active|${m4_esc(one.0)}|${m4_esc(one.1)}\n"
+        a = a + 1u64
+    }
+    out
+}
+
+pub fn m4_reg_decode(text: str) -> Result<M4Registry, str> {
+    let reg = m4_reg_empty()
+    let lines = text.split("\n")
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line == "" || line == "tempo-registry-v1" {
+            i = i + 1u64
+            continue
+        }
+        let parts = m4_split_pipe(line.clone())
+        if parts.len() == 0u64 {
+            i = i + 1u64
+            continue
+        }
+        if parts[0u64] == "tool" && parts.len() == 13u64 {
+            let uses = m4_split_pipe(parts[4u64].clone())
+            let tests = m4_split_pipe(parts[9u64].clone())
+            reg.tools.push(ToolRec {
+                name: parts[1u64].clone(),
+                version: parts[2u64].clone(),
+                purpose: parts[3u64].clone(),
+                uses: uses,
+                raises: parts[5u64].clone(),
+                input_schema: parts[6u64].clone(),
+                output_schema: parts[7u64].clone(),
+                fingerprint: parts[8u64].clone(),
+                tests: tests,
+                state: parts[10u64].clone(),
+                source_path: parts[11u64].clone(),
+                func_name: parts[12u64].clone(),
+            })
+        } else if parts[0u64] == "active" && parts.len() == 3u64 {
+            reg.active.push((parts[1u64].clone(), parts[2u64].clone()))
+        } else {
+            return .Err("bad registry line ${i + 1u64}".clone())
+        }
+        i = i + 1u64
+    }
+    .Ok(reg)
+}
+
+pub fn m4_reg_active_version(reg: M4Registry, name: str) -> Option<str> {
+    let i = 0u64
+    while i < reg.active.len() {
+        if reg.active[i].0 == name {
+            return .Some(reg.active[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn m4_reg_find_version(reg: M4Registry, name: str, version: str) -> Option<ToolRec> {
+    let i = 0u64
+    while i < reg.tools.len() {
+        let t = reg.tools[i].clone()
+        if t.name == name && t.version == version {
+            return .Some(t)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// Register a tool entry. Same name + version + different fingerprint is
+// refused with E_TOOL; identical entries are deduplicated. A newly registered
+// version becomes active only when the tool has no active version yet.
+pub fn m4_reg_register(reg: M4Registry, e: ToolRec) -> Result<M4Registry, Raised> {
+    let out = M4Registry { tools: reg.tools.clone(), active: reg.active.clone() }
+    let i = 0u64
+    while i < out.tools.len() {
+        let t = out.tools[i].clone()
+        if t.name == e.name && t.version == e.version {
+            if t.fingerprint != e.fingerprint {
+                return .Err(Raised { code: "E_TOOL".clone(), message: "tool '${e.name}' version '${e.version}' has conflicting fingerprints (${t.fingerprint} vs ${e.fingerprint})".clone(), line: 1u64, col: 1u64 })
+            }
+            return .Ok(out)
+        }
+        if t.name == e.name && t.fingerprint != e.fingerprint && t.source_path == e.source_path && t.version == e.version {
+            return .Err(Raised { code: "E_TOOL".clone(), message: "tool '${e.name}' has conflicting fingerprints".clone(), line: 1u64, col: 1u64 })
+        }
+        i = i + 1u64
+    }
+    let add_e = e.clone()
+    match m4_reg_active_version(out.clone(), e.name.clone()) {
+        .Some(av) => {
+            if av == e.version {
+                add_e.state = "active".clone()
+            } else {
+                add_e.state = "candidate".clone()
+            }
+        },
+        .None => {
+            add_e.state = "active".clone()
+            out.active.push((e.name.clone(), e.version.clone()))
+        },
+    }
+    out.tools.push(add_e)
+    .Ok(out)
+}
+
+pub fn m4_reg_activate(reg: M4Registry, name: str, version: str) -> Result<M4Registry, Raised> {
+    match m4_reg_find_version(reg.clone(), name.clone(), version.clone()) {
+        .None => .Err(Raised { code: "E_TOOL".clone(), message: "unknown tool version '${name}@${version}'".clone(), line: 1u64, col: 1u64 }),
+        .Some(_) => {
+            let out = M4Registry { tools: Vec.new(), active: Vec.new() }
+            let ti = 0u64
+            while ti < reg.tools.len() {
+                let t = reg.tools[ti].clone()
+                if t.name == name {
+                    if t.version == version {
+                        t.state = "active".clone()
+                    } else {
+                        t.state = "candidate".clone()
+                    }
+                }
+                out.tools.push(t)
+                ti = ti + 1u64
+            }
+            let i = 0u64
+            let replaced = false
+            while i < reg.active.len() {
+                let a = reg.active[i].clone()
+                if a.0 == name {
+                    out.active.push((name.clone(), version.clone()))
+                    replaced = true
+                } else {
+                    out.active.push(a)
+                }
+                i = i + 1u64
+            }
+            if !replaced {
+                out.active.push((name.clone(), version.clone()))
+            }
+            .Ok(out)
+        },
+    }
+}
+
+pub fn m4_reg_find(reg: M4Registry, query: str) -> Vec<ToolRec> {
+    let out: Vec<ToolRec> = Vec.new()
+    let i = 0u64
+    while i < reg.tools.len() {
+        let t = reg.tools[i].clone()
+        let mut_hit = query == "" || t.name.contains(query.clone()) || t.purpose.contains(query.clone())
+        if !mut_hit {
+            let k = 0u64
+            while k < t.uses.len() {
+                if t.uses[k].contains(query.clone()) {
+                    mut_hit = true
+                }
+                k = k + 1u64
+            }
+        }
+        if mut_hit {
+            out.push(t)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn m4_reg_inspect(reg: M4Registry, name: str, version: str) -> Result<ToolRec, Raised> {
+    let v = if version == "" {
+        match m4_reg_active_version(reg.clone(), name.clone()) {
+            .Some(x) => x,
+            .None => return .Err(Raised { code: "E_TOOL".clone(), message: "tool '${name}' has no active version".clone(), line: 1u64, col: 1u64 }),
+        }
+    } else {
+        version
+    }
+    match m4_reg_find_version(reg, name.clone(), v.clone()) {
+        .Some(t) => .Ok(t),
+        .None => .Err(Raised { code: "E_TOOL".clone(), message: "unknown tool version '${name}@${v}'".clone(), line: 1u64, col: 1u64 }),
+    }
+}
+
+pub fn m4_reg_versions(reg: M4Registry, name: str) -> Vec<ToolRec> {
+    let out: Vec<ToolRec> = Vec.new()
+    let i = 0u64
+    while i < reg.tools.len() {
+        let t = reg.tools[i].clone()
+        if t.name == name {
+            out.push(t)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// Tool card: metadata for agents and MCP clients.
+pub fn m4_card_json(t: ToolRec, include_schemas: bool) -> str {
+    let uses = tool_uses_json(t.uses.clone())
+    let tests = tool_uses_json(t.tests.clone())
+    let s = "{\n"
+    s = "${s}  \"name\": ${tool_json_str(t.name)},\n"
+    s = "${s}  \"version\": ${tool_json_str(t.version)},\n"
+    s = "${s}  \"description\": ${tool_json_str(t.purpose)},\n"
+    s = "${s}  \"state\": ${tool_json_str(t.state)},\n"
+    s = "${s}  \"fingerprint\": ${tool_json_str(t.fingerprint)},\n"
+    s = "${s}  \"capabilities\": ${uses},\n"
+    s = "${s}  \"tests\": ${tests},\n"
+    s = "${s}  \"source\": ${tool_json_str(t.source_path)},\n"
+    if include_schemas {
+        s = "${s}  \"input_schema\": ${t.input_schema},\n"
+        s = "${s}  \"output_schema\": ${t.output_schema}\n"
+    } else {
+        s = "${s}  \"input_schema\": ${t.input_schema},\n"
+        s = "${s}  \"output_schema\": ${t.output_schema}\n"
+    }
+    "${s}}"
+}
+
+pub fn m4_registry_json(reg: M4Registry) -> str {
+    let out = "{\n  \"tools\": [\n"
+    let i = 0u64
+    while i < reg.tools.len() {
+        let t = reg.tools[i].clone()
+        let act = match m4_reg_active_version(reg.clone(), t.name.clone()) {
+            .Some(v) => v == t.version,
+            .None => false,
+        }
+        if i > 0u64 {
+            out = "${out},\n"
+        }
+        out = "${out}    ${m4_card_json(t.clone(), false)}"
+        i = i + 1u64
+    }
+    "${out}\n  ]\n}"
+}
+
+// ---------------------------------------------------------------------------
+// Invocation pipeline stage checks
+// ---------------------------------------------------------------------------
+
+// Check that package grants cover every capability a tool declares.
+pub fn m4_grants_cover(grants: Vec<str>, uses: Vec<str>) -> Result<(), str> {
+    let i = 0u64
+    while i < uses.len() {
+        let u = uses[i].clone()
+        if !chk_row_covers(grants.clone(), u.clone()) {
+            return .Err("missing grant '${u}' for tool capability".clone())
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+// Build the capabilities a tool call needs in its worker: only the tool's own
+// uses row, and only when the caller grants cover it.
+pub fn m4_tool_grants(grants: Vec<str>, uses: Vec<str>) -> Result<Vec<str>, str> {
+    match m4_grants_cover(grants.clone(), uses.clone()) {
+        .Ok(_) => .Ok(uses.clone()),
+        .Err(e) => .Err(e),
+    }
+}
+
+// Current effective registry directory: TEMPO_REGISTRY_DIR or HOME/.tempo/registry.
+pub fn m4_registry_path(env_dir: str, home: str) -> str {
+    if env_dir != "" {
+        return env_dir.clone()
+    }
+    if home != "" {
+        return "${home}/.tempo/registry"
+    }
+    ".tempo/registry".clone()
+}
+
+// MCP (JSON-RPC 2.0 over stdio) response builders.
+pub fn m4_mcp_result(id: JVal, result: JVal) -> str {
+    let s = "{\"jsonrpc\":\"2.0\",\"id\":${m4_jdump(id, 0u64)},\"result\":${m4_jdump(result, 0u64)}}"
+    s
+}
+
+pub fn m4_mcp_error(id: JVal, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${m4_jdump(id, 0u64)},\"error\":{\"code\":${code},\"message\":${tool_json_str(message)}}}"
+}
+
+pub fn m4_mcp_tools(reg: M4Registry) -> Vec<JVal> {
+    let out: Vec<JVal> = Vec.new()
+    let i = 0u64
+    while i < reg.tools.len() {
+        let t = reg.tools[i].clone()
+        let act = match m4_reg_active_version(reg.clone(), t.name.clone()) {
+            .Some(v) => v == t.version,
+            .None => false,
+        }
+        if act {
+            let fields: Vec<(str, JVal)> = Vec.new()
+            fields.push(("name".clone(), JVal.JStr(t.name.clone())))
+            fields.push(("description".clone(), JVal.JStr(t.purpose.clone())))
+            fields.push(("x-version".clone(), JVal.JStr(t.version.clone())))
+            fields.push(("x-fingerprint".clone(), JVal.JStr(t.fingerprint.clone())))
+            let inp = m4_json_parse(t.input_schema.clone())
+            let sch = match inp {
+                .Ok(v) => v,
+                .Err(_) => JVal.JObj(Vec.new()),
+            }
+            fields.push(("inputSchema".clone(), sch))
+            out.push(JVal.JObj(fields))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn m4_mcp_tools_result(reg: M4Registry) -> JVal {
+    let fields: Vec<(str, JVal)> = Vec.new()
+    fields.push(("tools".clone(), JVal.JArr(m4_mcp_tools(reg))))
+    JVal.JObj(fields)
+}
