@@ -179,8 +179,8 @@ leg. Linux and macOS require `skipped=0`; Windows requires `skipped=1` for the
 documented task-cancellation limit. The Windows job has no known-failure
 override: any failure fails the job.
 
-Run [`52776949596`](https://github.com/Nom-nom-hub/tempo/actions/runs/52776949596)
-on commit `354fcf0a78f92641d2ee8f661eb30c8faebe6fea`:
+Run [`52778045756`](https://github.com/Nom-nom-hub/tempo/actions/runs/52778045756)
+on commit `18278092145f37d6327cc08464b9000f045945f0`:
 
 | Leg | `blood check` | VM suite | Native build | Native suite | Job |
 | --- | --- | --- | --- | --- | --- |
