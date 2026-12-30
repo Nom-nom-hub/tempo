@@ -219,3 +219,33 @@ prints. It is generated from the declaration; it cannot drift from the code.
   (`std.SecureMap` for in-memory lookups; BLAKE3 is available in Blood but
   flagged unaudited for cryptographic use — registry integrity uses it only
   for change detection, and signatures are a separate opt-in).
+
+## 7.7 M2 implementation notes
+
+- **JSON Schema generation.** `src/tool_schema.blood` turns a `tool`
+  declaration into deterministic JSON Schema. `tempo tool schema <path>
+  <tool>` prints one document with `name`, `version`, `purpose`, `input`,
+  `output`, `uses`, and `raises` (default `Failure`, or `never`). Mapping:
+  `int` to integer, `float` to number, `bool` to boolean, `text` to string,
+  `duration` to string/duration, `uint` to integer with minimum 0, `bytes` to
+  string/byte, `unit` to null, `list<T>` to array, `map<K, V>` to object with
+  `additionalProperties`, `maybe<T>` to `oneOf [T, null]` (and the parameter
+  is optional), records to object with `properties`/`required`, unit-only
+  enums to a string `enum`, and payload enums to `oneOf` of case objects.
+  Input properties follow parameter order; defaulted parameters are optional
+  and literal defaults carry a JSON `default`. `Outcome`, `fn`, `Tool`,
+  `Task`, `Channel`, `Stream`, `Agent`, `Memory`, `any`, unknown types, and
+  generic or recursive records/enums fail with `E_TOOL`.
+- **Declared-state registry.** `src/registry.blood` registers every `tool`
+  declaration as `Declared` (never active) with its schemas, uses, raises,
+  test names, and a 64-bit FNV-1a fingerprint over name, version, purpose,
+  raises, uses, rendered `requires`/`ensures`, and schemas (not body source).
+  Two tools with the same name and version and different fingerprints fail
+  with `E_TOOL` ("conflicting fingerprints"). Same name with different
+  versions is allowed. The persistent user-directory registry, active and
+  candidate states, version promotion, and worker execution remain M4.
+- **Tool tests.** `test tool "..."` blocks run through the normal tool
+  pipeline with stub capabilities: the target tool's `uses` row is the test
+  authority row (plus package grants), and `tempo test` prints `[stubs: ...]`
+  on tool-test lines. `with net.stub(...)` layers are still rejected with
+  `E_UNSUPPORTED`.
