@@ -1205,7 +1205,7 @@ pub fn test_stub_caps(program: Program, t: TestDecl) -> Vec<str> {
             }
             Vec.new()
         },
-        .None => Vec::new(),
+        .None => Vec.new(),
     }
 }
 
