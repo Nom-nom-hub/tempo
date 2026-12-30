@@ -324,3 +324,26 @@ each is a small clarification or a documented M1 simplification.
     rejects `spawn`, `cancel`, `await`, `with`, generic declarations and
     calls, `fn` and `Tool<...>` types, `Task`/`Channel`/`Stream`/`Agent`/
     `Memory`/`any` types, and `Outcome<T, CustomError>` (M1 uses `Failure`).
+
+## 3.6 M2 implementation notes
+
+M2 adds to the grammar in `src/parser*.blood`:
+
+1. **Modules and imports.** `module <dotted>` sets the module name of a file;
+   a duplicate module declaration fails with `E_MODULE`. `import <dotted>
+   [as IDENT]` records an import; the default alias is the last dotted
+   segment; duplicate aliases fail with `E_MODULE`. Imports resolve from the
+   package root (`a.b` is `a/b.tempo`); dependency packages are imported as
+   `<depname>.<module>`.
+2. **`uses` filters.** The parser keeps filter arguments in `uses` entries,
+   for example `fs.read("docs/**")` and `clock.now`. The checker parses the
+   atom before `(` and the quoted filters inside `(...)`.
+3. **Still rejected with `E_UNSUPPORTED`.** The parser still rejects `agent`,
+   `memory`, `session`, `revise`, and `task` declarations. The checker still
+   rejects `spawn`, `cancel`, `await`, `with`, `fn` and `Tool<...>` types,
+   `Task`, `Channel`, `Stream`, and `any`. References to memory or agents fail
+   with `E_REF` instead of `E_UNSUPPORTED` (see docs/05-types.md §5.11).
+4. **Extra diagnostic codes.** M2 adds `E_CAP`, `E_RAISE`, `E_CONSTRAINT`,
+   `E_OUTCOME`, `E_REF`, `E_DAG`, `E_MODULE`, `E_PKG`, `E_LOCK`, and `E_TOOL`
+   beside the M1 codes `E_LEX`, `E_PARSE`, `E_UNSUPPORTED`, `E_TYPE`,
+   `E_NAME`, and `E_ARITY`.
