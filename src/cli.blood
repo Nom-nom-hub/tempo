@@ -789,9 +789,6 @@ priv fn cmd_pkg_add(root: str, name: str, source: str, version: str) -> CliOut n
                 .None => CliOut { code: 2u8, out: "", err: "tempo: cannot write '${pkg_path}'\n" },
                 .Some(_) => {
                     let out = "added dependency '${name}'\n"
-                    if source.starts_with("github:") {
-                        return CliOut { code: 0u8, out: "${out}no lock entry: github fetch is not available in M2\n", err: "" }
-                    }
                     match read_pkg_dir(root.clone(), false) {
                         .Err(co) => CliOut { code: co.code, out: out, err: "${co.err}tempo.pkg was updated; lock was not written\n" },
                         .Ok(pf) => match pcmd_make_lock_text(pf) {

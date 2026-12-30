@@ -278,36 +278,27 @@ pub fn pcmd_has_github_dep(m: PkgManifest) -> Option<str> {
 }
 
 pub fn pcmd_make_lock_text(pf: PkgFiles) -> Result<str, Raised> {
-    match pcmd_has_github_dep(pf.manifest.clone()) {
-        .Some(name) => .Err(Raised { code: "E_PKG".clone(), message: "dependency '${name}' uses a github source; github fetch is not available in M2, use a path: source".clone(), line: 1u64, col: 1u64 }),
-        .None => {
-            let missing: Option<str> = .None
-            let i = 0u64
-            while i < pf.manifest.deps.len() {
-                let name = pf.manifest.deps[i].name.clone()
-                match pkg_files_for(pf.dep_files.clone(), name.clone()) {
-                    .None => {
-                        if missing.is_none() {
-                            missing = .Some(name)
-                        }
-                    },
-                    .Some(_) => {}
+    let missing: Option<str> = .None
+    let i = 0u64
+    while i < pf.manifest.deps.len() {
+        let name = pf.manifest.deps[i].name.clone()
+        match pkg_files_for(pf.dep_files.clone(), name.clone()) {
+            .None => {
+                if missing.is_none() {
+                    missing = .Some(name)
                 }
-                i = i + 1u64
-            }
-            match missing {
-                .Some(name) => .Err(Raised { code: "E_PKG".clone(), message: "dependency '${name}' has no package files; check its path".clone(), line: 1u64, col: 1u64 }),
-                .None => .Ok(pkg_make_lock(pf.manifest.clone(), pf.dep_files.clone())),
-            }
-        },
+            },
+            .Some(_) => {}
+        }
+        i = i + 1u64
+    }
+    match missing {
+        .Some(name) => .Err(Raised { code: "E_PKG".clone(), message: "dependency '${name}' has no package files; check that it exists or was fetched".clone(), line: 1u64, col: 1u64 }),
+        .None => .Ok(pkg_make_lock(pf.manifest.clone(), pf.dep_files.clone())),
     }
 }
 
 pub fn pcmd_pkg_fetch_result(pf: PkgFiles) -> Result<str, Raised> {
-    match pcmd_has_github_dep(pf.manifest.clone()) {
-        .Some(name) => return .Err(Raised { code: "E_PKG".clone(), message: "dependency '${name}' uses a github source; github fetch is not available in M2, use a path: source".clone(), line: 1u64, col: 1u64 }),
-        .None => {}
-    }
     let out = ""
     let i = 0u64
     while i < pf.manifest.deps.len() {

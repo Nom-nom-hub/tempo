@@ -299,7 +299,7 @@ interactive MCP, non-GitHub dependency hosts.
 
 ## Not in M2
 
-Deferred to later milestones: `github:` dependency fetch; `fn(...)` and
+Deferred from M2: `github:` dependency fetch (delivered in M4); `fn(...)` and
 `Tool<In, Out>` types, `Task`, `Channel`, `Stream`, `any`; `spawn`, `cancel`,
 `await`, `with`; `agent`, `memory`, `session`, `revise`, `task`
 declarations (memory/agent references fail with `E_REF`); row checking of

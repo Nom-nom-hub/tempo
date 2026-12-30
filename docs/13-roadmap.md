@@ -345,7 +345,9 @@ and the native build:
   `examples/tooluser` enables `examples/toolpkg`'s `shout`; native test
   proves run/test/register/call and denial after removing grants. Dependencies
   with `github:owner/repo@tag` clone with `git clone --depth 1 --branch` into
-  `.tempo/pkg-cache/<dep>/<tag>` (excluded from the lock file listing).
+  `.tempo/pkg-cache/<dep>/<tag>`; `pkg lock`, `pkg fetch`, and `pkg add`
+  handle `github:` deps too, and dependency lock walks exclude `.git` and
+  `.tempo` (the tag install lock fingerprint matches the path install).
 - **MCP**: `tempo serve --mcp` handles `initialize`,
   `notifications/initialized`, `ping`, `tools/list`, `tools/call` over
   stdin/stdout JSON-RPC 2.0, listing active registry tools with name,
