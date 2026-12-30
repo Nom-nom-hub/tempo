@@ -1,0 +1,272 @@
+namespace tempo
+
+// M3 language/runtime integration tests: capability calls through the
+// evaluator with grants and attenuation, static E_CAP rows, spawn/await/cancel,
+// function values with `fn` types, `any` and Task<T>, `with`, and run reports.
+
+priv fn m3_check_grants(src: str, grants: Vec<str>) -> Result<Program, Raised> {
+    match parse(src) {
+        .Err(e) => .Err(e),
+        .Ok(p) => {
+            let opts = CheckOpts { grants: grants.clone(), enforce_grants: true }
+            check_with(p, opts)
+        },
+    }
+}
+
+priv fn m3_run_host(src: str, grants: Vec<str>) -> RunReport {
+    let p = match m3_check_grants(src.clone(), grants.clone()) {
+        .Ok(cp) => cp,
+        .Err(e) => {
+            let _ = e
+            return RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}".clone(), error_line: 0u64, error_col: 0u64, engine: "none".clone(), fallback: "" }
+        },
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        run_program_host_auto(p, grants.clone(), host_sim_workflow(), true)
+    }
+}
+
+priv fn wf_main_src() -> str {
+    let s = ""
+    s = "${s}# Tempo M3 example: race + parallel under scoped capabilities, a verified\n"
+    s = "${s}# report, and a runaway tool call killed at its deadline.\n"
+    s = "${s}#\n"
+    s = "${s}# Run: tempo run examples/workflow --report\n"
+    s = "${s}tool read_guide(name: text) -> text\n"
+    s = "${s}    version 1.0.0\n"
+    s = "${s}    purpose \"Read one file inside docs/**.\"\n"
+    s = "${s}    uses fs.read(\"docs/**\")\n"
+    s = "${s}{\n"
+    s = "${s}    fs.read(\"docs/$${name}\") ?? \"missing\"\n"
+    s = "${s}}\n"
+    s = "${s}tool fetch_status() -> text\n"
+    s = "${s}    version 1.0.0\n"
+    s = "${s}    purpose \"Call the one allowed host.\"\n"
+    s = "${s}    uses net.get(\"api.example.test:443\")\n"
+    s = "${s}{\n"
+    s = "${s}    net.get(\"api.example.test:443\") ?? \"offline\"\n"
+    s = "${s}}\n"
+    s = "${s}tool run_echo(tag: text) -> text\n"
+    s = "${s}    version 1.0.0\n"
+    s = "${s}    purpose \"Run one allowed program.\"\n"
+    s = "${s}    uses process.spawn(\"/bin/echo\")\n"
+    s = "${s}{\n"
+    s = "${s}    process.run(\"/bin/echo\") ?? \"no echo\"\n"
+    s = "${s}}\n"
+    s = "${s}fn slow_arm() -> text\n"
+    s = "${s}    uses clock.now\n"
+    s = "${s}{\n"
+    s = "${s}    sleep(300ms)\n"
+    s = "${s}    \"slow\"\n"
+    s = "${s}}\n"
+    s = "${s}tool slow_call() -> text\n"
+    s = "${s}    version 1.0.0\n"
+    s = "${s}    purpose \"A runaway tool call with a deadline.\"\n"
+    s = "${s}    uses clock.now\n"
+    s = "${s}{\n"
+    s = "${s}    sleep(5s)\n"
+    s = "${s}    \"too late\"\n"
+    s = "${s}}\n"
+    s = "${s}workflow triage(ticket: text) -> Outcome<text, Failure>\n"
+    s = "${s}    uses fs.read(\"docs/**\"), net.get(\"api.example.test:443\"), process.spawn(\"/bin/echo\"), clock.now\n"
+    s = "${s}{\n"
+    s = "${s}    verified {\n"
+    s = "${s}        let docs = parallel(limit: 2) {\n"
+    s = "${s}            guide: read_guide(\"guide.md\") ?? \"missing\",\n"
+    s = "${s}            status: fetch_status() ?? \"offline\",\n"
+    s = "${s}        }\n"
+    s = "${s}        let guide_text = docs.guide ?? \"missing\"\n"
+    s = "${s}        let status_text = docs.status ?? \"offline\"\n"
+    s = "${s}        print(\"guide: $${guide_text}\")\n"
+    s = "${s}        print(\"status: $${status_text}\")\n"
+    s = "${s}        let echoed = run_echo(ticket) ?? \"no echo\"\n"
+    s = "${s}        print(\"echo: $${echoed}\")\n"
+    s = "${s}        let picked_arm = race {\n"
+    s = "${s}            fast: \"cached $${guide_text}\",\n"
+    s = "${s}            slow: slow_arm(),\n"
+    s = "${s}        }\n"
+    s = "${s}        let picked = picked_arm ?? \"none\"\n"
+    s = "${s}        print(\"picked: $${picked}\")\n"
+    s = "${s}        let late = timeout(20ms) { slow_call() ?? \"late\" }\n"
+    s = "${s}        verify late is err(Timeout) else raise Unverified(\"runaway tool was not killed at its deadline\")\n"
+    s = "${s}        print(\"runaway: killed at deadline\")\n"
+    s = "${s}        \"triage $${ticket}: $${picked}\"\n"
+    s = "${s}    }\n"
+    s = "${s}}\n"
+    s = "${s}let result = triage(\"t1\")\n"
+    s = "${s}let outcome_text = result ?? \"failed\"\n"
+    s = "${s}print(\"outcome: $${outcome_text}\")\n"
+    s = "${s}print(\"verified: $${result.report.verified}\")\n"
+    s
+}
+
+test "m3 eval: capability builtin calls are checked statically against uses rows" {
+    let denied = "fn f() -> text { fs.read(\"docs/guide.md\") ?? \"x\" }\n"
+    match parse(denied.clone()) {
+        .Err(_) => assert false,
+        .Ok(p) => match check(p) {
+            .Err(e) => {
+                assert e.code == "E_CAP"
+                assert e.message.contains("fs.read")
+            },
+            .Ok(_) => assert false,
+        },
+    }
+    let allowed = "fn f() -> text uses fs.read(\"docs/**\") { fs.read(\"docs/guide.md\") ?? \"x\" }\n"
+    match parse(allowed) {
+        .Err(_) => assert false,
+        .Ok(p) => match check(p) {
+            .Err(_) => assert false,
+            .Ok(_) => {},
+        },
+    }
+    // package grants must cover the uses row
+    let pkgrows = "fn f() -> text uses fs.read(\"docs/**\") { fs.read(\"docs/guide.md\") ?? \"x\" }\n"
+    match m3_check_grants(pkgrows.clone(), ["fs.read(\"docs/public/**\")".clone()]) {
+        .Err(e) => assert e.code == "E_CAP",
+        .Ok(_) => assert false,
+    }
+    // wrong arity and wrong argument type are static errors
+    match parse("fn f() -> text uses fs.read(\"docs/**\") { fs.read() ?? \"x\" }\n".clone()) {
+        .Ok(p) => match check(p) {
+            .Err(e) => assert e.code == "E_ARITY",
+            .Ok(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "m3 eval: fs/net/process calls are allowed inside grants and denied outside" {
+    let src = "print(fs.read(\"docs/guide.md\") ?? \"denied\")\nprint(fs.read(\"src/main.tempo\") ?? \"denied\")\nprint(fs.read(\"docs/../secret\") ?? \"escape-denied\")\nprint(net.get(\"api.example.test:443\") ?? \"offline\")\nprint(net.get(\"evil.example.test:443\") ?? \"denied\")\nprint(process.run(\"/bin/echo\") ?? \"no\")\nprint(process.run(\"rm\") ?? \"denied\")\nprint((env.read(\"CI\") ?? none) ?? \"unset\")\nprint(clock.now() ?? \"no clock\")\nprint(random.next() ?? \"no random\")\nprint(secret.get(\"github.token\") ?? \"denied\")\n"
+    let grants: Vec<str> = ["fs.read(\"docs/**\")".clone(), "net.get(\"api.example.test:443\")".clone(), "process.spawn(\"/bin/echo\")".clone(), "clock.now".clone(), "random".clone(), "secret".clone(), "env.read(\"CI\")".clone()]
+    let r = m3_run_host(src, grants)
+    assert r.ok
+    let out = concat_lines(r.output.clone())
+    assert out.contains("Tempo workflow guide\n")
+    assert out.contains("denied\n")
+    assert out.contains("escape-denied\n")
+    assert out.contains("status=ok\n")
+    assert out.contains("hello from echo\n")
+    assert out.contains("unset\n")
+}
+
+test "m3 eval: function uses rows attenuate grants at run time" {
+    let src = "fn narrow() -> text uses fs.read(\"docs/public/**\") { fs.read(\"docs/guide.md\") ?? \"attenuated\" }\nfn wide() -> text uses fs.read(\"docs/**\") { fs.read(\"docs/guide.md\") ?? \"missing\" }\nprint(narrow())\nprint(wide())\n"
+    let r = m3_run_host(src, ["fs.read(\"docs/**\")".clone()])
+    assert r.ok
+    let out = concat_lines(r.output.clone())
+    assert out == "attenuated\nTempo workflow guide\n"
+}
+
+test "m3 eval: spawn, await, cancel, fn values, any, Task<T>, with" {
+    let src = "fn double(x: int) -> int { x * 2 }\nfn div_zero() -> int { 1 / 0 }\nlet f: fn(int) -> int = double\nlet t: Task<int> = spawn double(21)\nlet r = await t\ncancel t\nprint(r ?? 0)\nlet bad = spawn div_zero()\nlet br = await bad\nprint(br is err(_))\nlet a: any = 5\nprint(a)\nlet w = with ok(1) { 2 + 3 }\nprint(w ?? 0)\n"
+    let r = m3_run_host(src, Vec.new())
+    assert r.ok
+    assert concat_lines(r.output.clone()) == "42\ntrue\n5\n5\n"
+    assert r.engine == "tree-walk"
+    assert r.fallback.contains("not covered by the VM")
+}
+
+test "m3 eval: task type errors are static" {
+    match parse("fn f(t: Task<int>) -> int { await t }\n".clone()) {
+        .Ok(p) => match check(p) {
+            .Err(e) => assert e.code == "E_TYPE",
+            .Ok(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    match parse("let x = 1\ncancel x\n".clone()) {
+        .Ok(p) => match check(p) {
+            .Err(e) => assert e.code == "E_TYPE",
+            .Ok(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    match parse("fn f() -> Channel<int> { 0 }\n".clone()) {
+        .Ok(p) => match check(p) {
+            .Err(e) => assert e.code == "E_UNSUPPORTED",
+            .Ok(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "m3 eval: tempo run --report prints spans and the JSON report" {
+    provide { std.tasks.Tasks.Deterministic } {
+    let r = cmd_run_opts("pure.tempo".clone(), "let x = 1 + 2\nprint(x)\n\"done\"\n".clone(), true, true)
+    assert r.code == 0u8
+    assert r.err == ""
+    assert r.out.contains("3\n")
+    assert r.out.contains("spans:\n")
+    assert r.out.contains("#1 parent=0 run pure.tempo ok")
+    assert r.out.contains("engine: bytecode\n")
+    assert r.out.contains("\"schema\":1")
+    assert r.out.contains("\"ok\":true")
+    assert r.out.contains("\"engine\"") == false
+    let r2 = cmd_run_opts("fallback.tempo".clone(), "let r = when 1 { 1 => 2, _ => 3 }\nprint(r)\n1\n".clone(), true, true)
+    assert r2.code == 0u8
+    assert r2.out.contains("2\n")
+    assert r2.out.contains("engine: tree-walk (fallback:")
+    let r3 = cmd_run_opts("pure.tempo".clone(), "print(2)\n".clone(), false, true)
+    assert r3.out == "2\n"
+    assert !r3.out.contains("spans:")
+    }
+}
+
+test "m3 eval: parse_args accepts run --report and engine flags" {
+    match parse_args(["run".clone(), "a.tempo".clone(), "--report".clone()]) {
+        .Ok(Command.RunOpts { path, report, prefer_vm }) => {
+            assert path == "a.tempo"
+            assert report
+            assert prefer_vm
+        },
+        _ => assert false,
+    }
+    match parse_args(["run".clone(), "a.tempo".clone(), "--no-vm".clone()]) {
+        .Ok(Command.RunOpts { path, report, prefer_vm }) => {
+            assert path == "a.tempo"
+            assert !report
+            assert !prefer_vm
+        },
+        _ => assert false,
+    }
+    match parse_args(["run".clone(), "a.tempo".clone(), "--bogus".clone()]) {
+        .Err(m) => assert m.contains("unknown option"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "m3 eval: the workflow package checks with its grants and runs" {
+    let manifest_src = "Package {\n    name: \"workflow\"\n    version: \"0.1.0\"\n    entry: \"src/main.tempo\"\n    dependencies: []\n    enabled_tools: [\"read_guide\", \"fetch_status\", \"run_echo\", \"slow_call\"]\n    grants: [\n        \"fs.read(\\\"docs/**\\\")\",\n        \"net.get(\\\"api.example.test:443\\\")\",\n        \"process.spawn(\\\"/bin/echo\\\")\",\n        \"clock.now\",\n    ]\n}\n"
+    let m = match pkg_parse_manifest(manifest_src.clone()) {
+        .Ok(x) => x,
+        .Err(_) => {
+            assert false
+            match pkg_parse_manifest(manifest_src) {
+                .Ok(y) => y,
+                .Err(_) => {
+                    // unreachable: the assert above fails first
+                    let fake = PkgManifest { name: "".clone(), version: "".clone(), entry: "".clone(), deps: Vec.new(), enabled_tools: Vec.new(), grants: Vec.new() }
+                    fake
+                },
+            }
+        },
+    }
+    let lock = "tempo.lock v1\npackage workflow 0.1.0 src/main.tempo\n"
+    let pf = PkgFiles { manifest: m, main_files: [("src/main.tempo".clone(), wf_main_src())].clone(), dep_files: Vec.new(), lock_src: .Some(lock.clone()) }
+    provide { std.tasks.Tasks.Deterministic } {
+        let r = cmd_run_pkg_opts(pf, true, true)
+        assert r.code == 0u8
+        assert r.err == ""
+        assert r.out.contains("guide: Tempo workflow guide\n")
+        assert r.out.contains("status: status=ok\n")
+        assert r.out.contains("echo: hello from echo\n")
+        assert r.out.contains("picked: cached Tempo workflow guide\n")
+        assert r.out.contains("runaway: killed at deadline\n")
+        assert r.out.contains("verified: true\n")
+        assert r.out.contains("spans:\n")
+        assert r.out.contains("\"verified\":true")
+        assert r.out.contains("engine: tree-walk (fallback:")
+    }
+}

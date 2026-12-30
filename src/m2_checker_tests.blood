@@ -46,9 +46,9 @@ priv fn m2c_msg(src: str) -> str {
 
 priv fn m2c_run(src: str) -> RunReport needs { std.tasks.Tasks } {
     match parse(src.clone()) {
-        .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col },
+        .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col, engine: "tree-walk".clone(), fallback: "" },
         .Ok(p) => match check(p) {
-            .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col },
+            .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0u64, error: "${e.code}: ${e.message}", error_line: e.line, error_col: e.col, engine: "tree-walk".clone(), fallback: "" },
             .Ok(cp) => run_program(cp),
         },
     }
