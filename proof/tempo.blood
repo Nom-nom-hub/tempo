@@ -1,0 +1,2172 @@
+namespace tempo
+
+// Tempo proof slice: lexer, parser, evaluator, and a small runner.
+// This file implements the stage 1 subset described in docs/03-grammar.md.
+// It is written in Blood 0.0.26 and runs on `blood test --engine vm` and
+// `blood check`. Concurrency uses Blood's std.tasks (for_n_bounded, race,
+// with_timeout, sleep). See proof/README.md for the verified limits.
+
+// ---------------------------------------------------------------------------
+// Errors and tokens
+// ---------------------------------------------------------------------------
+
+pub struct Raised {
+    pub message: str
+    pub line: u64
+}
+
+pub enum TokKind {
+    Num(i64)
+    Dur(i64)
+    Text(str)
+    RawText(str)
+    Word(str)
+    Sym(str)
+    Nl
+    End
+}
+
+pub struct Tok {
+    pub kind: TokKind
+    pub line: u64
+}
+
+priv fn show_kind(k: TokKind) -> str {
+    match k {
+        .Num(n) => "number ${n}",
+        .Dur(ms) => "duration ${ms}ms",
+        .Text(_) => "string",
+        .RawText(_) => "raw string",
+        .Word(w) => "'${w}'",
+        .Sym(s) => "'${s}'",
+        .Nl => "newline",
+        .End => "end of input",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn is_word_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_word_char(b: u8) -> bool {
+    is_word_start(b) || is_digit(b)
+}
+
+priv fn parse_digits(text: str, radix: i64, line: u64) -> i64 fails { Raised } {
+    let val: i64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b != 95u8 {
+            let d: i64 = 0
+            if b >= 48u8 && b <= 57u8 {
+                d = (b - 48u8).to_i64()
+            } else if b >= 97u8 && b <= 102u8 {
+                d = (b - 97u8).to_i64() + 10i64
+            } else if b >= 65u8 && b <= 70u8 {
+                d = (b - 65u8).to_i64() + 10i64
+            } else {
+                fail Raised { message: "invalid digit in number literal", line: line }
+            }
+            if d >= radix {
+                fail Raised { message: "digit out of range for base ${radix}", line: line }
+            }
+            if val > 922337203685477580i64 {
+                fail Raised { message: "number literal is too large", line: line }
+            }
+            val = val * radix + d
+        }
+        i += 1u64
+    }
+    val
+}
+
+priv fn push_nl(mut toks: Vec<Tok>, line: u64) {
+    if toks.len() > 0u64 {
+        let last = toks[toks.len() - 1u64].kind.clone()
+        let is_nl = match last {
+            .Nl => true,
+            _ => false,
+        }
+        if !is_nl {
+            toks.push(Tok { kind: TokKind.Nl, line: line })
+        }
+    }
+}
+
+priv fn lex_string(src: str, start: u64, line: u64) -> (str, u64) fails { Raised } {
+    let i = start
+    let n = src.len()
+    while i < n {
+        let b = src.byte(i)
+        if b == 10u8 {
+            fail Raised { message: "newline inside a string literal", line: line }
+        }
+        if b == 92u8 {
+            i += 2u64
+        } else if b == 34u8 {
+            return (src[start..i].clone(), i + 1u64)
+        } else {
+            i += 1u64
+        }
+    }
+    fail Raised { message: "unterminated string literal", line: line }
+}
+
+priv fn lex_raw_string(src: str, start: u64, line: u64) -> (str, u64) fails { Raised } {
+    let i = start
+    let n = src.len()
+    while i < n {
+        let b = src.byte(i)
+        if b == 10u8 {
+            fail Raised { message: "newline inside a raw string literal", line: line }
+        }
+        if b == 34u8 {
+            return (src[start..i].clone(), i + 1u64)
+        }
+        i += 1u64
+    }
+    fail Raised { message: "unterminated raw string literal", line: line }
+}
+
+priv fn is_two_char_sym(two: str) -> bool {
+    two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "->" || two == "=>" || two == "??"
+}
+
+priv fn is_one_char_sym(b: u8) -> bool {
+    b == 43u8 || b == 45u8 || b == 42u8 || b == 47u8 || b == 37u8
+        || b == 60u8 || b == 62u8 || b == 61u8 || b == 58u8 || b == 44u8
+        || b == 46u8 || b == 63u8 || b == 40u8 || b == 41u8 || b == 91u8
+        || b == 93u8 || b == 123u8 || b == 125u8 || b == 59u8
+}
+
+priv fn lex_inner(src: str) -> Vec<Tok> fails { Raised } {
+    let toks: Vec<Tok> = Vec.new()
+    let n = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let depth: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            i += 1u64
+            continue
+        }
+        if b == 10u8 {
+            push_nl(mut toks, line)
+            i += 1u64
+            line += 1u64
+            continue
+        }
+        if b == 35u8 {
+            while i < n && src.byte(i) != 10u8 {
+                i += 1u64
+            }
+            continue
+        }
+        if is_digit(b) {
+            let start = i
+            let handled = false
+            if b == 48u8 && i + 1u64 < n {
+                let b1 = src.byte(i + 1u64)
+                if b1 == 120u8 || b1 == 88u8 {
+                    i += 2u64
+                    let hstart = i
+                    while i < n && (is_hex_digit(src.byte(i)) || src.byte(i) == 95u8) {
+                        i += 1u64
+                    }
+                    let val = parse_digits(src[hstart..i].clone(), 16i64, line)?
+                    toks.push(Tok { kind: TokKind.Num(val), line: line })
+                    handled = true
+                } else if b1 == 98u8 || b1 == 66u8 {
+                    i += 2u64
+                    let hstart = i
+                    while i < n && (src.byte(i) == 48u8 || src.byte(i) == 49u8 || src.byte(i) == 95u8) {
+                        i += 1u64
+                    }
+                    let val = parse_digits(src[hstart..i].clone(), 2i64, line)?
+                    toks.push(Tok { kind: TokKind.Num(val), line: line })
+                    handled = true
+                }
+            }
+            if !handled {
+                while i < n && (is_digit(src.byte(i)) || src.byte(i) == 95u8) {
+                    i += 1u64
+                }
+                let text = src[start..i].clone()
+                let base = parse_digits(text, 10i64, line)?
+                if i < n && is_word_start(src.byte(i)) {
+                    let sstart = i
+                    while i < n && is_word_char(src.byte(i)) {
+                        i += 1u64
+                    }
+                    let suffix = src[sstart..i].clone()
+                    let ms: i64 = 0
+                    if suffix == "ms" {
+                        ms = base
+                    } else if suffix == "s" {
+                        ms = base * 1000i64
+                    } else if suffix == "m" {
+                        ms = base * 60000i64
+                    } else if suffix == "h" {
+                        ms = base * 3600000i64
+                    } else if suffix == "d" {
+                        ms = base * 86400000i64
+                    } else if suffix == "us" {
+                        ms = base / 1000i64
+                    } else if suffix == "ns" {
+                        ms = base / 1000000i64
+                    } else {
+                        fail Raised { message: "unknown duration unit '${suffix}'", line: line }
+                    }
+                    toks.push(Tok { kind: TokKind.Dur(ms), line: line })
+                } else {
+                    toks.push(Tok { kind: TokKind.Num(base), line: line })
+                }
+            }
+            continue
+        }
+        if b == 34u8 {
+            let r = lex_string(src, i + 1u64, line)?
+            toks.push(Tok { kind: TokKind.Text(r.0.clone()), line: line })
+            i = r.1
+            continue
+        }
+        if b == 114u8 && i + 1u64 < n && src.byte(i + 1u64) == 34u8 {
+            let r = lex_raw_string(src, i + 2u64, line)?
+            toks.push(Tok { kind: TokKind.RawText(r.0.clone()), line: line })
+            i = r.1
+            continue
+        }
+        if is_word_start(b) {
+            let start = i
+            while i < n && is_word_char(src.byte(i)) {
+                i += 1u64
+            }
+            toks.push(Tok { kind: TokKind.Word(src[start..i].clone()), line: line })
+            continue
+        }
+        if i + 1u64 < n {
+            let two = src[i..i + 2u64].clone()
+            if is_two_char_sym(two) {
+                toks.push(Tok { kind: TokKind.Sym(two), line: line })
+                i += 2u64
+                continue
+            }
+        }
+        if is_one_char_sym(b) {
+            let s = src[i..i + 1u64].clone()
+            if s == "(" || s == "[" {
+                depth += 1u64
+            } else if s == ")" || s == "]" {
+                if depth > 0u64 {
+                    depth -= 1u64
+                }
+            }
+            toks.push(Tok { kind: TokKind.Sym(s), line: line })
+            i += 1u64
+            continue
+        }
+        fail Raised { message: "unexpected character (byte ${b})", line: line }
+    }
+    toks.push(Tok { kind: TokKind.End, line: line })
+    toks
+}
+
+pub fn lex(src: str) -> Result<Vec<Tok>, Raised> {
+    try lex_inner(src)
+}
+
+// ---------------------------------------------------------------------------
+// Syntax tree
+// ---------------------------------------------------------------------------
+
+pub struct FnDecl {
+    pub name: str
+    pub params: Vec<str>
+    pub body: Vec<Stmt>
+    pub is_tool: bool
+    pub purpose: str
+    pub version: str
+    pub uses: str
+}
+
+pub struct Program {
+    pub fns: Vec<FnDecl>
+    pub stmts: Vec<Stmt>
+}
+
+pub enum Expr {
+    Nil
+    Num(i64)
+    Dur(i64)
+    Flag(bool)
+    Text(str)
+    Interp(Vec<Expr>)
+    Var(str)
+    Bin { op: str, left: Expr, right: Expr }
+    Neg(Expr)
+    Not(Expr)
+    Call { name: str, args: Vec<Expr> }
+    Try(Expr)
+    Field { base: Expr, name: str }
+    Index { base: Expr, index: Expr }
+    List(Vec<Expr>)
+    Record(Vec<(str, Expr)>)
+    If { cond: Expr, yes: Vec<Stmt>, no: Vec<Stmt>, has_no: bool }
+    Parallel { limit: Option<Expr>, arms: Vec<(str, Expr)> }
+    All(Vec<(str, Expr)>)
+    Race(Vec<Expr>)
+    Timeout { ms: Expr, body: Vec<Stmt> }
+    Sequence(Vec<Stmt>)
+    Block(Vec<Stmt>)
+}
+
+pub enum Stmt {
+    Let { name: str, value: Expr }
+    ExprStmt(Expr)
+    Verify { cond: Expr, message: Option<Expr> }
+    Raise(Expr)
+    Return { value: Expr }
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+priv struct Parser {
+    toks: Vec<Tok>
+    pos: u64
+}
+
+priv fn p_kind(p: Parser) -> TokKind {
+    if p.pos < p.toks.len() {
+        p.toks[p.pos].kind.clone()
+    } else {
+        TokKind.End
+    }
+}
+
+priv fn p_kind2(p: Parser) -> TokKind {
+    if p.pos + 1u64 < p.toks.len() {
+        p.toks[p.pos + 1u64].kind.clone()
+    } else {
+        TokKind.End
+    }
+}
+
+priv fn p_line(p: Parser) -> u64 {
+    if p.pos < p.toks.len() {
+        p.toks[p.pos].line
+    } else {
+        0u64
+    }
+}
+
+priv fn p_bump(mut p: Parser) -> Tok {
+    let t = p.toks[p.pos].clone()
+    if p.pos + 1u64 < p.toks.len() {
+        p.pos += 1u64
+    }
+    t
+}
+
+priv fn p_at_end(p: Parser) -> bool {
+    let k = p_kind(p)
+    match k {
+        .End => true,
+        _ => false,
+    }
+}
+
+priv fn is_word(k: TokKind, w: str) -> bool {
+    match k {
+        .Word(x) => x == w,
+        _ => false,
+    }
+}
+
+priv fn is_sym(k: TokKind, s: str) -> bool {
+    match k {
+        .Sym(x) => x == s,
+        _ => false,
+    }
+}
+
+priv fn word_of(k: TokKind) -> str {
+    match k {
+        .Word(x) => x.clone(),
+        _ => "",
+    }
+}
+
+priv fn p_skip_nl(mut p: Parser) {
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        match k {
+            .Nl => {
+                p_bump(mut p)
+            }
+            _ => {
+                done = true
+            }
+        }
+    }
+}
+
+priv fn p_skip_seps(mut p: Parser) {
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        match k {
+            .Nl => {
+                p_bump(mut p)
+            }
+            .Sym(s) => {
+                if s == ";" {
+                    p_bump(mut p)
+                } else {
+                    done = true
+                }
+            }
+            _ => {
+                done = true
+            }
+        }
+    }
+}
+
+priv fn is_stmt_end(k: TokKind) -> bool {
+    match k {
+        .Nl => true,
+        .End => true,
+        .Sym(s) => s == ";" || s == "}",
+        _ => false,
+    }
+}
+
+priv fn p_expect_sym(mut p: Parser, want: str) -> Tok fails { Raised } {
+    let k = p_kind(p)
+    if is_sym(k.clone(), want) {
+        return p_bump(mut p)
+    }
+    let line = p_line(p)
+    fail Raised { message: "expected '${want}', found ${show_kind(k)}", line: line }
+}
+
+priv fn p_expect_word(mut p: Parser) -> str fails { Raised } {
+    let k = p_kind(p)
+    match k {
+        .Word(w) => {
+            p_bump(mut p)
+            return w.clone()
+        }
+        _ => {
+            let line = p_line(p)
+            fail Raised { message: "expected a name, found ${show_kind(k)}", line: line }
+        }
+    }
+}
+
+// Skip a type annotation after ':' or '->'. Stops before ',', ')', '=', '{',
+// or a newline at nesting depth zero.
+priv fn p_skip_type(mut p: Parser) {
+    let angle: u64 = 0
+    let paren: u64 = 0
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        match k {
+            .Nl => {
+                done = true
+            }
+            .End => {
+                done = true
+            }
+            .Sym(s) => {
+                if s == "{" || s == "=" || s == ";" {
+                    done = true
+                } else if s == "<" {
+                    angle += 1u64
+                    p_bump(mut p)
+                } else if s == ">" {
+                    if angle > 0u64 {
+                        angle -= 1u64
+                    }
+                    p_bump(mut p)
+                } else if s == "(" {
+                    paren += 1u64
+                    p_bump(mut p)
+                } else if s == ")" {
+                    if paren > 0u64 {
+                        paren -= 1u64
+                        p_bump(mut p)
+                    } else {
+                        done = true
+                    }
+                } else if angle == 0u64 && paren == 0u64 && (s == "," || s == ")") {
+                    done = true
+                } else {
+                    p_bump(mut p)
+                }
+            }
+            _ => {
+                p_bump(mut p)
+            }
+        }
+    }
+}
+
+// Collect the rest of a declaration clause as text. A trailing comma continues
+// the clause on the next line (as in `uses a, b,\n  c`).
+priv fn p_collect_clause(mut p: Parser) -> str {
+    let out = ""
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        match k {
+            .Nl => {
+                done = true
+            }
+            .End => {
+                done = true
+            }
+            .Sym(s) => {
+                if s == "{" {
+                    done = true
+                } else if s == "," {
+                    let nk = p_kind2(p)
+                    let next_nl = match nk {
+                        .Nl => true,
+                        _ => false,
+                    }
+                    if next_nl {
+                        p_bump(mut p)
+                        p_skip_nl(mut p)
+                    } else {
+                        if out.len() > 0u64 {
+                            out.push(" ")
+                        }
+                        out.push(",")
+                        p_bump(mut p)
+                    }
+                } else {
+                    if out.len() > 0u64 && s != "." && s != ")" && s != "]" {
+                        out.push(" ")
+                    }
+                    out.push(s.clone())
+                    p_bump(mut p)
+                }
+            }
+            .Word(w) => {
+                if out.len() > 0u64 && out.byte(out.len() - 1u64) != 46u8 {
+                    out.push(" ")
+                }
+                out.push(w.clone())
+                p_bump(mut p)
+            }
+            .Text(t) => {
+                out.push("\"")
+                out.push(t.clone())
+                out.push("\"")
+                p_bump(mut p)
+            }
+            .RawText(t) => {
+                out.push("r\"")
+                out.push(t.clone())
+                out.push("\"")
+                p_bump(mut p)
+            }
+            .Num(n) => {
+                out.push("${n}")
+                p_bump(mut p)
+            }
+            .Dur(ms) => {
+                out.push("${ms}ms")
+                p_bump(mut p)
+            }
+        }
+    }
+    out
+}
+
+priv fn p_fn_decl(mut p: Parser, is_tool: bool) -> FnDecl fails { Raised } {
+    p_bump(mut p)
+    let name = p_expect_word(mut p)?
+    p_expect_sym(mut p, "(")?
+    let params: Vec<str> = Vec.new()
+    let closing = false
+    while !closing {
+        let k = p_kind(p)
+        if is_sym(k, ")") {
+            closing = true
+        } else {
+            let pname = p_expect_word(mut p)?
+            p_expect_sym(mut p, ":")?
+            p_skip_type(mut p)
+            params.push(pname)
+            let k2 = p_kind(p)
+            if is_sym(k2, ",") {
+                p_bump(mut p)
+            } else if is_sym(k2, ")") {
+                closing = true
+            } else {
+                let line = p_line(p)
+                fail Raised { message: "expected ',' or ')' in parameter list, found ${show_kind(k2)}", line: line }
+            }
+        }
+    }
+    p_expect_sym(mut p, ")")?
+    let purpose = ""
+    let version = ""
+    let uses = ""
+    let header = false
+    while !header {
+        p_skip_nl(mut p)
+        let k = p_kind(p)
+        if is_sym(k, "{") {
+            header = true
+        } else if is_sym(k, "->") {
+            p_bump(mut p)
+            p_skip_type(mut p)
+        } else if is_word(k, "uses") {
+            p_bump(mut p)
+            uses = p_collect_clause(mut p)
+        } else if is_word(k, "purpose") {
+            p_bump(mut p)
+            let pk = p_kind(p)
+            match pk {
+                .Text(t) => {
+                    purpose = t.clone()
+                    p_bump(mut p)
+                }
+                .RawText(t) => {
+                    purpose = t.clone()
+                    p_bump(mut p)
+                }
+                _ => {
+                    let line = p_line(p)
+                    fail Raised { message: "expected a string after 'purpose', found ${show_kind(pk)}", line: line }
+                }
+            }
+        } else if is_word(k, "version") {
+            p_bump(mut p)
+            version = p_collect_clause(mut p)
+        } else if is_word(k, "raises") || is_word(k, "requires") || is_word(k, "ensures") {
+            p_bump(mut p)
+            let _skipped = p_collect_clause(mut p)
+        } else {
+            let line = p_line(p)
+            fail Raised { message: "expected '{' or a clause, found ${show_kind(k)}", line: line }
+        }
+    }
+    let body = p_block(mut p)?
+    FnDecl { name: name, params: params, body: body, is_tool: is_tool, purpose: purpose, version: version, uses: uses }
+}
+
+priv fn p_block(mut p: Parser) -> Vec<Stmt> fails { Raised } {
+    p_skip_nl(mut p)
+    let _open = p_expect_sym(mut p, "{")?
+    let stmts: Vec<Stmt> = Vec.new()
+    let done = false
+    p_skip_seps(mut p)
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k, "}") {
+            p_bump(mut p)
+            done = true
+        } else if p_at_end(p) {
+            let line = p_line(p)
+            fail Raised { message: "unexpected end of input, expected '}'", line: line }
+        } else {
+            let st = p_stmt(mut p)?
+            stmts.push(st)
+            p_skip_seps(mut p)
+        }
+    }
+    stmts
+}
+
+priv fn p_stmt(mut p: Parser) -> Stmt fails { Raised } {
+    let k = p_kind(p)
+    if is_word(k.clone(), "let") {
+        p_bump(mut p)
+        let name = p_expect_word(mut p)?
+        let k2 = p_kind(p)
+        if is_sym(k2, ":") {
+            p_bump(mut p)
+            p_skip_type(mut p)
+        }
+        let _eq = p_expect_sym(mut p, "=")?
+        let value = p_expr(mut p)?
+        return Stmt.Let { name: name, value: value }
+    }
+    if is_word(k.clone(), "verify") {
+        p_bump(mut p)
+        let cond = p_expr(mut p)?
+        let k2 = p_kind(p)
+        if is_word(k2, "else") {
+            p_bump(mut p)
+            let k3 = p_kind(p)
+            if is_word(k3, "raise") {
+                p_bump(mut p)
+                let msg = p_expr(mut p)?
+                return Stmt.Verify { cond: cond, message: .Some(msg) }
+            }
+            let line = p_line(p)
+            fail Raised { message: "only 'verify ... else raise ...' is supported in this slice", line: line }
+        }
+        return Stmt.Verify { cond: cond, message: .None }
+    }
+    if is_word(k.clone(), "raise") {
+        p_bump(mut p)
+        let e = p_expr(mut p)?
+        return Stmt.Raise(e)
+    }
+    if is_word(k.clone(), "return") {
+        p_bump(mut p)
+        let k2 = p_kind(p)
+        if is_stmt_end(k2) {
+            return Stmt.Return { value: Expr.Nil }
+        }
+        let e = p_expr(mut p)?
+        return Stmt.Return { value: e }
+    }
+    let e = p_expr(mut p)?
+    Stmt.ExprStmt(e)
+}
+
+priv fn parse_program(mut p: Parser) -> Program fails { Raised } {
+    let fns: Vec<FnDecl> = Vec.new()
+    let stmts: Vec<Stmt> = Vec.new()
+    p_skip_seps(mut p)
+    let done = false
+    while !done {
+        if p_at_end(p) {
+            done = true
+        } else {
+            let k = p_kind(p)
+            if is_word(k.clone(), "pub") {
+                p_bump(mut p)
+                let k2 = p_kind(p)
+                if is_word(k2.clone(), "fn") {
+                    fns.push(p_fn_decl(mut p, false)?)
+                } else if is_word(k2, "tool") {
+                    fns.push(p_fn_decl(mut p, true)?)
+                } else {
+                    let line = p_line(p)
+                    fail Raised { message: "expected 'fn' or 'tool' after 'pub', found ${show_kind(k2)}", line: line }
+                }
+            } else if is_word(k.clone(), "fn") {
+                fns.push(p_fn_decl(mut p, false)?)
+            } else if is_word(k, "tool") {
+                fns.push(p_fn_decl(mut p, true)?)
+            } else if is_word(k.clone(), "record") || is_word(k.clone(), "enum") || is_word(k.clone(), "agent") || is_word(k.clone(), "memory") || is_word(k.clone(), "session") || is_word(k.clone(), "revise") || is_word(k.clone(), "test") || is_word(k.clone(), "workflow") || is_word(k.clone(), "module") || is_word(k.clone(), "import") {
+                let line = p_line(p)
+                fail Raised { message: "declaration '${word_of(k)}' is not in the stage 1 proof subset", line: line }
+            } else {
+                let st = p_stmt(mut p)?
+                stmts.push(st)
+            }
+            p_skip_seps(mut p)
+        }
+    }
+    Program { fns: fns, stmts: stmts }
+}
+
+priv fn p_expr(mut p: Parser) -> Expr fails { Raised } {
+    p_or(mut p)?
+}
+
+priv fn p_or(mut p: Parser) -> Expr fails { Raised } {
+    let left = p_and(mut p)?
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_word(k, "or") {
+            p_bump(mut p)
+            let right = p_and(mut p)?
+            left = Expr.Bin { op: "or", left: left, right: right }
+        } else {
+            done = true
+        }
+    }
+    left
+}
+
+priv fn p_and(mut p: Parser) -> Expr fails { Raised } {
+    let left = p_not(mut p)?
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_word(k, "and") {
+            p_bump(mut p)
+            let right = p_not(mut p)?
+            left = Expr.Bin { op: "and", left: left, right: right }
+        } else {
+            done = true
+        }
+    }
+    left
+}
+
+priv fn p_not(mut p: Parser) -> Expr fails { Raised } {
+    let k = p_kind(p)
+    if is_word(k, "not") {
+        p_bump(mut p)
+        return Expr.Not(p_not(mut p)?)
+    }
+    p_cmp(mut p)?
+}
+
+priv fn p_cmp(mut p: Parser) -> Expr fails { Raised } {
+    let left = p_add(mut p)?
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        let is_cmp = match k.clone() {
+            .Sym(s) => s == "==" || s == "!=" || s == "<" || s == "<=" || s == ">" || s == ">=",
+            _ => false,
+        }
+        if is_cmp {
+            let op = word_of_sym(k.clone())
+            p_bump(mut p)
+            let right = p_add(mut p)?
+            left = Expr.Bin { op: op, left: left, right: right }
+        } else {
+            done = true
+        }
+    }
+    left
+}
+
+priv fn word_of_sym(k: TokKind) -> str {
+    match k {
+        .Sym(s) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn p_add(mut p: Parser) -> Expr fails { Raised } {
+    let left = p_mul(mut p)?
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k.clone(), "+") || is_sym(k.clone(), "-") {
+            let op = word_of_sym(k)
+            p_bump(mut p)
+            let right = p_mul(mut p)?
+            left = Expr.Bin { op: op, left: left, right: right }
+        } else {
+            done = true
+        }
+    }
+    left
+}
+
+priv fn p_mul(mut p: Parser) -> Expr fails { Raised } {
+    let left = p_unary(mut p)?
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k.clone(), "*") || is_sym(k.clone(), "/") || is_sym(k.clone(), "%") {
+            let op = word_of_sym(k)
+            p_bump(mut p)
+            let right = p_unary(mut p)?
+            left = Expr.Bin { op: op, left: left, right: right }
+        } else {
+            done = true
+        }
+    }
+    left
+}
+
+priv fn p_unary(mut p: Parser) -> Expr fails { Raised } {
+    let k = p_kind(p)
+    if is_sym(k, "-") {
+        p_bump(mut p)
+        return Expr.Neg(p_unary(mut p)?)
+    }
+    p_postfix(mut p)?
+}
+
+priv fn p_postfix(mut p: Parser) -> Expr fails { Raised } {
+    let base = p_primary(mut p)?
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k.clone(), "(") {
+            let name = match base.clone() {
+                .Var(n) => n,
+                _ => {
+                    let line = p_line(p)
+                    fail Raised { message: "only named functions can be called in this slice", line: line }
+                }
+            }
+            p_bump(mut p)
+            let args = p_call_args(mut p)?
+            base = Expr.Call { name: name, args: args }
+        } else if is_sym(k, ".") {
+            p_bump(mut p)
+            let field = p_expect_word(mut p)?
+            base = Expr.Field { base: base, name: field }
+        } else if is_sym(k, "[") {
+            p_bump(mut p)
+            let idx = p_expr(mut p)?
+            let _close = p_expect_sym(mut p, "]")?
+            base = Expr.Index { base: base, index: idx }
+        } else if is_sym(k, "?") {
+            p_bump(mut p)
+            base = Expr.Try(base)
+        } else {
+            done = true
+        }
+    }
+    base
+}
+
+priv fn p_call_args(mut p: Parser) -> Vec<Expr> fails { Raised } {
+    let args: Vec<Expr> = Vec.new()
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k, ")") {
+            p_bump(mut p)
+            done = true
+        } else {
+            let a = p_expr(mut p)?
+            args.push(a)
+            let k2 = p_kind(p)
+            if is_sym(k2, ",") {
+                p_bump(mut p)
+            } else if is_sym(k2, ")") {
+                p_bump(mut p)
+                done = true
+            } else {
+                let line = p_line(p)
+                fail Raised { message: "expected ',' or ')' in arguments, found ${show_kind(k2)}", line: line }
+            }
+        }
+    }
+    args
+}
+
+// Parse the raw text of a "..." token: decode escapes and split ${...} parts.
+priv fn p_string(raw: str, line: u64) -> Expr fails { Raised } {
+    let parts: Vec<Expr> = Vec.new()
+    let cur = ""
+    let n = raw.len()
+    let i: u64 = 0
+    let seg: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            if seg < i {
+                cur.push(raw[seg..i])
+            }
+            let e = raw.byte(i + 1u64)
+            if e == 110u8 {
+                cur.push("\n")
+            } else if e == 116u8 {
+                cur.push("\t")
+            } else if e == 114u8 {
+                cur.push("\r")
+            } else if e == 92u8 {
+                cur.push("\\")
+            } else if e == 34u8 {
+                cur.push("\"")
+            } else if e == 36u8 {
+                cur.push("$")
+            } else if e == 123u8 {
+                cur.push("{")
+            } else if e == 125u8 {
+                cur.push("}")
+            } else {
+                fail Raised { message: "unknown escape sequence in string", line: line }
+            }
+            i += 2u64
+            seg = i
+        } else if b == 36u8 && i + 1u64 < n && raw.byte(i + 1u64) == 123u8 {
+            if seg < i {
+                cur.push(raw[seg..i])
+            }
+            if cur.len() > 0u64 {
+                parts.push(Expr.Text(cur.clone()))
+                let empty = ""
+                cur = empty
+            }
+            let start = i + 2u64
+            let j = start
+            let closed = false
+            while j < n && !closed {
+                if raw.byte(j) == 125u8 {
+                    closed = true
+                } else {
+                    j += 1u64
+                }
+            }
+            if !closed {
+                fail Raised { message: "unterminated $${...} in string literal", line: line }
+            }
+            let inner = raw[start..j].clone()
+            let sub = p_parse_subexpr(inner, line)?
+            parts.push(sub)
+            i = j + 1u64
+            seg = i
+        } else {
+            i += 1u64
+        }
+    }
+    if seg < n {
+        cur.push(raw[seg..n])
+    }
+    if parts.len() == 0u64 {
+        return Expr.Text(cur.clone())
+    }
+    if cur.len() > 0u64 {
+        parts.push(Expr.Text(cur.clone()))
+    }
+    if parts.len() == 1u64 {
+        match parts[0].clone() {
+            .Text(t) => return Expr.Text(t),
+            _ => {}
+        }
+    }
+    Expr.Interp(parts)
+}
+
+priv fn p_parse_subexpr(text: str, line: u64) -> Expr fails { Raised } {
+    let toks = lex_inner(text)?
+    let p = Parser { toks: toks, pos: 0u64 }
+    let e = p_expr(mut p)?
+    p_skip_nl(mut p)
+    if !p_at_end(p) {
+        let k = p_kind(p)
+        fail Raised { message: "unexpected ${show_kind(k)} in $${...} expression", line: line }
+    }
+    e
+}
+
+priv fn p_primary(mut p: Parser) -> Expr fails { Raised } {
+    let k = p_kind(p)
+    let line = p_line(p)
+    match k.clone() {
+        .Num(n) => {
+            p_bump(mut p)
+            return Expr.Num(n)
+        }
+        .Dur(ms) => {
+            p_bump(mut p)
+            return Expr.Dur(ms)
+        }
+        .Text(raw) => {
+            p_bump(mut p)
+            return p_string(raw, line)?
+        }
+        .RawText(raw) => {
+            p_bump(mut p)
+            return Expr.Text(raw)
+        }
+        .Word(w) => {
+            if w == "true" {
+                p_bump(mut p)
+                return Expr.Flag(true)
+            }
+            if w == "false" {
+                p_bump(mut p)
+                return Expr.Flag(false)
+            }
+            if w == "if" {
+                p_bump(mut p)
+                return p_if(mut p)?
+            }
+            if w == "parallel" {
+                p_bump(mut p)
+                return p_parallel(mut p)?
+            }
+            if w == "all" {
+                p_bump(mut p)
+                return p_all(mut p)?
+            }
+            if w == "race" {
+                p_bump(mut p)
+                return p_race(mut p)?
+            }
+            if w == "sequence" {
+                p_bump(mut p)
+                let body = p_block(mut p)?
+                return Expr.Sequence(body)
+            }
+            if w == "timeout" {
+                p_bump(mut p)
+                let _open = p_expect_sym(mut p, "(")?
+                let ms = p_expr(mut p)?
+                let _close = p_expect_sym(mut p, ")")?
+                let body = p_block(mut p)?
+                return Expr.Timeout { ms: ms, body: body }
+            }
+            if w == "let" || w == "verify" || w == "raise" || w == "return" || w == "else" || w == "then" || w == "when" {
+                fail Raised { message: "unexpected keyword '${w}' in expression", line: line }
+            }
+            p_bump(mut p)
+            return Expr.Var(w)
+        }
+        .Sym(s) => {
+            if s == "(" {
+                p_bump(mut p)
+                let inner = p_expr(mut p)?
+                let _close = p_expect_sym(mut p, ")")?
+                return inner
+            }
+            if s == "[" {
+                p_bump(mut p)
+                return p_list(mut p)?
+            }
+            if s == "{" {
+                return p_record(mut p)?
+            }
+            fail Raised { message: "unexpected '${s}' in expression", line: line }
+        }
+        .Nl => {
+            fail Raised { message: "unexpected newline in expression", line: line }
+        }
+        .End => {
+            fail Raised { message: "unexpected end of input in expression", line: line }
+        }
+    }
+}
+
+priv fn p_list(mut p: Parser) -> Expr fails { Raised } {
+    let items: Vec<Expr> = Vec.new()
+    p_skip_nl(mut p)
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k, "]") {
+            p_bump(mut p)
+            done = true
+        } else {
+            let e = p_expr(mut p)?
+            items.push(e)
+            let k2 = p_kind(p)
+            if is_sym(k2, ",") {
+                p_bump(mut p)
+                p_skip_nl(mut p)
+            } else if is_sym(k2, "]") {
+                p_bump(mut p)
+                done = true
+            } else {
+                let line = p_line(p)
+                fail Raised { message: "expected ',' or ']' in list, found ${show_kind(k2)}", line: line }
+            }
+        }
+    }
+    Expr.List(items)
+}
+
+priv fn p_record(mut p: Parser) -> Expr fails { Raised } {
+    let _open = p_expect_sym(mut p, "{")?
+    let fields: Vec<(str, Expr)> = Vec.new()
+    p_skip_seps(mut p)
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k, "}") {
+            p_bump(mut p)
+            done = true
+        } else {
+            let name = p_expect_word(mut p)?
+            let _colon = p_expect_sym(mut p, ":")?
+            let value = p_expr(mut p)?
+            fields.push((name, value))
+            p_skip_seps(mut p)
+            let k2 = p_kind(p)
+            if is_sym(k2, ",") {
+                p_bump(mut p)
+                p_skip_seps(mut p)
+            } else if is_sym(k2, "}") {
+                p_bump(mut p)
+                done = true
+            } else {
+                let line = p_line(p)
+                fail Raised { message: "expected ',' or '}' in record literal, found ${show_kind(k2)}", line: line }
+            }
+        }
+    }
+    Expr.Record(fields)
+}
+
+priv fn p_if(mut p: Parser) -> Expr fails { Raised } {
+    let cond = p_expr(mut p)?
+    let yes = p_block(mut p)?
+    p_skip_nl(mut p)
+    let k = p_kind(p)
+    if is_word(k, "else") {
+        p_bump(mut p)
+        p_skip_nl(mut p)
+        let k2 = p_kind(p)
+        if is_word(k2, "if") {
+            p_bump(mut p)
+            let nested = p_if(mut p)?
+            let no: Vec<Stmt> = [Stmt.ExprStmt(nested)]
+            return Expr.If { cond: cond, yes: yes, no: no, has_no: true }
+        }
+        let no = p_block(mut p)?
+        return Expr.If { cond: cond, yes: yes, no: no, has_no: true }
+    }
+    let empty: Vec<Stmt> = Vec.new()
+    Expr.If { cond: cond, yes: yes, no: empty, has_no: false }
+}
+
+priv fn p_named_entries(mut p: Parser) -> Vec<(str, Expr)> fails { Raised } {
+    p_skip_nl(mut p)
+    let _open = p_expect_sym(mut p, "{")?
+    let arms: Vec<(str, Expr)> = Vec.new()
+    p_skip_seps(mut p)
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k, "}") {
+            p_bump(mut p)
+            done = true
+        } else {
+            let name = p_expect_word(mut p)?
+            let _colon = p_expect_sym(mut p, ":")?
+            let value = p_expr(mut p)?
+            arms.push((name, value))
+            p_skip_seps(mut p)
+            let k2 = p_kind(p)
+            if is_sym(k2, ",") {
+                p_bump(mut p)
+                p_skip_seps(mut p)
+            } else if is_sym(k2, "}") {
+                p_bump(mut p)
+                done = true
+            } else {
+                let line = p_line(p)
+                fail Raised { message: "expected ',' or '}' in block entries, found ${show_kind(k2)}", line: line }
+            }
+        }
+    }
+    arms
+}
+
+priv fn p_parallel(mut p: Parser) -> Expr fails { Raised } {
+    let limit: Option<Expr> = .None
+    let k = p_kind(p)
+    if is_sym(k, "(") {
+        p_bump(mut p)
+        let _kw = p_expect_word(mut p)?
+        let _colon = p_expect_sym(mut p, ":")?
+        let expr = p_expr(mut p)?
+        let _close = p_expect_sym(mut p, ")")?
+        limit = .Some(expr)
+    }
+    let arms = p_named_entries(mut p)?
+    Expr.Parallel { limit: limit, arms: arms }
+}
+
+priv fn p_all(mut p: Parser) -> Expr fails { Raised } {
+    let arms = p_named_entries(mut p)?
+    Expr.All(arms)
+}
+
+priv fn p_race(mut p: Parser) -> Expr fails { Raised } {
+    p_skip_nl(mut p)
+    let _open = p_expect_sym(mut p, "{")?
+    let arms: Vec<Expr> = Vec.new()
+    p_skip_seps(mut p)
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if is_sym(k, "}") {
+            p_bump(mut p)
+            done = true
+        } else {
+            let k1 = p_kind(p)
+            let k2 = p_kind2(p)
+            let named = match k1 {
+                .Word(_) => is_sym(k2, ":"),
+                _ => false,
+            }
+            if named {
+                let _name = p_expect_word(mut p)?
+                let _colon = p_expect_sym(mut p, ":")?
+            }
+            let value = p_expr(mut p)?
+            arms.push(value)
+            p_skip_seps(mut p)
+            let kn = p_kind(p)
+            if is_sym(kn, ",") {
+                p_bump(mut p)
+                p_skip_seps(mut p)
+            } else if is_sym(kn, "}") {
+                p_bump(mut p)
+                done = true
+            } else {
+                let line = p_line(p)
+                fail Raised { message: "expected ',' or '}' in race, found ${show_kind(kn)}", line: line }
+            }
+        }
+    }
+    if arms.len() != 2u64 {
+        let line = p_line(p)
+        fail Raised { message: "race in this slice takes exactly two arms, found ${arms.len()}", line: line }
+    }
+    Expr.Race(arms)
+}
+
+pub fn parse(src: str) -> Result<Program, Raised> {
+    let toks = match lex(src) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let p = Parser { toks: toks, pos: 0u64 }
+    try parse_program(mut p)
+}
+
+// ---------------------------------------------------------------------------
+// Values and environment
+// ---------------------------------------------------------------------------
+
+pub enum Value {
+    Nil
+    Flag(bool)
+    Num(i64)
+    Text(str)
+    Lst(Vec<Value>)
+    Rec(Vec<(str, Value)>)
+    Good(Value)
+    Bad(str)
+    Late
+    Stopped
+}
+
+priv struct Env {
+    vars: Vec<(str, Value)>
+}
+
+pub struct Evaluated {
+    pub val: Value
+    pub out: Vec<str>
+    pub steps: i64
+}
+
+priv fn env_get(env: Env, name: str) -> Option<Value> {
+    let i: u64 = 0
+    let found: Option<Value> = .None
+    while i < env.vars.len() {
+        if env.vars[i].0 == name {
+            found = .Some(env.vars[i].1.clone())
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn env_set(mut env: Env, name: str, v: Value) {
+    let i: u64 = 0
+    let done = false
+    while i < env.vars.len() && !done {
+        if env.vars[i].0 == name {
+            env.vars[i].1 = v.clone()
+            done = true
+        }
+        i += 1u64
+    }
+    if !done {
+        env.vars.push((name.clone(), v.clone()))
+    }
+}
+
+priv fn show_val(v: Value) -> str {
+    match v {
+        .Nil => "()",
+        .Flag(b) => if b { "true" } else { "false" },
+        .Num(n) => "${n}",
+        .Text(t) => t.clone(),
+        .Lst(xs) => {
+            let s = "["
+            let i: u64 = 0
+            for x in xs {
+                if i > 0u64 {
+                    s.push(", ")
+                }
+                s.push(show_val(x))
+                i += 1u64
+            }
+            s.push("]")
+            s
+        }
+        .Rec(fs) => {
+            let s = "{"
+            let i: u64 = 0
+            for f in fs {
+                if i > 0u64 {
+                    s.push(", ")
+                }
+                s.push(f.0.clone())
+                s.push(": ")
+                s.push(show_val(f.1))
+                i += 1u64
+            }
+            s.push("}")
+            s
+        }
+        .Good(x) => "ok(${show_val(x)})",
+        .Bad(m) => "err(${m})",
+        .Late => "err(Timeout)",
+        .Stopped => "err(Cancelled)",
+    }
+}
+
+priv fn value_eq(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (Value.Nil, Value.Nil) => true,
+        (Value.Flag(x), Value.Flag(y)) => x == y,
+        (Value.Num(x), Value.Num(y)) => x == y,
+        (Value.Text(x), Value.Text(y)) => x == y,
+        (Value.Lst(xs), Value.Lst(ys)) => {
+            let same = xs.len() == ys.len()
+            let i: u64 = 0
+            while same && i < xs.len() {
+                if !value_eq(xs[i], ys[i]) {
+                    same = false
+                }
+                i += 1u64
+            }
+            same
+        }
+        (Value.Rec(xs), Value.Rec(ys)) => {
+            let same = xs.len() == ys.len()
+            let i: u64 = 0
+            while same && i < xs.len() {
+                if xs[i].0 != ys[i].0 || !value_eq(xs[i].1, ys[i].1) {
+                    same = false
+                }
+                i += 1u64
+            }
+            same
+        }
+        (Value.Good(x), Value.Good(y)) => value_eq(x, y),
+        (Value.Bad(x), Value.Bad(y)) => x == y,
+        (Value.Late, Value.Late) => true,
+        (Value.Stopped, Value.Stopped) => true,
+        _ => false,
+    }
+}
+
+priv fn wrap_outcome(v: Value) -> Value {
+    match v {
+        .Good(_) => v.clone(),
+        .Bad(_) => v.clone(),
+        .Late => v.clone(),
+        .Stopped => v.clone(),
+        _ => Value.Good(v.clone()),
+    }
+}
+
+priv fn merge(mut a: Evaluated, b: Evaluated) {
+    for line in b.out {
+        a.out.push(line.clone())
+    }
+    a.steps += b.steps
+}
+
+priv fn fresh(v: Value) -> Evaluated {
+    Evaluated { val: v.clone(), out: Vec.new(), steps: 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluator
+// ---------------------------------------------------------------------------
+
+priv fn eval_expr(e: Expr, env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    match e {
+        .Nil => fresh(Value.Nil),
+        .Num(n) => fresh(Value.Num(n)),
+        .Dur(ms) => fresh(Value.Num(ms)),
+        .Flag(b) => fresh(Value.Flag(b)),
+        .Text(t) => fresh(Value.Text(t.clone())),
+        .Block(stmts) => eval_block(stmts, env, reg)?,
+        .Var(name) => {
+            match env_get(env, name) {
+                .Some(v) => fresh(v),
+                .None => fail Raised { message: "unknown name '${name}'", line: 0u64 },
+            }
+        }
+        .Interp(parts) => {
+            let acc = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+            let s = ""
+            for part in parts {
+                let ev = eval_expr(part.clone(), env, reg)?
+                merge(mut acc, ev)
+                s.push(show_val(ev.val.clone()))
+                acc.steps += 1
+            }
+            acc.val = Value.Text(s)
+            acc
+        }
+        .Bin { op, left, right } => eval_bin(op, left, right, env, reg)?,
+        .Neg(inner) => {
+            let ev = eval_expr(inner, env, reg)?
+            let v = ev.val.clone()
+            match v {
+                .Num(n) => {
+                    let out = ev
+                    out.val = Value.Num(0i64 - n)
+                    out.steps += 1
+                    out
+                }
+                _ => fail Raised { message: "unary '-' needs a number", line: 0u64 },
+            }
+        }
+        .Not(inner) => {
+            let ev = eval_expr(inner, env, reg)?
+            let v = ev.val.clone()
+            match v {
+                .Flag(b) => {
+                    let out = ev
+                    out.val = Value.Flag(!b)
+                    out.steps += 1
+                    out
+                }
+                _ => fail Raised { message: "'not' needs a bool", line: 0u64 },
+            }
+        }
+        .Call { name, args } => eval_call(name, args, env, reg)?,
+        .Try(inner) => {
+            let ev = eval_expr(inner, env, reg)?
+            let v = ev.val.clone()
+            match v {
+                .Good(x) => {
+                    let out = ev
+                    out.val = x
+                    out.steps += 1
+                    out
+                }
+                .Bad(m) => fail Raised { message: if m == "" { "error" } else { m }, line: 0u64 },
+                .Late => fail Raised { message: "timed out", line: 0u64 },
+                .Stopped => fail Raised { message: "cancelled", line: 0u64 },
+                _ => fail Raised { message: "'?' needs an Outcome value", line: 0u64 },
+            }
+        }
+        .Field { base, name } => {
+            let ev = eval_expr(base, env, reg)?
+            let v = ev.val.clone()
+            match v {
+                .Rec(fs) => {
+                    let i: u64 = 0
+                    let hit = false
+                    while i < fs.len() && !hit {
+                        if fs[i].0 == name {
+                            hit = true
+                            ev.val = fs[i].1.clone()
+                        } else {
+                            i += 1u64
+                        }
+                    }
+                    if !hit {
+                        fail Raised { message: "record has no field '${name}'", line: 0u64 }
+                    }
+                    ev.steps += 1
+                    ev
+                }
+                _ => fail Raised { message: "field access needs a record", line: 0u64 },
+            }
+        }
+        .Index { base, index } => {
+            let ev = eval_expr(base, env, reg)?
+            let iv = eval_expr(index, env, reg)?
+            let acc = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+            merge(mut acc, ev)
+            merge(mut acc, iv)
+            let idx = match iv.val.clone() {
+                .Num(n) => n,
+                _ => fail Raised { message: "index must be a number", line: 0u64 },
+            }
+            let coll = ev.val.clone()
+            match coll {
+                .Lst(xs) => {
+                    if idx < 0i64 || idx.to_u64() >= xs.len() {
+                        fail Raised { message: "index out of range", line: 0u64 }
+                    }
+                    acc.val = xs[idx.to_u64()].clone()
+                }
+                _ => fail Raised { message: "indexing needs a list", line: 0u64 },
+            }
+            acc.steps += 1
+            acc
+        }
+        .List(items) => {
+            let acc = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+            let vals: Vec<Value> = Vec.new()
+            for item in items {
+                let ev = eval_expr(item.clone(), env, reg)?
+                merge(mut acc, ev)
+                vals.push(ev.val.clone())
+                acc.steps += 1
+            }
+            acc.val = Value.Lst(vals)
+            acc
+        }
+        .Record(fields) => {
+            let acc = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+            let vals: Vec<(str, Value)> = Vec.new()
+            for f in fields {
+                let ev = eval_expr(f.1.clone(), env, reg)?
+                merge(mut acc, ev)
+                vals.push((f.0.clone(), ev.val.clone()))
+                acc.steps += 1
+            }
+            acc.val = Value.Rec(vals)
+            acc
+        }
+        .If { cond, yes, no, has_no } => {
+            let ce = eval_expr(cond, env, reg)?
+            let cb = match ce.val.clone() {
+                .Flag(f) => f,
+                _ => fail Raised { message: "if condition must be a bool", line: 0u64 },
+            }
+            let acc = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+            merge(mut acc, ce)
+            if cb {
+                let ev = eval_block(yes, env, reg)?
+                merge(mut acc, ev)
+                acc.val = ev.val.clone()
+            } else if has_no {
+                let ev = eval_block(no, env, reg)?
+                merge(mut acc, ev)
+                acc.val = ev.val.clone()
+            }
+            acc.steps += 1
+            acc
+        }
+        .Parallel { limit, arms } => eval_parallel(limit, arms, env, reg)?,
+        .All(arms) => eval_all(arms, env, reg)?,
+        .Race(arms) => eval_race(arms, env, reg)?,
+        .Timeout { ms, body } => eval_timeout(ms, body, env, reg)?,
+        .Sequence(stmts) => eval_sequence(stmts, env, reg)?,
+    }
+}
+
+priv fn eval_bin(op: str, left: Expr, right: Expr, env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    if op == "and" || op == "or" {
+        let l = eval_expr(left, env, reg)?
+        let lb = match l.val.clone() {
+            .Flag(b) => b,
+            _ => fail Raised { message: "operand of '${op}' must be a bool", line: 0u64 },
+        }
+        if op == "and" && !lb {
+            l.val = Value.Flag(false)
+            return l
+        }
+        if op == "or" && lb {
+            l.val = Value.Flag(true)
+            return l
+        }
+        let r = eval_expr(right, env, reg)?
+        let rb = match r.val.clone() {
+            .Flag(b) => b,
+            _ => fail Raised { message: "operand of '${op}' must be a bool", line: 0u64 },
+        }
+        merge(mut l, r)
+        l.val = Value.Flag(rb)
+        l.steps += 1
+        return l
+    }
+    let a = eval_expr(left, env, reg)?
+    let b = eval_expr(right, env, reg)?
+    let av = a.val.clone()
+    let bv = b.val.clone()
+    let out = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+    merge(mut out, a)
+    merge(mut out, b)
+    if op == "==" {
+        out.val = Value.Flag(value_eq(av, bv))
+    } else if op == "!=" {
+        out.val = Value.Flag(!value_eq(av, bv))
+    } else if op == "+" {
+        match (av, bv) {
+            (Value.Num(x), Value.Num(y)) => {
+                out.val = Value.Num(x.wrapping_add(y))
+            }
+            (Value.Text(x), Value.Text(y)) => {
+                let s = x.clone()
+                s.push(y)
+                out.val = Value.Text(s)
+            }
+            _ => fail Raised { message: "'+' needs two numbers or two texts", line: 0u64 },
+        }
+    } else if op == "-" {
+        match (av, bv) {
+            (Value.Num(x), Value.Num(y)) => {
+                out.val = Value.Num(x.wrapping_sub(y))
+            }
+            _ => fail Raised { message: "'-' needs two numbers", line: 0u64 },
+        }
+    } else if op == "*" {
+        match (av, bv) {
+            (Value.Num(x), Value.Num(y)) => {
+                out.val = Value.Num(x.wrapping_mul(y))
+            }
+            _ => fail Raised { message: "'*' needs two numbers", line: 0u64 },
+        }
+    } else if op == "/" {
+        match (av, bv) {
+            (Value.Num(x), Value.Num(y)) => {
+                if y == 0i64 {
+                    fail Raised { message: "division by zero", line: 0u64 }
+                }
+                out.val = Value.Num(x / y)
+            }
+            _ => fail Raised { message: "'/' needs two numbers", line: 0u64 },
+        }
+    } else if op == "%" {
+        match (av, bv) {
+            (Value.Num(x), Value.Num(y)) => {
+                if y == 0i64 {
+                    fail Raised { message: "remainder by zero", line: 0u64 }
+                }
+                out.val = Value.Num(x % y)
+            }
+            _ => fail Raised { message: "'%' needs two numbers", line: 0u64 },
+        }
+    } else {
+        let lv = match av {
+            Value.Num(x) => x,
+            _ => fail Raised { message: "'${op}' needs two numbers", line: 0u64 },
+        }
+        let rv = match bv {
+            Value.Num(y) => y,
+            _ => fail Raised { message: "'${op}' needs two numbers", line: 0u64 },
+        }
+        let res = false
+        if op == "<" {
+            res = lv < rv
+        } else if op == "<=" {
+            res = lv <= rv
+        } else if op == ">" {
+            res = lv > rv
+        } else {
+            res = lv >= rv
+        }
+        out.val = Value.Flag(res)
+    }
+    out.steps += 1
+    out
+}
+
+priv fn eval_call(name: str, args: Vec<Expr>, env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    let acc = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+    let argv: Vec<Value> = Vec.new()
+    for a in args {
+        let ev = eval_expr(a.clone(), env, reg)?
+        merge(mut acc, ev)
+        argv.push(ev.val.clone())
+    }
+    if name == "print" {
+        if argv.len() != 1u64 {
+            fail Raised { message: "print takes 1 argument", line: 0u64 }
+        }
+        acc.out.push(show_val(argv[0].clone()))
+        acc.val = Value.Nil
+        acc.steps += 1
+        return acc
+    }
+    if name == "sleep" {
+        if argv.len() != 1u64 {
+            fail Raised { message: "sleep takes 1 argument (milliseconds)", line: 0u64 }
+        }
+        let ms = match argv[0].clone() {
+            Value.Num(n) => n,
+            _ => fail Raised { message: "sleep needs a duration or number of milliseconds", line: 0u64 },
+        }
+        if ms > 0i64 {
+            std.tasks.sleep(std.time.millis(ms)) ?? ()
+        }
+        acc.val = Value.Nil
+        acc.steps += 1
+        return acc
+    }
+    if name == "len" {
+        if argv.len() != 1u64 {
+            fail Raised { message: "len takes 1 argument", line: 0u64 }
+        }
+        let n = match argv[0].clone() {
+            Value.Text(t) => t.len().to_i64(),
+            Value.Lst(xs) => xs.len().to_i64(),
+            Value.Rec(fs) => fs.len().to_i64(),
+            _ => fail Raised { message: "len needs a text, list, or record", line: 0u64 },
+        }
+        acc.val = Value.Num(n)
+        acc.steps += 1
+        return acc
+    }
+    if name == "str" {
+        if argv.len() != 1u64 {
+            fail Raised { message: "str takes 1 argument", line: 0u64 }
+        }
+        acc.val = Value.Text(show_val(argv[0].clone()))
+        acc.steps += 1
+        return acc
+    }
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < reg.len() && idx == .None {
+        if reg[i].name == name {
+            idx = .Some(i)
+        }
+        i += 1u64
+    }
+    let di = match idx {
+        .Some(k) => k,
+        .None => fail Raised { message: "unknown function '${name}'", line: 0u64 },
+    }
+    let params = reg[di].params.clone()
+    if argv.len() != params.len() {
+        fail Raised { message: "'${name}' takes ${params.len()} argument(s), got ${argv.len()}", line: 0u64 }
+    }
+    let penv = Env { vars: Vec.new() }
+    let k: u64 = 0
+    while k < params.len() {
+        penv.vars.push((params[k].clone(), argv[k].clone()))
+        k += 1u64
+    }
+    let ev = eval_fn_body(reg[di].body, penv, reg)?
+    merge(mut acc, ev)
+    acc.val = ev.val.clone()
+    acc.steps += 1
+    acc
+}
+
+// Callback boundary for parallel and all arms. It is the single function that
+// the for_n_bounded closure calls; it calls eval_expr directly (see the linker
+// note in proof/README.md).
+priv fn eval_arm(e: Expr, env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } {
+    let r: Result<Evaluated, Raised> = try eval_expr(e, env, reg)
+    match r {
+        .Ok(ev) => {
+            let out = ev
+            out.val = wrap_outcome(out.val.clone())
+            out
+        }
+        .Err(err) => Evaluated { val: Value.Bad(err.message.clone()), out: Vec.new(), steps: 1 },
+    }
+}
+
+priv fn eval_parallel(limit: Option<Expr>, arms: Vec<(str, Expr)>, env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    let acc = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+    let n = arms.len()
+    let lim: u64 = n
+    match limit {
+        .Some(le) => {
+            let lev = eval_expr(le, env, reg)?
+            merge(mut acc, lev)
+            let lv = match lev.val.clone() {
+                .Num(k) => k,
+                _ => fail Raised { message: "parallel limit must be a number", line: 0u64 },
+            }
+            if lv < 1i64 {
+                fail Raised { message: "parallel limit must be at least 1", line: 0u64 }
+            }
+            lim = lv.to_u64()
+        }
+        .None => {}
+    }
+    let workers = if lim == 0u64 { 1u64 } else { lim }
+    if n > 0u64 {
+        let results: Vec<Evaluated> = std.tasks.for_n_bounded<Evaluated>(n, workers, |i: u64| -> Evaluated {
+            eval_arm(arms[i].1.clone(), env, reg)
+        })
+        let fields: Vec<(str, Value)> = Vec.new()
+        let i: u64 = 0
+        while i < n {
+            merge(mut acc, results[i])
+            fields.push((arms[i].0.clone(), results[i].val.clone()))
+            i += 1u64
+        }
+        acc.val = Value.Rec(fields)
+    } else {
+        acc.val = Value.Rec(Vec.new())
+    }
+    acc.steps += 1
+    acc
+}
+
+priv fn eval_all(arms: Vec<(str, Expr)>, env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    let n = arms.len()
+    let acc = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+    if n == 0u64 {
+        acc.val = Value.Rec(Vec.new())
+        return acc
+    }
+    let results: Vec<Evaluated> = std.tasks.for_n_bounded<Evaluated>(n, n, |i: u64| -> Evaluated {
+        eval_arm(arms[i].1.clone(), env, reg)
+    })
+    let fields: Vec<(str, Value)> = Vec.new()
+    let failed = false
+    let msg = ""
+    let i: u64 = 0
+    while i < n {
+        let v = results[i].val.clone()
+        match v {
+            .Good(x) => {
+                fields.push((arms[i].0.clone(), x))
+            }
+            .Bad(m) => {
+                if !failed {
+                    failed = true
+                    msg = m
+                }
+            }
+            .Late => {
+                if !failed {
+                    failed = true
+                    msg = "timed out"
+                }
+            }
+            .Stopped => {
+                if !failed {
+                    failed = true
+                    msg = "cancelled"
+                }
+            }
+            other => {
+                fields.push((arms[i].0.clone(), other.clone()))
+            }
+        }
+        i += 1u64
+    }
+    if failed {
+        fail Raised { message: msg, line: 0u64 }
+    }
+    i = 0
+    while i < n {
+        merge(mut acc, results[i])
+        i += 1u64
+    }
+    acc.val = Value.Rec(fields)
+    acc.steps += 1
+    acc
+}
+
+priv fn eval_race(arms: Vec<Expr>, env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    let a0 = arms[0].clone()
+    let a1 = arms[1].clone()
+    let winner = race {
+        eval_arm(a0, env, reg),
+        eval_arm(a1, env, reg),
+    }
+    let acc = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+    merge(mut acc, winner)
+    acc.val = winner.val.clone()
+    acc.steps += 1
+    acc
+}
+
+priv fn eval_timeout_body(expr: Expr, env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    eval_expr(expr, env, reg)?
+}
+
+priv fn eval_timeout(ms: Expr, body: Vec<Stmt>, env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    let me = eval_expr(ms, env, reg)?
+    let ms_v = match me.val.clone() {
+        .Num(n) => n,
+        _ => fail Raised { message: "timeout needs a duration or number of milliseconds", line: 0u64 },
+    }
+    let acc = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+    merge(mut acc, me)
+    let res: Evaluated = try {
+        let inner = Expr.Block(body.clone())
+        with_timeout(std.time.millis(ms_v)) {
+            eval_timeout_body(inner.clone(), env, reg)?
+        }
+    } catch {
+        std.tasks.Timeout {} => Evaluated { val: Value.Late, out: Vec.new(), steps: 1 },
+        Raised { message, .. } => Evaluated { val: Value.Bad(message.clone()), out: Vec.new(), steps: 1 },
+    }
+    merge(mut acc, res)
+    acc.val = wrap_outcome(res.val.clone())
+    acc.steps += 1
+    acc
+}
+
+priv fn eval_sequence(stmts: Vec<Stmt>, env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    let r: Result<Evaluated, Raised> = try eval_block(stmts, env, reg)
+    match r {
+        .Ok(ev) => {
+            let out = ev
+            out.val = wrap_outcome(out.val.clone())
+            out
+        }
+        .Err(err) => Evaluated { val: Value.Bad(err.message.clone()), out: Vec.new(), steps: 1 },
+    }
+}
+
+priv fn eval_block(stmts: Vec<Stmt>, env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    let local = Env { vars: env.vars.clone() }
+    let acc = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+    let n = stmts.len()
+    let i: u64 = 0
+    while i < n {
+        let last = i + 1u64 == n
+        let ev = eval_stmt(stmts[i].clone(), mut local, reg)?
+        merge(mut acc, ev)
+        if last {
+            acc.val = ev.val.clone()
+        } else {
+            acc.val = Value.Nil
+        }
+        i += 1u64
+    }
+    acc
+}
+
+priv fn eval_fn_body(stmts: Vec<Stmt>, env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    let local = Env { vars: env.vars.clone() }
+    let acc = Evaluated { val: Value.Nil, out: Vec.new(), steps: 0 }
+    let n = stmts.len()
+    let i: u64 = 0
+    while i < n {
+        let last = i + 1u64 == n
+        let st = stmts[i].clone()
+        match st {
+            .Return { value } => {
+                let ev = eval_expr(value, local, reg)?
+                merge(mut acc, ev)
+                acc.val = ev.val.clone()
+                return acc
+            }
+            _ => {
+                let ev = eval_stmt(st, mut local, reg)?
+                merge(mut acc, ev)
+                if last {
+                    acc.val = ev.val.clone()
+                } else {
+                    acc.val = Value.Nil
+                }
+            }
+        }
+        i += 1u64
+    }
+    acc
+}
+
+priv fn eval_stmt(st: Stmt, mut env: Env, reg: Vec<FnDecl>) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    match st {
+        .Let { name, value } => {
+            let ev = eval_expr(value, env, reg)?
+            env_set(mut env, name, ev.val.clone())
+            Evaluated { val: Value.Nil, out: ev.out, steps: ev.steps + 1 }
+        }
+        .ExprStmt(e) => eval_expr(e, env, reg)?,
+        .Verify { cond, message } => {
+            let ev = eval_expr(cond, env, reg)?
+            let ok = match ev.val.clone() {
+                .Flag(b) => b,
+                _ => fail Raised { message: "verify condition must be a bool", line: 0u64 },
+            }
+            if ok {
+                Evaluated { val: Value.Nil, out: ev.out, steps: ev.steps + 1 }
+            } else {
+                match message {
+                    .Some(me) => {
+                        let mv = eval_expr(me, env, reg)?
+                        fail Raised { message: "verification failed: ${show_val(mv.val)}", line: 0u64 }
+                    }
+                    .None => fail Raised { message: "verification failed", line: 0u64 },
+                }
+            }
+        }
+        .Raise(e) => {
+            let ev = eval_expr(e, env, reg)?
+            let msg = match ev.val.clone() {
+                .Text(t) => t,
+                other => show_val(other),
+            }
+            fail Raised { message: msg, line: 0u64 }
+        }
+        .Return { value } => {
+            let _ignored = value
+            fail Raised { message: "'return' is only supported at the top level of a function body in this slice", line: 0u64 }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runner
+// ---------------------------------------------------------------------------
+
+pub struct RunReport {
+    pub ok: bool
+    pub value: str
+    pub output: Vec<str>
+    pub steps: i64
+    pub error: str
+}
+
+priv fn run_program(program: Program) -> Evaluated needs { std.tasks.Tasks } fails { Raised } {
+    let env = Env { vars: Vec.new() }
+    eval_fn_body(program.stmts, env, program.fns)?
+}
+
+pub fn run_script(src: str) -> RunReport needs { std.tasks.Tasks } {
+    let program = match parse(src) {
+        .Ok(p) => p,
+        .Err(e) => {
+            return RunReport { ok: false, value: "", output: Vec.new(), steps: 0, error: "parse error at line ${e.line}: ${e.message}" }
+        }
+    }
+    let r: Result<Evaluated, Raised> = try run_program(program)
+    match r {
+        .Ok(ev) => RunReport { ok: true, value: show_val(ev.val.clone()), output: ev.out.clone(), steps: ev.steps, error: "" },
+        .Err(e) => RunReport { ok: false, value: "", output: Vec.new(), steps: 0, error: e.message.clone() },
+    }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let a = std.os.args()
+    if a.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: tempo <script.tempo>")
+        return 2u8
+    }
+    let path = a[0].clone()
+    let src = std.sys.Fs.read_text(path) ?? ""
+    if src.len() == 0u64 {
+        std.sys.Stdio.eprintln("tempo: cannot read '${path}' or it is empty")
+        return 1u8
+    }
+    let report = run_script(src)
+    for line in report.output {
+        std.sys.Stdio.write_out("${line}\n") ?? ()
+    }
+    if report.ok {
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("tempo: ${report.error}")
+        1u8
+    }
+}
+
+// Native entry point (type-checked by `blood check`; see proof/README.md for
+// why it is not linked here: no Clang 16+ in the stage 1 environment).
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_cli()
+    }
+}
