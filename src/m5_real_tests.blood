@@ -293,27 +293,56 @@ test "m5 real: forced kill mid-run and resume skips committed steps" {
         let base = m5_envs("/tmp/m5rt/killstate".clone(), "/tmp/m5rt/killmem".clone())
         m5_sh("rm -rf /tmp/m5rt/killstate /tmp/m5rt/killmem /tmp/m5rt/kill1.log /tmp/m5rt/wl1.txt /tmp/m5rt/ws1.txt /tmp/m5rt/killpkg && mkdir -p /tmp/m5rt/killpkg".clone(), base.clone())
         m5_pkg_files("/tmp/m5rt/killpkg".clone(), m5_demo_pkg(), m5_demo_src())
-        let killer = r#"(
-  TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin run /tmp/m5rt/killpkg > /tmp/m5rt/kill1.log 2>&1 &
-  (cat /proc/$!/winpid 2>/dev/null || echo $!) > /tmp/m5rt/kill.pid
-)
-i=0
-while [ $i -lt 100 ]; do
-  if [ -f /tmp/m5rt/killstate/journal-default.txt ] && grep -q "step.*prepare" /tmp/m5rt/killstate/journal-default.txt; then break; fi
-  sleep 0.05
-  i=$((i+1))
-done
-sleep 0.05
-PID=$(cat /tmp/m5rt/kill.pid)
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*) /c/Windows/System32/taskkill.exe //F //T //PID "$PID" >/dev/null 2>&1 || true ;;
-  *) kill -9 "$PID" 2>/dev/null || true ;;
+        let kill_py = r#"import os, subprocess, time, tempfile
+root = tempfile.gettempdir()
+exe = os.path.join(root, 'tempo-bin.exe')
+pkg = os.path.join(root, 'm5rt', 'killpkg')
+log = open(os.path.join(root, 'm5rt', 'kill1.log'), 'wb')
+env = os.environ.copy()
+env['TEMPO_STATE_DIR'] = os.path.join(root, 'm5rt', 'killstate')
+env['TEMPO_MEMORY_DIR'] = os.path.join(root, 'm5rt', 'killmem')
+env['HOME'] = root
+p = subprocess.Popen([exe, 'run', pkg], env=env, stdout=log, stderr=subprocess.STDOUT)
+journal = os.path.join(root, 'm5rt', 'killstate', 'journal-default.txt')
+for _ in range(200):
+    try:
+        with open(journal, 'r', errors='ignore') as f:
+            if 'prepare' in f.read():
+                break
+    except OSError:
+        pass
+    time.sleep(0.05)
+time.sleep(0.05)
+p.kill()
+p.wait()
+log.close()
+"#
+        let _kp = std.sys.write_text("/tmp/m5rt/kill_run.py".clone(), kill_py.clone()) ?? ()
+        let killer = r#"case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    python /tmp/m5rt/kill_run.py
+    ;;
+  *)
+    (
+      TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin run /tmp/m5rt/killpkg > /tmp/m5rt/kill1.log 2>&1 &
+      echo $! > /tmp/m5rt/kill.pid
+    )
+    i=0
+    while [ $i -lt 100 ]; do
+      if [ -f /tmp/m5rt/killstate/journal-default.txt ] && grep -q "step.*prepare" /tmp/m5rt/killstate/journal-default.txt; then break; fi
+      sleep 0.05
+      i=$((i+1))
+    done
+    sleep 0.05
+    kill -9 $(cat /tmp/m5rt/kill.pid) 2>/dev/null || true
+    ;;
 esac
 sleep 0.1
 TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin workflow list > /tmp/m5rt/wl1.txt 2>&1
 TEMPO_STATE_DIR=/tmp/m5rt/killstate TEMPO_MEMORY_DIR=/tmp/m5rt/killmem /tmp/tempo-bin workflow show flow > /tmp/m5rt/ws1.txt 2>&1
 echo killed-ok
 "#
+
         let kout = m5_sh(killer, base.clone())
         assert kout.contains("killed-ok")
         let wl1 = m5r("/tmp/m5rt/wl1.txt".clone())

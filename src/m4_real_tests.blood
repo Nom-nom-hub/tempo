@@ -105,7 +105,7 @@ priv fn m4_mk_src(prog: Program, src_path: str, fn_name: str, uses: Vec<str>) ->
 
 priv fn m4_crash_cmd() -> str {
     if std.os.target() is .Windows {
-        return "/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -EncodedCommand JABhAGwAbAAgAD0AIABHAGUAdAAtAEMAaQBtAEkAbgBzAHQAYQBuAGMAZQAgAFcAaQBuADMAMgBfAFAAcgBvAGMAZQBzAHMACgAkAG0AYQBwACAAPQAgAEAAewB9AAoAZgBvAHIAZQBhAGMAaAAgACgAJAB4ACAAaQBuACAAJABhAGwAbAApACAAewAgACQAbQBhAHAAWwBbAGkAbgB0AF0AJAB4AC4AUAByAG8AYwBlAHMAcwBJAGQAXQAgAD0AIAAkAHgAIAB9AAoAJABjAHUAcgAgAD0AIAAkAFAASQBEAAoAZgBvAHIAIAAoACQAaQAgAD0AIAAwADsAIAAkAGkAIAAtAGwAdAAgADgAOwAgACQAaQArACsAKQAgAHsACgAgACAAJAB4ACAAPQAgACQAbQBhAHAAWwBbAGkAbgB0AF0AJABjAHUAcgBdAAoAIAAgAGkAZgAgACgALQBuAG8AdAAgACQAeAApACAAewAgAGIAcgBlAGEAawAgAH0ACgAgACAAaQBmACAAKAAkAHgALgBOAGEAbQBlACAALQBsAGkAawBlACAAJwB0AGUAbQBwAG8AKgAnACkAIAB7ACAAUwB0AG8AcAAtAFAAcgBvAGMAZQBzAHMAIAAtAEkAZAAgACQAYwB1AHIAIAAtAEYAbwByAGMAZQA7ACAAYgByAGUAYQBrACAAfQAKACAAIAAkAGMAdQByACAAPQAgAFsAaQBuAHQAXQAkAHgALgBQAGEAcgBlAG4AdABQAHIAbwBjAGUAcwBzAEkAZAAKAH0ACgA=".clone()
+        return "/bin/sh /tmp/m4_kill.sh".clone()
     }
     "kill -9 $$PPID 2>/dev/null || kill -f -9 $$PPID".clone()
 }
@@ -246,6 +246,7 @@ test "m4 real: persistent worker reuse, crash replacement, and pipeline failures
         let flaky_pid_path = join_path(m4_worker_dir_for(rec_flaky.clone()), "pid".clone())
         let old_pid = m4r(flaky_pid_path.clone())
         assert old_pid.len() > 0u64
+        let _ks = std.sys.write_text("/tmp/m4_kill.sh".clone(), "#!/bin/sh\n/c/Windows/System32/taskkill.exe //F //PID ${old_pid} >/dev/null 2>&1\n".clone()) ?? ()
         let f2 = m4_pipeline_call(prog.clone(), rec_flaky.clone(), "{\"x\":1}".clone(), sh_uses.clone(), 5000000000u64)
         let _dbg = std.sys.write_text("/tmp/m4_real_dbg.txt".clone(), "ok=${f2.ok} kind=${f2.kind} msg=${f2.message} val=${f2.value_json}".clone()) ?? ()
         assert !f2.ok
