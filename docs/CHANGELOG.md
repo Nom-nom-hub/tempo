@@ -21,8 +21,8 @@ All notable changes to Tempo. The current release is 0.1.0.
 - Added a GitHub Actions matrix for Ubuntu, macOS 15 arm64, and Windows
   Server 2025 x86-64 that runs `blood check`, the VM test suite, the native
   build, and the native test suite. Run
-  [`52758173519`](https://github.com/Nom-nom-hub/tempo/actions/runs/52758173519)
-  on commit `5e205d66`: Ubuntu and macOS pass everything (202 picked, 170 VM
+  [`52763216321`](https://github.com/Nom-nom-hub/tempo/actions/runs/52763216321)
+  on commit `2d4ccde4`: Ubuntu and macOS pass everything (202 picked, 170 VM
   passed, 145 native passed); Windows passes check, VM (170/170), and the
   native build, and has 31 known native failures from POSIX test fixtures
   (exact list in `docs/12-platform.md`). Windows was tested on the hosted
@@ -30,7 +30,9 @@ All notable changes to Tempo. The current release is 0.1.0.
   0.0.26 and Clang 16+ to run it locally.
 - Portable kill helpers (`ps -A`, `ps -o stat=` zombie fallback), target-OS
   path selection, LF line endings, and a mailbox receive fix (releasing the
-  shared state lock between polls) make Linux and macOS CI pass.
+  shared state lock between polls) make Linux and macOS CI pass. The M4
+  persistent-worker native test now cleans only its own worker directories,
+  so it does not race with other parallel native tests.
 - Added release archives for Linux x86-64, macOS arm64, and Windows x86-64,
   built by the release workflow from tag `v0.1.0`, with `.sha256` files.
 - Added a small static documentation site under `site/`, published to the

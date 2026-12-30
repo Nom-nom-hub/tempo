@@ -54,7 +54,7 @@ tests are in `src/m7_tests.blood`; native tests are in
 
 Local Linux x86-64 (AMD Ryzen 7 3800X, 2 vCPUs, 3.8 GiB RAM, Blood 0.0.26,
 Clang 22.1.8), release commit
-`5e205d666b56dd904ca0ac7588da2b2ef900ebf6`:
+`2d4ccde4a3650813e1415959f2f9e707b3cdc94c`:
 
 - `blood check`: `ok: check`
 - `blood test --engine vm -k "m7 unit"`: 4 picked, 4 executed, 4 passed
@@ -67,8 +67,8 @@ VM engine, VM-fiber tests on native), so CI treats a run as passed when
 `failed=0` and `executed=passed`.
 
 Cross-platform CI run
-[`52758173519`](https://github.com/Nom-nom-hub/tempo/actions/runs/52758173519)
-on commit `5e205d66` (full table and the exact Windows failure list in
+[`52763216321`](https://github.com/Nom-nom-hub/tempo/actions/runs/52763216321)
+on commit `2d4ccde4` (full table and the exact Windows failure list in
 `docs/12-platform.md` §12.4):
 
 - `ubuntu-latest`: `blood check` pass; VM 202 picked, 170 executed, 170

@@ -452,8 +452,8 @@ All M3 runtime modules are pure Blood in `src/` (`runtime_caps.blood`,
   executed, 170 passed, 0 failed, 32 refused; native 202 picked, 145 executed,
   145 passed, 0 failed, 57 refused; `-k "m7 unit"` 4/4, `-k "m7 real"` 7/7.
   GitHub Actions run
-  [`52758173519`](https://github.com/Nom-nom-hub/tempo/actions/runs/52758173519)
-  on commit `5e205d66`: Ubuntu and macOS pass all four steps (170 VM, 145
+  [`52763216321`](https://github.com/Nom-nom-hub/tempo/actions/runs/52763216321)
+  on commit `2d4ccde4`: Ubuntu and macOS pass all four steps (170 VM, 145
   native); Windows passes check, VM (170/170), and build and reports 31
   documented POSIX-fixture native failures (114/145 passed). See
   `docs/12-platform.md` §12.4.

@@ -167,8 +167,8 @@ downloaded from the release and checked against `SHA256SUMS.txt`; Linux adds
 Clang/lld with apt, macOS uses the runner Clang, and Windows uses LLVM's
 Clang with `BLOOD_CC=clang`.
 
-Run [`52758173519`](https://github.com/Nom-nom-hub/tempo/actions/runs/52758173519)
-on commit `5e205d666b56dd904ca0ac7588da2b2ef900ebf6`:
+Run [`52763216321`](https://github.com/Nom-nom-hub/tempo/actions/runs/52763216321)
+on commit `2d4ccde4a3650813e1415959f2f9e707b3cdc94c`:
 
 | Leg | `blood check` | VM suite | Native build | Native suite | Job |
 | --- | --- | --- | --- | --- | --- |

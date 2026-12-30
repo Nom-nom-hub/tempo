@@ -584,7 +584,7 @@ native build (Linux):
 ### M7 status (2026-12-30)
 
 M7 hardening, security review, and 0.1.0 release. Release code commit:
-`5e205d666b56dd904ca0ac7588da2b2ef900ebf6`. Commits after the security-fix
+`2d4ccde4a3650813e1415959f2f9e707b3cdc94c`. Commits after the security-fix
 commit `1bd7b2cbb00c459e67882f2e5a612bfeefb36176` add portable kill/zombie
 helpers, `path_os_current()` test updates, the M5 mailbox lock fix, CI
 workflows, and `.gitattributes`; no language features were added in M7.
@@ -629,8 +629,8 @@ workflows, and `.gitattributes`; no language features were added in M7.
   per check and exits non-zero on failure` covers both cases.
 - **Cross-platform CI matrix** (`.github/workflows/ci.yml`, Blood 0.0.26
   pinned with SHA-256 verification): run
-  [`52758173519`](https://github.com/Nom-nom-hub/tempo/actions/runs/52758173519)
-  on commit `5e205d66`:
+  [`52763216321`](https://github.com/Nom-nom-hub/tempo/actions/runs/52763216321)
+  on commit `2d4ccde4`:
 
   | Leg | `blood check` | VM suite | Native build | Native suite |
   | --- | --- | --- | --- | --- |
@@ -654,7 +654,10 @@ workflows, and `.gitattributes`; no language features were added in M7.
   polls instead of holding the exclusive lock for the whole wait, so a sender
   is not blocked by a receiver's timeout. `.gitattributes` forces LF line
   endings. The M5 real workflow test now passes reliably on Linux and macOS
-  and no longer hits the 30 s per-case timeout.
+  and no longer hits the 30 s per-case timeout. The M4 persistent-worker
+  native test now cleans only its own worker directories instead of deleting
+  `/tmp/tempo-m4-workers`, which raced with other parallel native tests on
+  macOS.
 - **Release 0.1.0:** `tempo version` prints `tempo 0.1.0`;
   `docs/CHANGELOG.md` has the milestone history and 0.1.0 notes.
   `.github/workflows/release.yml` builds three archives on tag `v0.1.0` with
