@@ -814,10 +814,36 @@ pub fn is_decl_keyword(w: str) -> bool {
 }
 
 pub fn is_later_decl_keyword(w: str) -> bool {
-    w == "module" || w == "import" || w == "agent" || w == "memory" || w == "session" || w == "revise" || w == "task"
+    w == "agent" || w == "memory" || w == "session" || w == "revise" || w == "task"
+}
+
+pub fn p_dotted_name(mut p: Parser) -> str fails { Raised } {
+    let out = p_expect_any_word(mut p)?
+    let more = true
+    while more {
+        if is_sym(p_kind(p), ".") {
+            p_bump(mut p)
+            let seg = p_expect_any_word(mut p)?
+            out.push(".")
+            out.push(seg)
+        } else {
+            more = false
+        }
+    }
+    out
+}
+
+pub fn p_last_segment(path: str) -> str {
+    let parts = path.split(".")
+    if parts.len() == 0u64 {
+        return path.clone()
+    }
+    parts[parts.len() - 1u64].clone()
 }
 
 pub fn parse_program(mut p: Parser) -> Program fails { Raised } {
+    let module_name = ""
+    let imports: Vec<ImportDecl> = Vec.new()
     let fns: Vec<FnDecl> = Vec.new()
     let records: Vec<RecordDecl> = Vec.new()
     let enums: Vec<EnumDecl> = Vec.new()
@@ -841,7 +867,40 @@ pub fn parse_program(mut p: Parser) -> Program fails { Raised } {
                 p_bump(mut p)
             }
             let k2 = p_kind(p)
-            if is_word(k2.clone(), "fn") || is_word(k2.clone(), "tool") || is_word(k2.clone(), "workflow") {
+            if is_word(k2.clone(), "module") {
+                if is_pub {
+                    fail mkerr("E_PARSE", "'pub' cannot come before 'module'", line, col)
+                }
+                p_bump(mut p)
+                if module_name != "" {
+                    fail mkerr("E_MODULE", "module is declared more than once in this file", line, col)
+                }
+                let mn = p_dotted_name(mut p)?
+                module_name = mn
+            } else if is_word(k2.clone(), "import") {
+                if is_pub {
+                    fail mkerr("E_PARSE", "'pub' cannot come before 'import'", line, col)
+                }
+                p_bump(mut p)
+                let ipath = p_dotted_name(mut p)?
+                let alias = p_last_segment(ipath.clone())
+                if is_word(p_kind(p), "as") {
+                    p_bump(mut p)
+                    alias = p_expect_ident(mut p)?
+                }
+                let dup = false
+                let ii = 0u64
+                while ii < imports.len() {
+                    if imports[ii].alias == alias {
+                        dup = true
+                    }
+                    ii = ii + 1u64
+                }
+                if dup {
+                    fail mkerr("E_MODULE", "import alias '${alias}' is used more than once", line, col)
+                }
+                imports.push(ImportDecl { path: ipath, alias: alias, line: line, col: col })
+            } else if is_word(k2.clone(), "fn") || is_word(k2.clone(), "tool") || is_word(k2.clone(), "workflow") {
                 let kind = word_of(k2.clone())
                 p_bump(mut p)
                 let d = p_fn_decl(mut p, kind, line, col)?
@@ -886,7 +945,7 @@ pub fn parse_program(mut p: Parser) -> Program fails { Raised } {
             }
         }
     }
-    Program { fns: fns, records: records, enums: enums, aliases: aliases, consts: consts, tests: tests, stmts: stmts }
+    Program { module_name: module_name, imports: imports, fns: fns, records: records, enums: enums, aliases: aliases, consts: consts, tests: tests, stmts: stmts }
 }
 
 pub fn parse(src: str) -> Result<Program, Raised> {
