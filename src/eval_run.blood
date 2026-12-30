@@ -1,0 +1,715 @@
+namespace tempo
+
+// Tempo M1 evaluator, part 4: function and tool calls, concurrency
+// combinators (through Blood std.tasks), program runner, and test runner.
+
+pub fn ev_find_fn(ev: Ev, name: str) -> Option<FnDecl> {
+    let found: Option<FnDecl> = .None
+    let i = 0u64
+    while i < ev.fns.len() {
+        if ev.fns[i].name == name {
+            found = .Some(ev.fns[i].clone())
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn ev_find_record(ev: Ev, name: str) -> Option<RecordDecl> {
+    let found: Option<RecordDecl> = .None
+    let i = 0u64
+    while i < ev.records.len() {
+        if ev.records[i].name == name {
+            found = .Some(ev.records[i].clone())
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn ev_find_enum(ev: Ev, name: str) -> Option<EnumDecl> {
+    let found: Option<EnumDecl> = .None
+    let i = 0u64
+    while i < ev.enums.len() {
+        if ev.enums[i].name == name {
+            found = .Some(ev.enums[i].clone())
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn ev_find_case(ev: Ev, cname: str) -> Option<(str, CaseDecl)> {
+    let found: Option<(str, CaseDecl)> = .None
+    let i = 0u64
+    while i < ev.enums.len() {
+        let d = ev.enums[i].clone()
+        let j = 0u64
+        while j < d.cases.len() {
+            if d.cases[j].name == cname {
+                found = .Some((d.name.clone(), d.cases[j].clone()))
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn result_value(be: Evaluated) -> Value {
+    let f = be.flow.clone()
+    match f {
+        .Some(Flow.Return(v)) => v,
+        _ => be.val.clone(),
+    }
+}
+
+pub fn bind_fn_env(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Env needs { std.tasks.Tasks } fails { Throw } {
+    let env = Env { vars: Vec.new() }
+    let c = 0u64
+    while c < ev.consts.len() {
+        env.vars.push(ev.consts[c].clone())
+        c = c + 1u64
+    }
+    let used: Vec<bool> = Vec.new()
+    let i = 0u64
+    while i < arg_names.len() {
+        used.push(false)
+        i = i + 1u64
+    }
+    let pos = 0u64
+    let p = 0u64
+    while p < d.params.len() {
+        let prm = d.params[p].clone()
+        let got = false
+        let val = Value.Unit
+        let j = 0u64
+        while j < arg_names.len() {
+            match arg_names[j].clone() {
+                .Some(n) => {
+                    if !used[j] && n == prm.name && !got {
+                        used[j] = true
+                        val = arg_vals[j].clone()
+                        got = true
+                    }
+                },
+                .None => {},
+            }
+            j = j + 1u64
+        }
+        if !got {
+            let scanning = true
+            while pos < arg_names.len() && scanning {
+                match arg_names[pos].clone() {
+                    .Some(_) => {
+                        pos = pos + 1u64
+                    },
+                    .None => {
+                        scanning = false
+                    },
+                }
+            }
+            if pos < arg_names.len() {
+                used[pos] = true
+                val = arg_vals[pos].clone()
+                got = true
+                pos = pos + 1u64
+            }
+        }
+        if !got {
+            match prm.default.clone() {
+                .Some(de) => {
+                    let dr: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), de)
+                    match dr {
+                        .Ok(dv) => {
+                            val = dv.val
+                        },
+                        .Err(er) => fail Throw { value: er.value, line: er.line, col: er.col, out: er.out },
+                    }
+                },
+                .None => fail throw_fail("Internal", "missing argument '${prm.name}' in call to '${d.name}'", line, col),
+            }
+        }
+        env.vars.push((prm.name.clone(), val))
+        p = p + 1u64
+    }
+    env
+}
+
+priv fn ret_kind(d: FnDecl) -> str {
+    match d.ret.clone() {
+        .Some(t) => match t {
+            .Named { name, .. } => name,
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+pub fn call_fn(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    let env = bind_fn_env(ev.clone(), d.clone(), arg_names, arg_vals, line, col)?
+    let rk = ret_kind(d.clone())
+    let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
+    let i = 0u64
+    while i < d.reqs.len() {
+        let re = d.reqs[i].clone()
+        let rr: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), re)
+        let rev = match rr {
+            .Ok(x) => x,
+            .Err(er) => {
+                merge_out(mut acc, er.out.clone())
+                fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+            },
+        }
+        merge_out(mut acc, rev.out.clone())
+        acc.steps = acc.steps + rev.steps
+        let ok = as_bool(rev.val, line, col)?
+        if !ok {
+            fail Throw { value: mk_fail("PreconditionFailed", "", false), line: line, col: col, out: acc.out.clone() }
+        }
+        i = i + 1u64
+    }
+    let br: Result<Evaluated, Throw> = try eval_block(mut env, ev.clone(), d.body.clone())
+    let be = match br {
+        .Ok(x) => x,
+        .Err(er) => {
+            merge_out(mut acc, er.out.clone())
+            // `?` / `raise` inside a function returning Outcome or maybe becomes the value.
+            if rk == "Outcome" {
+                let f = to_failure(er.value)
+                let rep = make_report(false, true, acc.steps, 0i64, .None)
+                acc.val = Value.Err { error: f, report: rep }
+                return acc
+            }
+            if rk == "maybe" {
+                let fv = er.value.clone()
+                let is_none = match fv {
+                    .Fail { kind, message, .. } => kind == "NotFound" && message == "none",
+                    _ => false,
+                }
+                if is_none {
+                    acc.val = Value.NoneV
+                    return acc
+                }
+            }
+            fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+        },
+    }
+    merge_out(mut acc, be.out.clone())
+    acc.steps = acc.steps + be.steps
+    let body_val = result_value(be)
+    env_push(mut env, "result", body_val.clone())
+    let i = 0u64
+    while i < d.ens.len() {
+        let ee = d.ens[i].clone()
+        let er2: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), ee)
+        let eev = match er2 {
+            .Ok(x) => x,
+            .Err(er) => {
+                merge_out(mut acc, er.out.clone())
+                fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+            },
+        }
+        merge_out(mut acc, eev.out.clone())
+        acc.steps = acc.steps + eev.steps
+        let ok = as_bool(eev.val, line, col)?
+        if !ok {
+            fail Throw { value: mk_fail("Unverified", "", false), line: line, col: col, out: acc.out.clone() }
+        }
+        i = i + 1u64
+    }
+    acc.val = body_val
+    acc
+}
+
+pub fn eval_tool(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } {
+    let t0 = std.tasks.fiber_now()
+    let r: Result<Evaluated, Throw> = try tool_inner(ev.clone(), d.clone(), arg_names.clone(), arg_vals.clone(), line, col, t0)
+    match r {
+        .Ok(x) => x,
+        .Err(er) => {
+            let t1 = std.tasks.fiber_now()
+            let dur = (t1 - t0).to_i64()
+            let fail_v = to_failure(er.value)
+            let report = make_report(false, true, 1u64, dur, .None)
+            Evaluated { val: Value.Err { error: fail_v, report: report }, out: er.out, steps: 1u64, flow: .None }
+        },
+    }
+}
+
+pub fn tool_inner(ev: Ev, d: FnDecl, arg_names: Vec<Option<str>>, arg_vals: Vec<Value>, line: u64, col: u64, t0: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    let env = bind_fn_env(ev.clone(), d.clone(), arg_names, arg_vals, line, col)?
+    let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
+    let i = 0u64
+    while i < d.reqs.len() {
+        let re = d.reqs[i].clone()
+        let rr: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), re)
+        let rev = match rr {
+            .Ok(x) => x,
+            .Err(er) => {
+                merge_out(mut acc, er.out.clone())
+                fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+            },
+        }
+        merge_out(mut acc, rev.out.clone())
+        acc.steps = acc.steps + rev.steps
+        let ok = as_bool(rev.val, line, col)?
+        if !ok {
+            let t1 = std.tasks.fiber_now()
+            let dur = (t1 - t0).to_i64()
+            let report = make_report(false, false, acc.steps, dur, .Some("requires"))
+            acc.val = Value.Err { error: mk_fail("PreconditionFailed", "", false), report: report }
+            return acc
+        }
+        i = i + 1u64
+    }
+    let br: Result<Evaluated, Throw> = try eval_block(mut env, ev.clone(), d.body.clone())
+    let be = match br {
+        .Ok(x) => x,
+        .Err(er) => {
+            merge_out(mut acc, er.out.clone())
+            fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+        },
+    }
+    merge_out(mut acc, be.out.clone())
+    let be_steps = be.steps
+    let body_val = result_value(be)
+    acc.steps = acc.steps + be_steps
+    env_push(mut env, "result", body_val.clone())
+    let i = 0u64
+    while i < d.ens.len() {
+        let ee = d.ens[i].clone()
+        let er2: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), ee)
+        let eev = match er2 {
+            .Ok(x) => x,
+            .Err(er) => {
+                merge_out(mut acc, er.out.clone())
+                fail Throw { value: er.value, line: er.line, col: er.col, out: acc.out.clone() }
+            },
+        }
+        merge_out(mut acc, eev.out.clone())
+        acc.steps = acc.steps + eev.steps
+        let ok = as_bool(eev.val, line, col)?
+        if !ok {
+            let t1 = std.tasks.fiber_now()
+            let dur = (t1 - t0).to_i64()
+            let report = make_report(false, false, acc.steps, dur, .Some("ensures"))
+            acc.val = Value.Err { error: mk_fail("Unverified", "", false), report: report }
+            return acc
+        }
+        i = i + 1u64
+    }
+    let t1 = std.tasks.fiber_now()
+    let dur = (t1 - t0).to_i64()
+    let report = make_report(true, true, acc.steps, dur, .None)
+    acc.val = Value.Ok { value: body_val, report: report }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency combinators
+// ---------------------------------------------------------------------------
+
+/// Callback boundary for parallel and race arms.
+pub fn eval_par_arm(ev: Ev, e: Expr, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+    let local = Env { vars: env.vars.clone() }
+    let r: Result<Evaluated, Throw> = try eval_expr(mut local, ev, e)
+    match r {
+        .Ok(ae) => {
+            let wrapped = plain_outcome(ae.val)
+            Evaluated { val: wrapped, out: ae.out, steps: ae.steps + 1u64, flow: .None }
+        },
+        .Err(er) => {
+            let f = to_failure(er.value)
+            let report = make_report(false, true, 1u64, 0i64, .None)
+            Evaluated { val: Value.Err { error: f, report: report }, out: er.out, steps: 1u64, flow: .None }
+        },
+    }
+}
+
+/// Callback boundary for `all` arms: Ok/Err is an internal success envelope.
+pub fn eval_all_arm(ev: Ev, e: Expr, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+    let local = Env { vars: env.vars.clone() }
+    let r: Result<Evaluated, Throw> = try eval_expr(mut local, ev, e)
+    match r {
+        .Ok(ae) => Evaluated { val: Value.Ok { value: ae.val, report: Value.Unit }, out: ae.out, steps: ae.steps + 1u64, flow: .None },
+        .Err(er) => Evaluated { val: Value.Err { error: to_failure(er.value), report: Value.Unit }, out: er.out, steps: 1u64, flow: .None },
+    }
+}
+
+pub fn eval_parallel(ev: Ev, limit: Option<Expr>, arms: Vec<(str, Expr)>, mut env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    let n = arms.len()
+    let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
+    let lim: u64 = n
+    match limit {
+        .Some(le) => {
+            let lr: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), le)
+            let lev = match lr {
+                .Ok(x) => x,
+                .Err(er) => fail Throw { value: er.value, line: er.line, col: er.col, out: er.out },
+            }
+            merge_out(mut acc, lev.out.clone())
+            acc.steps = acc.steps + lev.steps
+            let k = match lev.val {
+                .Int(x) => x,
+                other => {
+                    let s = show(other)
+                    fail throw_fail("Internal", "parallel limit must be int, got ${s}", line, col)
+                },
+            }
+            if k < 1i64 {
+                fail Throw { value: mk_fail("Usage", "parallel limit must be at least 1", false), line: line, col: col, out: acc.out.clone() }
+            }
+            lim = k.to_u64()
+        },
+        .None => {}
+    }
+    if n == 0u64 {
+        let empty: Vec<(str, Value)> = Vec.new()
+        acc.val = Value.Rec { ty: "", fields: empty }
+        return acc
+    }
+    let w0 = if lim < n { lim } else { n }
+    let workers = if w0 > 64u64 { 64u64 } else { w0 }
+    let results: Vec<Evaluated> = std.tasks.for_n_bounded<Evaluated>(n, workers, |i: u64| -> Evaluated {
+        eval_par_arm(ev.clone(), arms[i].1.clone(), env.clone())
+    })
+    let fields: Vec<(str, Value)> = Vec.new()
+    let i = 0u64
+    while i < n {
+        merge_out(mut acc, results[i].out.clone())
+        acc.steps = acc.steps + results[i].steps
+        fields.push((arms[i].0.clone(), results[i].val.clone()))
+        i = i + 1u64
+    }
+    acc.val = Value.Rec { ty: "", fields: fields }
+    acc
+}
+
+pub fn eval_all(ev: Ev, arms: Vec<(str, Expr)>, mut env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    let n = arms.len()
+    let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 1u64, flow: .None }
+    if n == 0u64 {
+        let empty: Vec<(str, Value)> = Vec.new()
+        acc.val = Value.Rec { ty: "", fields: empty }
+        return acc
+    }
+    let workers = if n > 64u64 { 64u64 } else { n }
+    let results: Vec<Evaluated> = std.tasks.for_n_bounded<Evaluated>(n, workers, |i: u64| -> Evaluated {
+        eval_all_arm(ev.clone(), arms[i].1.clone(), env.clone())
+    })
+    let fields: Vec<(str, Value)> = Vec.new()
+    let failed = false
+    let failure: Value = Value.Unit
+    let i = 0u64
+    while i < n {
+        let rv = results[i].val.clone()
+        match rv {
+            .Ok { value, .. } => {
+                fields.push((arms[i].0.clone(), value))
+            },
+            .Err { error, .. } => {
+                if !failed {
+                    failed = true
+                    failure = error
+                }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    if failed {
+        fail Throw { value: failure, line: line, col: col, out: Vec.new() }
+    }
+    let i = 0u64
+    while i < n {
+        merge_out(mut acc, results[i].out.clone())
+        acc.steps = acc.steps + results[i].steps
+        i = i + 1u64
+    }
+    acc.val = Value.Rec { ty: "", fields: fields }
+    acc
+}
+
+pub fn eval_race_arm(ev: Ev, e: Expr, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+    eval_par_arm(ev, e, env)
+}
+
+pub fn race_group(ev: Ev, arms: Vec<(Option<str>, Expr)>, lo: u64, hi: u64, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+    let count = hi - lo
+    if count == 1u64 {
+        return eval_race_arm(ev, arms[lo].1.clone(), env)
+    }
+    if count == 2u64 {
+        let a0 = arms[lo].1.clone()
+        let a1 = arms[lo + 1u64].1.clone()
+        return race {
+            eval_race_arm(ev.clone(), a0, env.clone()),
+            eval_race_arm(ev.clone(), a1, env.clone()),
+        }
+    }
+    let mid = lo + count / 2u64
+    race {
+        race_half(ev.clone(), arms.clone(), lo, mid, env.clone()),
+        race_half(ev.clone(), arms.clone(), mid, hi, env.clone()),
+    }
+}
+
+/// Non-recursive wrapper so the race closure never calls a recursive function.
+pub fn race_half(ev: Ev, arms: Vec<(Option<str>, Expr)>, lo: u64, hi: u64, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+    race_group(ev, arms, lo, hi, env)
+}
+
+pub fn eval_race(ev: Ev, arms: Vec<(Option<str>, Expr)>, env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    let n = arms.len()
+    if n == 0u64 {
+        fail throw_fail("Internal", "race needs at least one arm", line, col)
+    }
+    let snapshot = Env { vars: env.vars.clone() }
+    let winner = race_group(ev, arms, 0u64, n, snapshot)
+    Evaluated { val: winner.val, out: winner.out, steps: winner.steps + 1u64, flow: .None }
+}
+
+pub fn timeout_body_wrap(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+    let local = Env { vars: env.vars.clone() }
+    let r: Result<Evaluated, Throw> = try eval_block(mut local, ev, body)
+    match r {
+        .Ok(be) => {
+            let be_steps = be.steps + 1u64
+            let v = result_value(be.clone())
+            match v.clone() {
+                .Ok { .. } => Evaluated { val: v, out: be.out, steps: be_steps, flow: .None },
+                .Err { .. } => Evaluated { val: v, out: be.out, steps: be_steps, flow: .None },
+                other => Evaluated { val: ok_val(other), out: be.out, steps: be_steps, flow: .None },
+            }
+        },
+        .Err(er) => {
+            let f = to_failure(er.value)
+            let report = make_report(false, true, 1u64, 0i64, .None)
+            Evaluated { val: Value.Err { error: f, report: report }, out: Vec.new(), steps: 1u64, flow: .None }
+        },
+    }
+}
+
+pub fn eval_timeout(ev: Ev, dur: Expr, body: Vec<Stmt>, mut env: Env, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks } fails { Throw } {
+    let t0 = std.tasks.fiber_now()
+    let dr: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), dur)
+    let dev = match dr {
+        .Ok(x) => x,
+        .Err(er) => fail Throw { value: er.value, line: er.line, col: er.col, out: er.out },
+    }
+    let acc = Evaluated { val: Value.Unit, out: dev.out.clone(), steps: dev.steps + 1u64, flow: .None }
+    let ns = match dev.val {
+        .Dur(n) => n,
+        other => {
+            let s = show(other)
+            fail throw_fail("Internal", "timeout expects a duration, got ${s}", line, col)
+        },
+    }
+    if ns <= 0i64 {
+        let t1 = std.tasks.fiber_now()
+        let dur_ns = (t1 - t0).to_i64()
+        let report = make_report(false, true, acc.steps, dur_ns, .Some("timeout"))
+        acc.val = Value.Err { error: mk_fail("Timeout", "", false), report: report }
+        return acc
+    }
+    let snapshot = Env { vars: env.vars.clone() }
+    let te: Evaluated = try {
+        with_timeout(std.time.nanos(ns.to_u64())) {
+            timeout_body_wrap(ev.clone(), body.clone(), snapshot.clone())
+        }
+    } catch {
+        std.tasks.Timeout {} => {
+            let t1 = std.tasks.fiber_now()
+            let dur_ns = (t1 - t0).to_i64()
+            let report = make_report(false, false, acc.steps, dur_ns, .Some("timeout"))
+            Evaluated { val: Value.Err { error: mk_fail("Timeout", "", false), report: report }, out: Vec.new(), steps: 1u64, flow: .None }
+        },
+    }
+    merge_out(mut acc, te.out)
+    acc.steps = acc.steps + te.steps
+    acc.val = te.val
+    acc
+}
+
+pub fn eval_sequence(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+    let local = Env { vars: env.vars.clone() }
+    let r: Result<Evaluated, Throw> = try eval_block(mut local, ev, body)
+    match r {
+        .Ok(be) => {
+            let steps = be.steps + 1u64
+            let v = result_value(be.clone())
+            match v.clone() {
+                .Ok { .. } => Evaluated { val: v, out: be.out, steps: steps, flow: .None },
+                .Err { .. } => Evaluated { val: v, out: be.out, steps: steps, flow: .None },
+                other => Evaluated { val: ok_val(other), out: be.out, steps: steps, flow: .None },
+            }
+        },
+        .Err(er) => {
+            let f = to_failure(er.value)
+            let report = make_report(false, true, 1u64, 0i64, .None)
+            Evaluated { val: Value.Err { error: f, report: report }, out: er.out, steps: 1u64, flow: .None }
+        },
+    }
+}
+
+pub fn fail_kind_of(v: Value) -> str {
+    let vv = v.clone()
+    match vv {
+        .Fail { kind, .. } => kind,
+        _ => {
+            let s = "Internal"
+            s
+        },
+    }
+}
+
+pub fn eval_verified(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std.tasks.Tasks } {
+    let t0 = std.tasks.fiber_now()
+    let local = Env { vars: env.vars.clone() }
+    let r: Result<Evaluated, Throw> = try eval_block(mut local, ev, body)
+    let t1 = std.tasks.fiber_now()
+    let dur = (t1 - t0).to_i64()
+    match r {
+        .Ok(be) => {
+            let steps = be.steps + 1u64
+            let v = result_value(be.clone())
+            match v.clone() {
+                .Err { error, .. } => {
+                    let kind = fail_kind_of(error.clone())
+                    let verified = kind != "Unverified" && kind != "PreconditionFailed"
+                    let fs: Option<str> = if verified {
+                        .None
+                    } else {
+                        .Some("verify")
+                    }
+                    let report = make_report(false, verified, steps, dur, fs)
+                    Evaluated { val: Value.Err { error: error, report: report }, out: be.out, steps: steps, flow: .None }
+                },
+                other => {
+                    let report = make_report(true, true, steps, dur, .None)
+                    Evaluated { val: Value.Ok { value: other, report: report }, out: be.out, steps: steps, flow: .None }
+                },
+            }
+        },
+        .Err(er) => {
+            let f = to_failure(er.value)
+            let kind = fail_kind_of(f.clone())
+            let verified = kind != "Unverified" && kind != "PreconditionFailed"
+            let fs: Option<str> = if verified {
+                .None
+            } else {
+                .Some("verify")
+            }
+            let report = make_report(false, verified, 1u64, dur, fs)
+            Evaluated { val: Value.Err { error: f, report: report }, out: er.out, steps: 1u64, flow: .None }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Program and test runners
+// ---------------------------------------------------------------------------
+
+pub struct RunReport {
+    pub ok: bool
+    pub value: str
+    pub output: Vec<str>
+    pub steps: u64
+    pub error: str
+    pub error_line: u64
+    pub error_col: u64
+}
+
+pub fn run_program(program: Program) -> RunReport needs { std.tasks.Tasks } {
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new() }
+    let env = Env { vars: Vec.new() }
+    let i = 0u64
+    while i < program.consts.len() {
+        let c = program.consts[i].clone()
+        let r: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), c.value.clone())
+        match r {
+            .Ok(ce) => {
+                ev.consts.push((c.name.clone(), ce.val.clone()))
+                env.vars.push((c.name.clone(), ce.val))
+            },
+            .Err(er) => {
+                return RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col }
+            },
+        }
+        i = i + 1u64
+    }
+    let r: Result<Evaluated, Throw> = try eval_block(mut env, ev.clone(), program.stmts.clone())
+    match r {
+        .Ok(te) => RunReport { ok: true, value: show(result_value(te.clone())), output: te.out.clone(), steps: te.steps, error: "", error_line: 0u64, error_col: 0u64 },
+        .Err(er) => RunReport { ok: false, value: "", output: er.out, steps: 0u64, error: fail_text(er.value), error_line: er.line, error_col: er.col },
+    }
+}
+
+pub struct TestOutcome {
+    pub name: str
+    pub target: str
+    pub ok: bool
+    pub error: str
+    pub steps: u64
+}
+
+pub struct TestReport {
+    pub ok: bool
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub outcomes: Vec<TestOutcome>
+    pub error: str
+}
+
+pub fn run_tests(program: Program) -> TestReport needs { std.tasks.Tasks } {
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec::new() }
+    let env = Env { vars: Vec::new() }
+    let i = 0u64
+    while i < program.consts.len() {
+        let c = program.consts[i].clone()
+        let r: Result<Evaluated, Throw> = try eval_expr(mut env, ev.clone(), c.value.clone())
+        match r {
+            .Ok(ce) => {
+                ev.consts.push((c.name.clone(), ce.val.clone()))
+                env.vars.push((c.name.clone(), ce.val))
+            },
+            .Err(er) => {
+                let empty: Vec<TestOutcome> = Vec.new()
+                return TestReport { ok: false, total: 0u64, passed: 0u64, failed: 0u64, outcomes: empty, error: "constant '${c.name}' failed: ${fail_text(er.value)}" }
+            },
+        }
+        i = i + 1u64
+    }
+    let outcomes: Vec<TestOutcome> = Vec.new()
+    let passed = 0u64
+    let failed = 0u64
+    let t = 0u64
+    while t < program.tests.len() {
+        let td = program.tests[t].clone()
+        let target = match td.target.clone() {
+            .Some(x) => x,
+            .None => "",
+        }
+        let tenv = Env { vars: Vec.new() }
+        let c = 0u64
+        while c < ev.consts.len() {
+            tenv.vars.push(ev.consts[c].clone())
+            c = c + 1u64
+        }
+        let tr: Result<Evaluated, Throw> = try eval_block(mut tenv, ev.clone(), td.body.clone())
+        match tr {
+            .Ok(te) => {
+                passed = passed + 1u64
+                outcomes.push(TestOutcome { name: td.name.clone(), target: target, ok: true, error: "", steps: te.steps })
+            },
+            .Err(er) => {
+                failed = failed + 1u64
+                outcomes.push(TestOutcome { name: td.name.clone(), target: target, ok: false, error: fail_text(er.value), steps: 1u64 })
+            },
+        }
+        t = t + 1u64
+    }
+    TestReport { ok: failed == 0u64, total: program.tests.len(), passed: passed, failed: failed, outcomes: outcomes, error: "" }
+}
