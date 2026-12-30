@@ -1,0 +1,478 @@
+namespace tempo
+
+// Tempo M1 type checker, part 2: built-in functions, operators, fields,
+// and methods.
+
+pub fn is_any(t: Ty) -> bool {
+    match t {
+        .Any => true,
+        _ => false,
+    }
+}
+
+pub fn no_named_args(who: str, args: Vec<ArgTy>, line: u64, col: u64) -> () fails { Raised } {
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        match a.name {
+            .Some(n) => fail cerr("E_TYPE", "'${who}' takes positional arguments only, got '${n}:'", line, col),
+            .None => {}
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn arg_expect(a: ArgTy, t: Ty, who: str) -> () fails { Raised } {
+    if !compat(a.ty.clone(), t.clone()) {
+        let got = ty_str(a.ty)
+        let want = ty_str(t)
+        fail cerr("E_TYPE", "${who} expects ${want}, got ${got}", a.line, a.col)
+    }
+}
+
+pub fn need_count(who: str, args: Vec<ArgTy>, n: u64, line: u64, col: u64) -> () fails { Raised } {
+    if args.len() != n {
+        fail cerr("E_ARITY", "'${who}' takes ${n} argument(s), got ${args.len()}", line, col)
+    }
+}
+
+pub fn check_builtin(name: str, args: Vec<ArgTy>, line: u64, col: u64) -> Option<Ty> fails { Raised } {
+    if !is_builtin_fn_name(name.clone()) {
+        return .None
+    }
+    no_named_args(name.clone(), args.clone(), line, col)?
+    if name == "print" {
+        need_count(name.clone(), args.clone(), 1u64, line, col)?
+        return .Some(Ty.Unit)
+    }
+    if name == "sleep" {
+        need_count(name.clone(), args.clone(), 1u64, line, col)?
+        arg_expect(args[0u64].clone(), Ty.Dur, "sleep")?
+        return .Some(Ty.Unit)
+    }
+    if name == "len" {
+        need_count(name.clone(), args.clone(), 1u64, line, col)?
+        let t = args[0u64].clone().ty
+        let ok = match t.clone() {
+            .Text => true,
+            .List(_) => true,
+            .Map(_, _) => true,
+            .Any => true,
+            _ => false,
+        }
+        if !ok {
+            let ts = ty_str(t)
+            fail cerr("E_TYPE", "len expects text, list, or map, got ${ts}", line, col)
+        }
+        return .Some(Ty.Int)
+    }
+    if name == "str" {
+        need_count(name.clone(), args.clone(), 1u64, line, col)?
+        return .Some(Ty.Text)
+    }
+    if name == "abs" {
+        need_count(name.clone(), args.clone(), 1u64, line, col)?
+        let t = args[0u64].clone().ty
+        match t.clone() {
+            .Int => return .Some(Ty.Int),
+            .Float => return .Some(Ty.Float),
+            .Any => return .Some(Ty.Any),
+            _ => {}
+        }
+        let ts = ty_str(t)
+        fail cerr("E_TYPE", "abs expects int or float, got ${ts}", line, col)
+    }
+    if name == "min" || name == "max" {
+        need_count(name.clone(), args.clone(), 2u64, line, col)?
+        let a = args[0u64].clone().ty
+        let b = args[1u64].clone().ty
+        if compat(a.clone(), Ty.Int) && compat(b.clone(), Ty.Int) {
+            return .Some(Ty.Int)
+        }
+        if compat(a.clone(), Ty.Float) && compat(b.clone(), Ty.Float) {
+            return .Some(Ty.Float)
+        }
+        if is_any(a.clone()) || is_any(b.clone()) {
+            return .Some(Ty.Any)
+        }
+        let as_ = ty_str(a)
+        let bs = ty_str(b)
+        fail cerr("E_TYPE", "'${name}' expects two ints or two floats, got ${as_} and ${bs}", line, col)
+    }
+    if name == "range" {
+        need_count(name.clone(), args.clone(), 2u64, line, col)?
+        arg_expect(args[0u64].clone(), Ty.Int, "range")?
+        arg_expect(args[1u64].clone(), Ty.Int, "range")?
+        return .Some(Ty.List(Ty.Int))
+    }
+    if name == "map" {
+        need_count(name.clone(), args.clone(), 0u64, line, col)?
+        return .Some(Ty.Map(Ty.Any, Ty.Any))
+    }
+    if name == "ok" {
+        need_count(name.clone(), args.clone(), 1u64, line, col)?
+        return .Some(Ty.Outcome(args[0u64].clone().ty, Ty.Any))
+    }
+    if name == "err" {
+        need_count(name.clone(), args.clone(), 1u64, line, col)?
+        return .Some(Ty.Outcome(Ty.Any, args[0u64].clone().ty))
+    }
+    if name == "some" {
+        need_count(name.clone(), args.clone(), 1u64, line, col)?
+        return .Some(Ty.Maybe(args[0u64].clone().ty))
+    }
+    .None
+}
+
+pub fn check_binary(op: str, lt: Ty, rt: Ty, line: u64, col: u64) -> Ty fails { Raised } {
+    if op == "and" || op == "or" {
+        if !compat(lt.clone(), Ty.Bool) {
+            let s = ty_str(lt)
+            fail cerr("E_TYPE", "left side of '${op}' must be bool, got ${s}", line, col)
+        }
+        if !compat(rt.clone(), Ty.Bool) {
+            let s = ty_str(rt)
+            fail cerr("E_TYPE", "right side of '${op}' must be bool, got ${s}", line, col)
+        }
+        return Ty.Bool
+    }
+    if op == "==" || op == "!=" {
+        if compat(lt.clone(), rt.clone()) || compat(rt.clone(), lt.clone()) {
+            return Ty.Bool
+        }
+        let ls = ty_str(lt)
+        let rs = ty_str(rt)
+        fail cerr("E_TYPE", "cannot compare ${ls} and ${rs}", line, col)
+    }
+    if op == "+" {
+        if compat(lt.clone(), Ty.Int) && compat(rt.clone(), Ty.Int) {
+            return Ty.Int
+        }
+        if compat(lt.clone(), Ty.Float) && compat(rt.clone(), Ty.Float) {
+            return Ty.Float
+        }
+        if compat(lt.clone(), Ty.Text) && compat(rt.clone(), Ty.Text) {
+            return Ty.Text
+        }
+        if compat(lt.clone(), Ty.Dur) && compat(rt.clone(), Ty.Dur) {
+            return Ty.Dur
+        }
+        let ls = ty_str(lt)
+        let rs = ty_str(rt)
+        fail cerr("E_TYPE", "cannot add ${ls} and ${rs}", line, col)
+    }
+    if op == "-" {
+        if compat(lt.clone(), Ty.Int) && compat(rt.clone(), Ty.Int) {
+            return Ty.Int
+        }
+        if compat(lt.clone(), Ty.Float) && compat(rt.clone(), Ty.Float) {
+            return Ty.Float
+        }
+        if compat(lt.clone(), Ty.Dur) && compat(rt.clone(), Ty.Dur) {
+            return Ty.Dur
+        }
+        let ls = ty_str(lt)
+        let rs = ty_str(rt)
+        fail cerr("E_TYPE", "cannot subtract ${ls} and ${rs}", line, col)
+    }
+    if op == "*" {
+        if compat(lt.clone(), Ty.Int) && compat(rt.clone(), Ty.Int) {
+            return Ty.Int
+        }
+        if compat(lt.clone(), Ty.Float) && compat(rt.clone(), Ty.Float) {
+            return Ty.Float
+        }
+        let ls = ty_str(lt)
+        let rs = ty_str(rt)
+        fail cerr("E_TYPE", "cannot multiply ${ls} and ${rs}", line, col)
+    }
+    if op == "/" {
+        if compat(lt.clone(), Ty.Int) && compat(rt.clone(), Ty.Int) {
+            return Ty.Int
+        }
+        if compat(lt.clone(), Ty.Float) && compat(rt.clone(), Ty.Float) {
+            return Ty.Float
+        }
+        let ls = ty_str(lt)
+        let rs = ty_str(rt)
+        fail cerr("E_TYPE", "cannot divide ${ls} and ${rs}", line, col)
+    }
+    if op == "%" {
+        if compat(lt.clone(), Ty.Int) && compat(rt.clone(), Ty.Int) {
+            return Ty.Int
+        }
+        let ls = ty_str(lt)
+        let rs = ty_str(rt)
+        fail cerr("E_TYPE", "cannot take the remainder of ${ls} and ${rs}", line, col)
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        let ok_int = compat(lt.clone(), Ty.Int) && compat(rt.clone(), Ty.Int)
+        let ok_float = compat(lt.clone(), Ty.Float) && compat(rt.clone(), Ty.Float)
+        let ok_dur = compat(lt.clone(), Ty.Dur) && compat(rt.clone(), Ty.Dur)
+        let ok_text = compat(lt.clone(), Ty.Text) && compat(rt.clone(), Ty.Text)
+        if ok_int || ok_float || ok_dur || ok_text {
+            return Ty.Bool
+        }
+        let ls = ty_str(lt)
+        let rs = ty_str(rt)
+        fail cerr("E_TYPE", "cannot compare ${ls} and ${rs} with '${op}'", line, col)
+    }
+    fail cerr("E_TYPE", "unknown operator '${op}'", line, col)
+}
+
+pub fn field_type(ctx: Ctx, base: Ty, name: str, line: u64, col: u64) -> Ty fails { Raised } {
+    match base.clone() {
+        .RecNamed(rn) => record_field(ctx, rn, name, line, col)?,
+        .RecAnon(fs) => {
+            let i = 0u64
+            while i < fs.len() {
+                let f = fs[i].clone()
+                if f.0 == name {
+                    return f.1
+                }
+                i = i + 1u64
+            }
+            let bs = ty_str(base)
+            fail cerr("E_TYPE", "${bs} has no field '${name}'", line, col)
+        },
+        .Outcome(_, _) => {
+            if name == "report" {
+                return Ty.Report
+            }
+            fail cerr("E_TYPE", "Outcome has no field '${name}'", line, col)
+        },
+        .Fail => {
+            if name == "kind" || name == "message" {
+                return Ty.Text
+            }
+            if name == "retryable" {
+                return Ty.Bool
+            }
+            fail cerr("E_TYPE", "Failure has no field '${name}'", line, col)
+        },
+        .Report => {
+            if name == "ok" || name == "verified" {
+                return Ty.Bool
+            }
+            if name == "steps" {
+                return Ty.Int
+            }
+            if name == "duration" {
+                return Ty.Dur
+            }
+            if name == "trace" || name == "checks" {
+                return Ty.List(Ty.Any)
+            }
+            if name == "capabilities_used" {
+                return Ty.List(Ty.Text)
+            }
+            if name == "failed_step" {
+                return Ty.Maybe(Ty.Text)
+            }
+            fail cerr("E_TYPE", "Report has no field '${name}'", line, col)
+        }
+        .Any => Ty.Any,
+        other => {
+            let s = ty_str(other)
+            fail cerr("E_TYPE", "${s} has no field '${name}'", line, col)
+        }
+    }
+}
+
+pub fn check_method(base: Ty, name: str, args: Vec<ArgTy>, line: u64, col: u64) -> Ty fails { Raised } {
+    no_named_args("method '${name}'", args.clone(), line, col)?
+    match base.clone() {
+        .Any => return Ty.Any,
+        .Text => {
+            if name == "len" {
+                need_count("text.len", args.clone(), 0u64, line, col)?
+                return Ty.Int
+            }
+            if name == "is_empty" {
+                need_count("text.is_empty", args.clone(), 0u64, line, col)?
+                return Ty.Bool
+            }
+            if name == "trim" || name == "to_text" {
+                need_count("text.${name}", args.clone(), 0u64, line, col)?
+                return Ty.Text
+            }
+            if name == "to_int" {
+                need_count("text.to_int", args.clone(), 0u64, line, col)?
+                return Ty.Int
+            }
+            if name == "to_float" {
+                need_count("text.to_float", args.clone(), 0u64, line, col)?
+                return Ty.Float
+            }
+            if name == "contains" || name == "starts_with" || name == "ends_with" {
+                need_count("text.${name}", args.clone(), 1u64, line, col)?
+                arg_expect(args[0u64].clone(), Ty.Text, "text.${name}")?
+                return Ty.Bool
+            }
+            if name == "split" {
+                need_count("text.split", args.clone(), 1u64, line, col)?
+                arg_expect(args[0u64].clone(), Ty.Text, "text.split")?
+                return Ty.List(Ty.Text)
+            }
+            fail cerr("E_TYPE", "text has no method '${name}'", line, col)
+        }
+        .List(t) => {
+            if name == "len" {
+                need_count("list.len", args.clone(), 0u64, line, col)?
+                return Ty.Int
+            }
+            if name == "is_empty" {
+                need_count("list.is_empty", args.clone(), 0u64, line, col)?
+                return Ty.Bool
+            }
+            if name == "pop" {
+                need_count("list.pop", args.clone(), 0u64, line, col)?
+                return Ty.Maybe(t)
+            }
+            if name == "push" {
+                need_count("list.push", args.clone(), 1u64, line, col)?
+                arg_expect(args[0u64].clone(), t, "list.push")?
+                return Ty.Unit
+            }
+            if name == "contains" {
+                need_count("list.contains", args.clone(), 1u64, line, col)?
+                arg_expect(args[0u64].clone(), t, "list.contains")?
+                return Ty.Bool
+            }
+            if name == "get" {
+                need_count("list.get", args.clone(), 1u64, line, col)?
+                arg_expect(args[0u64].clone(), Ty.Int, "list.get")?
+                return Ty.Maybe(t)
+            }
+            if name == "join" {
+                need_count("list.join", args.clone(), 1u64, line, col)?
+                arg_expect(args[0u64].clone(), Ty.Text, "list.join")?
+                if !compat(t.clone(), Ty.Text) {
+                    let ts = ty_str(t)
+                    fail cerr("E_TYPE", "list.join needs a list of text, got list<${ts}>", line, col)
+                }
+                return Ty.Text
+            }
+            fail cerr("E_TYPE", "list has no method '${name}'", line, col)
+        }
+        .Map(k, v) => {
+            if name == "len" {
+                need_count("map.len", args.clone(), 0u64, line, col)?
+                return Ty.Int
+            }
+            if name == "is_empty" {
+                need_count("map.is_empty", args.clone(), 0u64, line, col)?
+                return Ty.Bool
+            }
+            if name == "keys" {
+                need_count("map.keys", args.clone(), 0u64, line, col)?
+                return Ty.List(k)
+            }
+            if name == "values" {
+                need_count("map.values", args.clone(), 0u64, line, col)?
+                return Ty.List(v)
+            }
+            if name == "get" {
+                need_count("map.get", args.clone(), 1u64, line, col)?
+                arg_expect(args[0u64].clone(), k, "map.get")?
+                return Ty.Maybe(v)
+            }
+            if name == "has" {
+                need_count("map.has", args.clone(), 1u64, line, col)?
+                arg_expect(args[0u64].clone(), k, "map.has")?
+                return Ty.Bool
+            }
+            if name == "delete" {
+                need_count("map.delete", args.clone(), 1u64, line, col)?
+                arg_expect(args[0u64].clone(), k, "map.delete")?
+                return Ty.Unit
+            }
+            if name == "put" {
+                need_count("map.put", args.clone(), 2u64, line, col)?
+                arg_expect(args[0u64].clone(), k, "map.put")?
+                arg_expect(args[1u64].clone(), v, "map.put")?
+                return Ty.Unit
+            }
+            fail cerr("E_TYPE", "map has no method '${name}'", line, col)
+        }
+        .Int => {
+            if name == "to_text" {
+                need_count("int.to_text", args.clone(), 0u64, line, col)?
+                return Ty.Text
+            }
+            if name == "to_int" {
+                need_count("int.to_int", args.clone(), 0u64, line, col)?
+                return Ty.Int
+            }
+            if name == "to_float" {
+                need_count("int.to_float", args.clone(), 0u64, line, col)?
+                return Ty.Float
+            }
+            fail cerr("E_TYPE", "int has no method '${name}'", line, col)
+        }
+        .Float => {
+            if name == "to_text" {
+                need_count("float.to_text", args.clone(), 0u64, line, col)?
+                return Ty.Text
+            }
+            if name == "to_int" {
+                need_count("float.to_int", args.clone(), 0u64, line, col)?
+                return Ty.Int
+            }
+            if name == "to_float" {
+                need_count("float.to_float", args.clone(), 0u64, line, col)?
+                return Ty.Float
+            }
+            fail cerr("E_TYPE", "float has no method '${name}'", line, col)
+        }
+        .Bool => {
+            if name == "to_text" {
+                need_count("bool.to_text", args.clone(), 0u64, line, col)?
+                return Ty.Text
+            }
+            fail cerr("E_TYPE", "bool has no method '${name}'", line, col)
+        }
+        .Dur => {
+            if name == "to_text" {
+                need_count("duration.to_text", args.clone(), 0u64, line, col)?
+                return Ty.Text
+            }
+            fail cerr("E_TYPE", "duration has no method '${name}'", line, col)
+        }
+        other => {
+            let s = ty_str(other)
+            fail cerr("E_TYPE", "${s} has no method '${name}'", line, col)
+        }
+    }
+}
+
+pub fn ends_with_raise_or_return(stmts: Vec<Stmt>) -> bool {
+    let n = stmts.len()
+    if n == 0u64 {
+        return false
+    }
+    match stmts[n - 1u64].clone() {
+        .Raise { .. } => true,
+        .Return { .. } => true,
+        _ => false,
+    }
+}
+
+/// True when a statement list always exits its block (return, raise, break, continue).
+pub fn stmts_exit(stmts: Vec<Stmt>) -> bool {
+    let n = stmts.len()
+    if n == 0u64 {
+        return false
+    }
+    match stmts[n - 1u64].clone() {
+        .Raise { .. } => true,
+        .Return { .. } => true,
+        .Break { .. } => true,
+        .Continue { .. } => true,
+        .Verify { otherwise, .. } => match otherwise {
+            .BlockE { body } => stmts_exit(body),
+            _ => false,
+        },
+        _ => false,
+    }
+}
