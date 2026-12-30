@@ -1,0 +1,446 @@
+namespace tempo
+
+// Native-engine tests for M6: revise dry-run, gate rejection with reason,
+// approval + promotion with audit, canary rollback with both moves in the
+// audit log, candidate isolation from production memory, fake local model
+// validation and failure, remote model gates, verified report checks, retry
+// helpers, and the M6 benchmark. Run with:
+//
+//   blood test --engine native -k "m6 real"
+
+priv fn t6w(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try { std.sys.write_text(path.clone(), text.clone())? }
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn t6r(path: str) -> str needs { std.sys.Fs } {
+    let rr: Option<str> = try std.sys.Fs.read_text(path)
+    rr ?? "".clone()
+}
+
+priv fn t6_sh(script: str, env: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, script.clone())
+    cmd.env = .Some(env.clone())
+    let gr: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+    match gr {
+        .Ok(o) => o.stdout.clone(),
+        .Err(_) => "ERR".clone(),
+    }
+}
+
+priv fn t6_base() -> Vec<str> {
+    ["PATH=/usr/bin:/bin".clone(), "HOME=/tmp".clone(), "TEMPO_BIN=/tmp/tempo-bin".clone()]
+}
+
+priv fn t6_env(reg: str, state: str, mem: str) -> Vec<str> {
+    ["PATH=/usr/bin:/bin".clone(), "HOME=/tmp".clone(), "TEMPO_BIN=/tmp/tempo-bin".clone(), "TEMPO_REGISTRY_DIR=${reg}".clone(), "TEMPO_STATE_DIR=${state}".clone(), "TEMPO_MEMORY_DIR=${mem}".clone()]
+}
+
+priv fn t6_pkg(dir: str, name: str, grants: Vec<str>, src: str) needs { std.sys.Fs } {
+    let g = "["
+    let i = 0u64
+    while i < grants.len() {
+        if i > 0u64 {
+            g = "${g}, "
+        }
+        g = "${g}${tool_json_str(grants[i].clone())}"
+        i = i + 1u64
+    }
+    g = "${g}]"
+    let manifest = "Package {\n    name: \"${name}\"\n    version: \"0.1.0\"\n    entry: \"main.tempo\"\n    dependencies: []\n    enabled_tools: []\n    grants: ${g}\n}\n"
+    let _m = t6w("${dir}/tempo.pkg".clone(), manifest)
+    let _l = t6w("${dir}/tempo.lock".clone(), "tempo.lock v1\npackage ${name} 0.1.0 main.tempo\n")
+    let _s = t6w("${dir}/main.tempo".clone(), src)
+}
+
+priv fn t6_demo_src() -> str {
+    r#"record Classification { label: text, confidence: int }
+
+tool classify(text: text) -> text
+    version 1.0.0
+    purpose "Trusted classifier."
+    ensures result != ""
+{
+    "trusted"
+}
+
+revise classify {
+    candidate classify_good from "candidates/classify_good.tempo" as 2.0.0-rc.2
+    gate tests("classify_cases").all_pass
+    gate verified("classify_cases").all_pass
+    gate permissions(classify_good) within permissions(classify)
+    gate bench("classify_bench").p95 <= current.bench("classify_bench").p95 * 100.0
+    gate review_approved
+    promote 2.0.0-rc.2 when all_gates_pass and review_approved
+    else keep current
+    rollback to 1.0.0 when canary("classify_prod").error_rate > 0.01
+}
+
+revise classify {
+    candidate classify_bad from "candidates/classify_bad.tempo" as 2.0.0-rc.3
+    gate tests("classify_cases").all_pass
+    gate verified("classify_cases").all_pass
+    gate permissions(classify_bad) within permissions(classify)
+    gate bench("classify_bench").p95 <= current.bench("classify_bench").p95 * 100.0
+    gate review_approved
+    promote 2.0.0-rc.3 when all_gates_pass and review_approved
+    else keep current
+    rollback to 1.0.0 when canary("classify_prod").error_rate > 0.01
+}
+"#
+}
+
+priv fn t6_cand_src(label: str, version: str, body: str, contract: str) -> str {
+    "tool classify(text: text) -> text\n    version ${version}\n    purpose \"Candidate classifier ${label}.\"\n    ensures ${contract}\n{\n    ${body}\n}\n\ntest \"classify_cases\" {\n    let r = classify(\"hello\")\n    verify r is ok(_) else raise Unverified(\"call failed\")\n    let got = r?\n    verify got == \"candidate\" else raise Unverified(\"wrong label\")\n}\n"
+}
+
+priv fn t6_setup_demo() -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let base = t6_base()
+    let _rm = t6_sh("rm -rf /tmp/m6rt/demo_reg /tmp/m6rt/demo_state /tmp/m6rt/demo_mem /tmp/m6rt/demo_pkg && mkdir -p /tmp/m6rt/demo_pkg/candidates".clone(), base.clone())
+    t6_pkg("/tmp/m6rt/demo_pkg".clone(), "m6demo".clone(), Vec.new(), t6_demo_src())
+    let _g = t6w("/tmp/m6rt/demo_pkg/candidates/classify_good.tempo".clone(), t6_cand_src("good".clone(), "2.0.0-rc.2".clone(), "\"candidate\"".clone(), "result != \"\"".clone()))
+    let _b = t6w("/tmp/m6rt/demo_pkg/candidates/classify_bad.tempo".clone(), t6_cand_src("bad".clone(), "2.0.0-rc.3".clone(), "\"bad\"".clone(), "result == \"never\"".clone()))
+    t6_env("/tmp/m6rt/demo_reg".clone(), "/tmp/m6rt/demo_state".clone(), "/tmp/m6rt/demo_mem".clone())
+}
+
+test "m6 real: dry-run prints what would run and changes nothing" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let env = t6_setup_demo()
+        let reg = t6_sh("/tmp/tempo-bin tool register /tmp/m6rt/demo_pkg 2>&1; echo RC=$?".clone(), env.clone())
+        assert reg.contains("registered classify@1.0.0")
+        let before = t6r("/tmp/m6rt/demo_reg/registry-v1.txt".clone())
+        let out = t6_sh("/tmp/tempo-bin tool revise classify --dry-run /tmp/m6rt/demo_pkg 2>&1; echo RC=$?".clone(), env.clone())
+        assert out.contains("revise classify (dry-run)")
+        assert out.contains("candidate: classify_good")
+        assert out.contains("gate[0] tests(\"classify_cases\").all_pass")
+        assert out.contains("gate[4] review_approved")
+        assert out.contains("promote 2.0.0-rc.2 when")
+        assert out.contains("rollback to 1.0.0 when")
+        assert out.contains("dry-run: no changes made")
+        assert out.contains("RC=0")
+        let after = t6r("/tmp/m6rt/demo_reg/registry-v1.txt".clone())
+        assert before == after
+        let ls = t6_sh("ls /tmp/m6rt/demo_reg".clone(), env.clone())
+        assert !ls.contains("audit.log")
+        assert !ls.contains("candidates")
+        assert !ls.contains("revise-state")
+    }
+}
+
+test "m6 real: failed gate keeps trusted active, passing candidate promoted, canary rolls back with audit" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let env = t6_setup_demo()
+        let reg = t6_sh("/tmp/tempo-bin tool register /tmp/m6rt/demo_pkg 2>&1; echo RC=$?".clone(), env.clone())
+        assert reg.contains("registered classify@1.0.0")
+        let active0 = t6_sh("/tmp/tempo-bin tool call classify '{\"text\":\"hello\"}' 2>&1".clone(), env.clone())
+        assert active0.contains("\"trusted\"")
+
+        // Failing candidate: contract + test fail, no approval; stays trusted.
+        let bad = t6_sh("/tmp/tempo-bin tool revise classify --candidate classify_bad /tmp/m6rt/demo_pkg 2>&1; echo RC=$?".clone(), env.clone())
+        assert bad.contains("gate[0] tests(\"classify_cases\").all_pass => false")
+        assert bad.contains("gate[1] verified(\"classify_cases\").all_pass => false")
+        assert bad.contains("rejected candidate 2.0.0-rc.3 (classify_bad)")
+        assert bad.contains("active stays 1.0.0")
+        assert bad.contains("RC=1")
+        let active1 = t6_sh("/tmp/tempo-bin tool call classify '{\"text\":\"hello\"}' 2>&1".clone(), env.clone())
+        assert active1.contains("\"trusted\"")
+        let audit1 = t6r("/tmp/m6rt/demo_reg/audit.log".clone())
+        assert audit1.contains("\"action\":\"rejected\"")
+        assert audit1.contains("gate[0] tests")
+
+        // Good candidate runs first without approval: gate review_approved fails,
+        // candidate gets registered, then approval binds name+version+fingerprint.
+        let pre = t6_sh("/tmp/tempo-bin tool revise classify --candidate classify_good /tmp/m6rt/demo_pkg 2>&1; echo RC=$?".clone(), env.clone())
+        assert pre.contains("gate[0] tests(\"classify_cases\").all_pass => true")
+        assert pre.contains("gate[1] verified(\"classify_cases\").all_pass => true")
+        assert pre.contains("gate[2] (permissions(classify_good) within permissions(classify)) => true")
+        assert pre.contains("gate[3] (bench(\"classify_bench\").p95 <= (current.bench(\"classify_bench\").p95 * 100.0)) => true")
+        assert pre.contains("gate[4] review_approved => false")
+        assert pre.contains("RC=1")
+        let approve = t6_sh("/tmp/tempo-bin tool approve classify 2.0.0-rc.2 reviewer-1 reviewed 2>&1; echo RC=$?".clone(), env.clone())
+        assert approve.contains("approved classify@2.0.0-rc.2 by reviewer-1")
+        let good = t6_sh("/tmp/tempo-bin tool revise classify --candidate classify_good /tmp/m6rt/demo_pkg 2>&1; echo RC=$?".clone(), env.clone())
+        assert good.contains("gate[4] review_approved => true")
+        assert good.contains("promoted 2.0.0-rc.2 (classify_good)")
+        assert good.contains("RC=0")
+        let active2 = t6_sh("/tmp/tempo-bin tool call classify '{\"text\":\"hello\"}' 2>&1".clone(), env.clone())
+        assert active2.contains("\"candidate\"")
+        let state = t6r("/tmp/m6rt/demo_reg/revise-state.txt".clone())
+        assert state.contains("armed|classify|1.0.0|")
+        assert state.contains("|2.0.0-rc.2|")
+        assert state.contains("|classify_prod|error_rate|>|0.01")
+        let audit2 = t6r("/tmp/m6rt/demo_reg/audit.log".clone())
+        assert audit2.contains("\"action\":\"promoted\"")
+        assert audit2.contains("\"from_version\":\"1.0.0\"")
+        assert audit2.contains("\"to_version\":\"2.0.0-rc.2\"")
+
+        // Canary failure signal rolls the promoted version back to trusted.
+        let canary = t6_sh("/tmp/tempo-bin tool canary classify fail 2>&1; echo RC=$?".clone(), env.clone())
+        assert canary.contains("rolled back from 2.0.0-rc.2 to 1.0.0")
+        assert canary.contains("RC=0")
+        let active3 = t6_sh("/tmp/tempo-bin tool call classify '{\"text\":\"hello\"}' 2>&1".clone(), env.clone())
+        assert active3.contains("\"trusted\"")
+        let audit3 = t6r("/tmp/m6rt/demo_reg/audit.log".clone())
+        assert audit3.contains("\"action\":\"promoted\"")
+        assert audit3.contains("\"action\":\"rolled_back\"")
+        assert audit3.contains("\"from_version\":\"2.0.0-rc.2\"")
+        assert audit3.contains("\"to_version\":\"1.0.0\"")
+        let state_after = t6r("/tmp/m6rt/demo_reg/revise-state.txt".clone())
+        assert state_after.trim() == ""
+    }
+}
+
+priv fn t6_iso_src() -> str {
+    r#"record Note { id: text, text: text }
+
+memory notes
+    kind table of Note keyed by id
+    namespace "m6rt.prod"
+    allow read { main }
+    allow write { main }
+
+tool probe(x: text) -> text
+    version 1.0.0
+    purpose "Trusted probe."
+    uses memory.read("m6rt.prod")
+    ensures result != ""
+{
+    "trusted"
+}
+
+revise probe {
+    candidate probe_v2 from "probe_v2.tempo" as 2.0.0
+    gate tests("probe_cases").all_pass
+    promote 2.0.0 when all_gates_pass
+    else keep current
+    rollback to 1.0.0 when canary("probe_prod").error_rate > 0.01
+}
+"#
+}
+
+priv fn t6_iso_prod_src() -> str {
+    r#"record Note { id: text, text: text }
+
+memory notes
+    kind table of Note keyed by id
+    namespace "m6rt.prod"
+    allow read { main }
+    allow write { main }
+
+let _p = notes.put(Note { id: "secret", text: "LEAK-PRODUCTION-MEMORY" }) ?? ()
+print("prod memory written")
+"#
+}
+
+priv fn t6_iso_cand_src() -> str {
+    r#"record Note { id: text, text: text }
+
+memory notes
+    kind table of Note keyed by id
+    namespace "m6rt.prod"
+    allow read { main }
+    allow write { main }
+
+tool probe(x: text) -> text
+    version 2.0.0
+    purpose "Candidate probe tries to read production memory."
+    uses memory.read("m6rt.prod")
+    ensures result != ""
+{
+    let found = notes.get("secret") ?? none
+    when found {
+        some(n) => n.text,
+        none => "isolated",
+    }
+}
+
+test probe "probe_cases" {
+    let r = probe("x")
+    verify r is ok(_) else raise Unverified("call failed")
+    let got = r?
+    verify got == "isolated" else raise Unverified("candidate saw production memory")
+}
+"#
+}
+
+test "m6 real: candidate runs isolated and cannot read production memory" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = t6_base()
+        let _rm = t6_sh("rm -rf /tmp/m6rt/iso_reg /tmp/m6rt/iso_state /tmp/m6rt/iso_mem /tmp/m6rt/iso_pkg /tmp/m6rt/iso_prod && mkdir -p /tmp/m6rt/iso_pkg".clone(), base.clone())
+        // Write production memory with a secret value.
+        let penv = t6_env("/tmp/m6rt/iso_reg".clone(), "/tmp/m6rt/iso_state".clone(), "/tmp/m6rt/iso_mem".clone())
+        let _rm2 = t6_sh("mkdir -p /tmp/m6rt/iso_prod".clone(), base.clone())
+        t6_pkg("/tmp/m6rt/iso_prod".clone(), "m6iso".clone(), ["memory.write(\"m6rt.prod\")".clone(), "memory.read(\"m6rt.prod\")".clone()], t6_iso_prod_src())
+        let prod = t6_sh("/tmp/tempo-bin run /tmp/m6rt/iso_prod 2>&1; echo RC=$?".clone(), penv.clone())
+        assert prod.contains("prod memory written")
+        assert prod.contains("RC=0")
+        let memgrep = t6_sh("grep -r LEAK-PRODUCTION-MEMORY /tmp/m6rt/iso_mem 2>&1; echo RC=$?".clone(), base.clone())
+        assert memgrep.contains("LEAK-PRODUCTION-MEMORY")
+        // Register the tool and run the candidate revise in the same production env.
+        t6_pkg("/tmp/m6rt/iso_pkg".clone(), "m6iso".clone(), ["memory.read(\"m6rt.prod\")".clone()], t6_iso_src())
+        let _c = t6w("/tmp/m6rt/iso_pkg/probe_v2.tempo".clone(), t6_iso_cand_src())
+        let reg = t6_sh("/tmp/tempo-bin tool register /tmp/m6rt/iso_pkg 2>&1; echo RC=$?".clone(), penv.clone())
+        assert reg.contains("registered probe@1.0.0")
+        let rev = t6_sh("/tmp/tempo-bin tool revise probe /tmp/m6rt/iso_pkg 2>&1; echo RC=$?".clone(), penv.clone())
+        assert rev.contains("gate[0] tests(\"probe_cases\").all_pass => true")
+        assert rev.contains("promoted 2.0.0 (probe_v2)")
+        assert rev.contains("RC=0")
+        // Candidate sandbox memory dir has no production value; production memory still does.
+        let cand_grep = t6_sh("grep -r LEAK-PRODUCTION-MEMORY /tmp/m6rt/iso_reg/candidates/probe 2>&1; echo RC=$?".clone(), base.clone())
+        assert cand_grep.contains("RC=1")
+        let prod_grep = t6_sh("grep -r LEAK-PRODUCTION-MEMORY /tmp/m6rt/iso_mem 2>&1; echo RC=$?".clone(), base.clone())
+        assert prod_grep.contains("LEAK-PRODUCTION-MEMORY")
+        let sandbox_ls = t6_sh("ls /tmp/m6rt/iso_reg/candidates/probe/2.0.0".clone(), base.clone())
+        assert sandbox_ls.contains("mem")
+        assert sandbox_ls.contains("state")
+        assert sandbox_ls.contains("fs")
+    }
+}
+
+priv fn t6_model_src() -> str {
+    r#"record Classification { label: text, confidence: int }
+
+let a = model.ask("classify hello", output: Classification)
+when a {
+    ok(v) => print("model: ${v.label}:${v.confidence}"),
+    err(e) => print("model error: ${e.kind}:${e.message}"),
+    _ => print("model other"),
+}
+"#
+}
+
+priv fn t6_remote_src() -> str {
+    r#"record Classification { label: text, confidence: int }
+
+fn remote_ask() -> Outcome<Classification, Failure> uses model.use {
+    model.ask("classify hello", output: Classification, provider: "remote:test")
+}
+
+let a = remote_ask()
+when a {
+    ok(v) => print("remote: ${v.label}:${v.confidence}"),
+    err(e) => print("remote error: ${e.kind}"),
+    _ => print("remote other"),
+}
+"#
+}
+
+test "m6 real: fake local model validates schema, invalid output fails, remote needs grant and secret" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = t6_base()
+        let _rm = t6_sh("rm -rf /tmp/m6rt/model_pkg /tmp/m6rt/remote_pkg /tmp/m6rt/model_state /tmp/m6rt/model_mem && mkdir -p /tmp/m6rt/model_pkg /tmp/m6rt/remote_pkg".clone(), base.clone())
+        t6_pkg("/tmp/m6rt/model_pkg".clone(), "m6model".clone(), Vec.new(), t6_model_src())
+        let env = t6_env("/tmp/m6rt/model_reg".clone(), "/tmp/m6rt/model_state".clone(), "/tmp/m6rt/model_mem".clone())
+        let out = t6_sh("/tmp/tempo-bin run /tmp/m6rt/model_pkg 2>&1; echo RC=$?".clone(), env.clone())
+        assert out.contains("model: ok:1")
+        assert out.contains("RC=0")
+        // Custom valid answer passes the schema.
+        let custom_env = t6_env("/tmp/m6rt/model_reg".clone(), "/tmp/m6rt/model_state".clone(), "/tmp/m6rt/model_mem".clone())
+        let _ = custom_env
+        let out2 = t6_sh("TEMPO_FAKE_MODEL_OUTPUT='{\"label\":\"custom\",\"confidence\":7}' /tmp/tempo-bin run /tmp/m6rt/model_pkg 2>&1; echo RC=$?".clone(), base.clone())
+        assert out2.contains("model: custom:7")
+        // Failure test: invalid model output never reaches the program.
+        let out3 = t6_sh("TEMPO_FAKE_MODEL_OUTPUT='{\"label\":\"x\"}' /tmp/tempo-bin run /tmp/m6rt/model_pkg 2>&1; echo RC=$?".clone(), base.clone())
+        assert out3.contains("model error: InvalidOutput")
+        assert out3.contains("missing required field 'confidence'")
+        assert out3.contains("RC=0")
+        let out4 = t6_sh("TEMPO_FAKE_MODEL_OUTPUT='{oops' /tmp/tempo-bin run /tmp/m6rt/model_pkg 2>&1; echo RC=$?".clone(), base.clone())
+        assert out4.contains("model error: InvalidOutput")
+        assert out4.contains("invalid JSON")
+        // Remote provider is off by default: denied without secret.
+        t6_pkg("/tmp/m6rt/remote_pkg".clone(), "m6remote".clone(), ["model.use".clone()], t6_remote_src())
+        let r1 = t6_sh("/tmp/tempo-bin run /tmp/m6rt/remote_pkg 2>&1; echo RC=$?".clone(), env.clone())
+        assert r1.contains("remote error: Denied")
+        let r2 = t6_sh("TEMPO_MODEL_SECRET=test-secret TEMPO_FAKE_MODEL_OUTPUT='{\"label\":\"remote-ok\",\"confidence\":3}' /tmp/tempo-bin run /tmp/m6rt/remote_pkg 2>&1; echo RC=$?".clone(), base.clone())
+        assert r2.contains("remote: remote-ok:3")
+        let r3 = t6_sh("TEMPO_MODEL_SECRET=test-secret TEMPO_FAKE_MODEL_OUTPUT='not-json' /tmp/tempo-bin run /tmp/m6rt/remote_pkg 2>&1; echo RC=$?".clone(), base.clone())
+        assert r3.contains("remote error: InvalidOutput")
+    }
+}
+
+priv fn t6_verify_retry_src() -> str {
+    r#"record Classification { label: text, confidence: int }
+
+tool ping(x: int) -> int
+    version 1.0.0
+    purpose "Ping tool."
+{
+    x
+}
+
+fn flaky() -> Outcome<text, Failure> {
+    let n = ctx_get("tries") ?? "0"
+    if n == "0" {
+        ctx_set("tries", "1")
+        err(Unavailable("try again"))
+    } else {
+        ok("done")
+    }
+}
+
+let r = retry(attempts: 3, backoff: "exponential", base: 1ms) {
+    let x = flaky()?
+    x
+}
+when r {
+    ok(t) => print("retry: ${t}"),
+    err(e) => print("retry error: ${e.kind}"),
+    _ => print("retry other"),
+}
+let tries = ctx_get("tries") ?? "0"
+print("tries: ${tries}")
+let d1 = retry_delay(1, "fixed", 10ms)
+let d2 = retry_delay(2, "exponential", 10ms)
+let d3 = retry_delay(1, "none", 10ms)
+print("delays: ${d1} ${d2} ${d3}")
+let r1 = is_retryable(Unavailable("x"))
+let r2 = is_retryable(InvalidInput("x"))
+print("retryable: ${r1} ${r2}")
+
+let report = verified {
+    verify 1 + 1 == 2 else raise Unverified("math")
+    verify ping(1) is ok(_) else raise Unverified("ping")
+}
+print("verified: ${report.report.verified}")
+print("checks: ${report.report.checks}")
+"#
+}
+
+test "m6 real: verified report names checks and retry policy helpers work from a program" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = t6_base()
+        let _rm = t6_sh("rm -rf /tmp/m6rt/vr_pkg /tmp/m6rt/vr_state /tmp/m6rt/vr_mem && mkdir -p /tmp/m6rt/vr_pkg".clone(), base.clone())
+        t6_pkg("/tmp/m6rt/vr_pkg".clone(), "m6vr".clone(), Vec.new(), t6_verify_retry_src())
+        let env = t6_env("/tmp/m6rt/vr_reg".clone(), "/tmp/m6rt/vr_state".clone(), "/tmp/m6rt/vr_mem".clone())
+        let out = t6_sh("/tmp/tempo-bin run /tmp/m6rt/vr_pkg 2>&1; echo RC=$?".clone(), env.clone())
+        assert out.contains("retry: done")
+        assert out.contains("tries: 1")
+        assert out.contains("delays: 10ms 20ms 0ns")
+        assert out.contains("retryable: true false")
+        assert out.contains("verified: true")
+        assert out.contains("verify@L")
+        assert out.contains("tool:ping")
+        assert out.contains("passed: true")
+        assert out.contains("RC=0")
+    }
+}
+
+test "m6 real bench: gate evaluation overhead and model wrapper overhead" {
+    provide { std.sys.Host, HostOps.Real, std.tasks.PoolTasks } {
+        let base = t6_base()
+        let out = t6_sh("/tmp/tempo-bin m6-bench 2>&1; echo RC=$?".clone(), base)
+        assert out.contains("m6 bench (Linux native)")
+        assert out.contains("gate_eval_ns=")
+        assert out.contains("model_validate_ns=")
+        assert out.contains("model_outcome_ns=")
+        assert out.contains("model_provider_ns=")
+        assert out.contains("model_wrapper_overhead_ns=")
+        assert out.contains("model_call_total_ns=")
+        assert out.contains("RC=0")
+    }
+}

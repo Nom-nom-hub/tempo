@@ -1,0 +1,98 @@
+# Tempo M6 example: gated tool evolution, rollback by canary, verified
+# reports, retry, and an agent that calls a checked tool and model.ask.
+#
+# Setup and run (native build with TEMPO_REGISTRY_DIR set to a scratch dir):
+#   export TEMPO_REGISTRY_DIR=/tmp/m6-demo-reg
+#   tempo run examples/m6
+#   tempo tool register examples/m6
+#   tempo tool revise classify --dry-run examples/m6
+#   tempo tool revise classify --candidate classify_bad examples/m6
+#       (rejected: tests/verified/bench fail, active stays 1.0.0)
+#   tempo tool revise classify --candidate classify_good examples/m6
+#       (rejected: review_approved is false, registers 2.0.0-rc.2)
+#   tempo tool approve classify 2.0.0-rc.2 reviewer-1 "reviewed"
+#   tempo tool revise classify --candidate classify_good examples/m6
+#       (promoted: audit line written, rollback armed)
+#   tempo tool call classify '{"text":"hello"}'
+#   tempo tool canary classify fail
+#   tempo tool call classify '{"text":"hello"}'
+#
+# The trusted tool stays active until every gate passes, and a canary failure
+# rolls the promoted version back to the trusted version. An approval binds to
+# name + version + fingerprint, so the first good revise run registers the
+# candidate before `tool approve` can bind it.
+
+record Classification {
+    label: text,
+    confidence: int,
+}
+
+tool classify(text: text) -> text
+    version 1.0.0
+    purpose "Trusted classifier."
+    ensures result != ""
+{
+    "trusted"
+}
+
+agent triager
+    purpose "Classify with the checked tool and the local model."
+    model "local:fake"
+{
+    task label(text: text) -> text {
+        let base = classify(text) ?? "unavailable"
+        let answer = model.ask("Classify: ${base}", output: Classification) ?? Classification { label: "unavailable", confidence: 1 }
+        verify answer.confidence >= 1 else raise Unverified("bad model confidence")
+        "${base}/${answer.label}/${answer.confidence}"
+    }
+}
+
+# A helper shows the retry policy block from ordinary Tempo code.
+fn flaky_call(attempts: int) -> Outcome<text, Failure> {
+    retry(attempts: attempts, backoff: "exponential", base: 1ms) {
+        let answer = model.ask("Classify hello", output: Classification)?
+        "ok:${answer.label}"
+    }
+}
+
+revise classify {
+    candidate classify_good from "candidates/classify_good.tempo" as 2.0.0-rc.2
+    gate tests("classify_cases").all_pass
+    gate verified("classify_cases").all_pass
+    gate permissions(classify_good) within permissions(classify)
+    gate bench("classify_bench").p95 <= current.bench("classify_bench").p95 * 100.0
+    gate review_approved
+    promote 2.0.0-rc.2 when all_gates_pass and review_approved
+    else keep current
+    rollback to 1.0.0 when canary("classify_prod").error_rate > 0.01
+}
+
+revise classify {
+    candidate classify_bad from "candidates/classify_bad.tempo" as 2.0.0-rc.3
+    gate tests("classify_cases").all_pass
+    gate verified("classify_cases").all_pass
+    gate permissions(classify_bad) within permissions(classify)
+    gate bench("classify_bench").p95 <= current.bench("classify_bench").p95 * 100.0
+    gate review_approved
+    promote 2.0.0-rc.3 when all_gates_pass and review_approved
+    else keep current
+    rollback to 1.0.0 when canary("classify_prod").error_rate > 0.01
+}
+
+let triage = triager.start(name: "triager-1", steps: 100)
+let result = triage.label("hello")
+when result.outcome {
+    ok(text) => print("agent: ${text}"),
+    err(reason) => print("agent error: ${reason}"),
+    _ => print("agent: other"),
+}
+when flaky_call(2) {
+    ok(text) => print("retry: ${text}"),
+    err(reason) => print("retry error: ${reason}"),
+}
+let report = verified {
+    verify 1 + 1 == 2 else raise Unverified("math")
+    verify "tempo".len() == 5 else raise Unverified("len")
+}
+print("verified: ${report.report.verified}")
+print("checks: ${report.report.checks}")

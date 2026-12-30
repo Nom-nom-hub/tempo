@@ -69,7 +69,7 @@ test "parser: accepts memory declarations, rejects later declarations and bad sy
     codes = "${codes}${ec_code("print(\"abc)\n")},"
     codes = "${codes}${ec_code("fn f( {\n")},"
     codes = "${codes}${ec_code("let x = \n")}"
-    let expected = "ok,ok,ok,E_UNSUPPORTED,E_UNSUPPORTED,E_LEX,E_LEX,E_PARSE,E_PARSE"
+    let expected = "ok,ok,ok,E_REVISE,E_UNSUPPORTED,E_LEX,E_LEX,E_PARSE,E_PARSE"
     match parse("memory m\n    kind kv of int keyed by text\n") {
         .Ok(prog) => assert prog.mems.len() == 1u64,
         .Err(_) => assert false,
@@ -588,7 +588,7 @@ print(x.report.failed_step)
 "#;
         let (r, elapsed) = timed(src)
         assert r.error == ""
-        let expected = "7\ntrue\ntrue\nnone\ntrue\ntrue\n[]\n[]\n[]\nerr(Unverified(nope))\nfalse\nfalse\nsome(verify)\nerr(ToolError(kaput))\nfalse\ntrue\nnone\n"
+        let expected = "7\ntrue\ntrue\nnone\ntrue\ntrue\n[]\n[Check { name: verify@L4:C9, passed: true, span: 0 }]\n[]\nerr(Unverified(nope))\nfalse\nfalse\nsome(verify)\nerr(ToolError(kaput))\nfalse\ntrue\nnone\n"
         assert concat_lines(r.output) == expected
         assert elapsed >= 5_000_000u64
         assert elapsed < 100_000_000u64

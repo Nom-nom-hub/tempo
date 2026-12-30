@@ -4,10 +4,12 @@ A scripting language engineered for AI agents: native primitives for parallel
 work, tools, agent coordination, persistent memory, verified results, and
 capability-scoped system access. Implemented in [Blood](https://github.com/anomalyco/blood).
 
-Status: **M5 workflows, agents, and durable memory** on top of **M4 tool system and on-disk registry**, **M3 runtime engine, scheduler, capabilities, workers (model), memory (model), and reports**, **M2 types, modules, packages, and tools as declarations**, and **M1 grammar/checker/evaluator**. The Blood package in `src/` contains the grammar, checker, evaluator,
+Status: **M6 tool evolution, verification polish, and optional models** on top of **M5 workflows, agents, and durable memory**, **M4 tool system and on-disk registry**, **M3 runtime engine, scheduler, capabilities, workers (model), memory (model), and reports**, **M2 types, modules, packages, and tools as declarations**, and **M1 grammar/checker/evaluator**. The Blood package in `src/` contains the grammar, checker, evaluator,
 modules, packages, tools registry and pipeline, workflow journal, agents,
 durable memory (table/session, migrations, optimistic concurrency), MCP
-server, and the `tempo` CLI. M0 research, specs, the proof slice, and the
+server, gated tool revision (`revise` with tests/bench/verified/permissions/
+review/canary gates, audit log, rollback), the `model.ask` adapter, `verified`
+check reports, retry helpers, and the `tempo` CLI. M0 research, specs, the proof slice, and the
 original syntax samples are still in `docs/` and `proof/`.
 
 ## Layout
@@ -15,7 +17,7 @@ original syntax samples are still in `docs/` and `proof/`.
 | Path | What it is |
 | --- | --- |
 | `src/` | Blood package `tempo`: lexer, parser, checker, evaluator, modules, packages, tools, CLI, tests |
-| `examples/` | Five runnable M1 programs (`tool`, `parallel`, `agent`, `memory`, `verify`), `package/` (M2), `toolpkg/` and `tooluser/` (M4), `m5/` (M5 workflow + agents + durable memory) |
+| `examples/` | Five runnable M1 programs (`tool`, `parallel`, `agent`, `memory`, `verify`), `package/` (M2), `toolpkg/` and `tooluser/` (M4), `m5/` (M5 workflow + agents + durable memory), `m6/` (M6 revise + rollback + model.ask) |
 | `tests/` | Fixtures for checker accept/reject cases, packages, and tool schema snapshots |
 | `docs/` | 13 spec documents (grammar, semantics, types, parallel, tools, agents, memory, security, runtime, platform, roadmap) |
 | `docs/samples/` | The five original stage 1 syntax samples, unchanged (target design for M2+) |
@@ -29,8 +31,8 @@ Requires Blood 0.0.26 or newer (`blood --version`).
 ```sh
 cd src
 blood check                  # type, ownership, effect, and service checks
-blood test --engine vm       # 155 executed, 155 passed, 19 native-only refused
-blood test --engine native   # with Clang 16+: 117 executed, 117 passed, 57 VM-fiber refused
+blood test --engine vm       # 191 picked, 166 executed, 166 passed, 25 native-only refused
+blood test --engine native   # with Clang 16+: 191 picked, 134 executed, 134 passed, 57 VM-fiber refused
 ```
 
 The VM test run needs no Clang. It covers the lexer, parser errors, checker
@@ -39,10 +41,12 @@ accept/reject cases, evaluator semantics, tool contracts, `verified` reports,
 package linking, manifest and lock integrity, tool JSON Schema snapshots,
 the declared-state registry and pipeline, tool tests with stub capabilities,
 the test runner, CLI pure functions, packages, M4 tools/MCP builders, M5
-workflow/agent/mailbox/memory unit tests, and all five M1 examples (checked,
-run, and compared with their documented output). The native run adds real
-files, locks, workers, workflow kill/resume, durable memory migrations and
-concurrency, inspect commands, and live MCP streaming.
+workflow/agent/mailbox/memory unit tests, M6 revise-gate/model/retry unit
+tests, and all five M1 examples (checked, run, and compared with their
+documented output). The native run adds real files, locks, workers, workflow
+kill/resume, durable memory migrations and concurrency, inspect commands, live
+MCP streaming, M6 revise/approve/canary/rollback with audit, and candidate
+memory isolation.
 
 ### Run the CLI
 
@@ -70,11 +74,15 @@ CLI verbs:
 | `tempo test <file|dir>` | Run `test` blocks in a file, a directory of `*.tempo` files, or a package |
 | `tempo tool schema <file|dir> <tool>` | Print the JSON Schema for a tool declaration |
 | `tempo tool register|list|show|activate|call|test|bench|schema` | M4 registry, pipeline, test, benchmark, and schema commands |
+| `tempo tool revise <name> [--dry-run] [--candidate <label>] [path]` | M6: run revise gates (promote/reject/audit/rollback arming) or print what would run with `--dry-run` |
+| `tempo tool approve <name> <version> <reviewer> [reason]` | M6: record a review approval bound to name, version, and fingerprint |
+| `tempo tool canary <name> <ok|fail|unverified|latency:ms>` | M6: record a canary signal and roll back if the armed condition triggers |
 | `tempo serve --mcp` | MCP JSON-RPC 2.0 server on stdin/stdout, answering per line (live streaming since M5) |
 | `tempo workflow list` / `tempo workflow show <name>` | Inspect workflow journal runs and committed steps |
 | `tempo memory list` / `tempo memory show <namespace>` | Inspect real durable memory namespaces, entries, and versions |
 | `tempo agent list` / `tempo agent show <name>` | Inspect agent instances, state, budgets, and mailbox depth |
 | `tempo m5-bench` | Run the M5 benchmarks (native build) |
+| `tempo m6-bench` | Run the M6 benchmarks: gate evaluation and model wrapper overhead (native build) |
 | `tempo pkg add <name> <source> [version]` | Add a dependency to `tempo.pkg` and refresh `tempo.lock` for path dependencies |
 | `tempo pkg fetch` | Check package dependencies and verify `tempo.lock` |
 | `tempo pkg lock` | Write `tempo.lock` for the package in the current directory |
@@ -90,7 +98,7 @@ check error. Diagnostics are plain text:
 `path:line:col: error[CODE]: message`.
 
 Native build and tests were run on Linux x86_64 (Blood 0.0.26, Clang 16+)
-for M3–M5. Windows and macOS native builds were not tested here.
+for M3–M6. Windows and macOS native builds were not tested here.
 
 ### M2 package quickstart
 
@@ -129,6 +137,7 @@ Each file states its exact output in its header; `blood test --engine vm` in
 | `examples/verify.tempo` | `verified` block, `.report.verified`/`.failed_step`, refused tool call | `merged: true`, `verified: true`, `refused: err(PreconditionFailed)`, `refused verified: false` |
 | `examples/package/` | M2 package: multi-file modules, path dependency, lock, declared tool with JSON Schema, grants, tool tests with stub capabilities | `42 USD`, `true`, `2 passed, 0 failed, 2 total` |
 | `examples/m5/` | M5 coordinator workflow: two agent instances in parallel, mailbox message, table + session memory writes, budget stop, stale write, policy denial | `gather`/`first_ok` lines, session memory confirmations, budget `Limit` error, `Conflict(stale write: ...)`, `result: ok(coordinator finished m5)` |
+| `examples/m6/` | M6 gated tool evolution: trusted `classify` plus good/bad candidates, revise gates, review approval, canary rollback, agent calling the checked tool and `model.ask`, retry helper, verified report | `agent: trusted/ok/1`, `retry: ok:ok`, `verified: true`, `checks:` with named `verify@...` entries; CLI demo promotes `2.0.0-rc.2` then rolls back to `1.0.0` |
 
 `examples/agent.tempo`, `examples/memory.tempo`, and `examples/verify.tempo`
 are written in M1 form: agent declarations, memory declarations, and `revise`
@@ -284,6 +293,17 @@ persistent worker call 8,122,681 (~8.1 ms), fresh worker call 14,937,164
 See `docs/13-roadmap.md` M4 status. Not tested: Windows/macOS native builds,
 interactive MCP, non-GitHub dependency hosts.
 
+## What M6 adds
+
+- **Gated tool evolution (`revise`).** `revise <tool> { candidate ... from "..." as <version>; gate ...; promote ... when ...; else keep current; rollback to ... when canary("...").metric op n }` is parsed, checked (`E_REVISE`), and run by `tempo tool revise <name> [--dry-run] [--candidate <label>] [path]`. Gates for `tests`, `bench`, `verified`, `permissions(...) within permissions(...)`, `review_approved`, and `canary` evaluate on real evidence: `tests`/`verified` run the candidate's named suite in a child `tempo m6-suite` process, `bench` measures the candidate sandboxed worker against the trusted worker pipeline (warmup + 5 wall-time samples), `permissions` compares declared `uses`, `review_approved` reads an approval bound to name, version, and fingerprint written by `tempo tool approve <name> <version> <reviewer> [reason]`, and `canary` reads signals recorded by `tempo tool canary <name> ok|fail|unverified|latency:<ms>`. `--dry-run` prints candidate, gates, promote/rollback lines and writes nothing.
+- **Candidate isolation.** Candidate suites run with `TEMPO_MEMORY_DIR`, `TEMPO_STATE_DIR`, and `TEMPO_M4_FS_ROOT` set to `<registry>/candidates/<tool>/<version>/{mem,state,fs}`, `TEMPO_WORKFLOW_RUN=candidate`, and empty grants; candidate bench/execution uses separate worker directories under `/tmp/tempo-m6-cand-workers/`. A candidate cannot read production memory (native test writes a production value and proves the candidate suite sees `isolated`, with the value absent from the candidate sandbox and still in production memory).
+- **Promotion, rejection, rollback, audit.** A failed gate writes a `rejected` audit JSON line with the gate results, bench numbers, schema diff, and reason, leaves the trusted active version unchanged, and exits 1. A candidate that passes every gate and the `promote ... when` expression is activated and writes a `promoted` audit line; rollback is armed in `<registry>/revise-state.txt`. A canary signal that makes the rollback condition true switches the active version back to the trusted version, writes `rolled_back` (so the log shows both moves), and clears the armed line.
+- **Verification polish.** `verified` reports now fill `checks`: each `verify` appears as `verify@L<line>:C<col>`, each tool call as `tool:<name>`, with `passed` true/false; on failure the first check at the failed line is marked false. `retry(attempts:, backoff:, base:, on:) { ... }` retries failed `Outcome`/thrown failures as an `Outcome`; helpers `retry_delay(attempt, backoff, base) -> duration` and `is_retryable(x) -> bool` are callable from Tempo programs.
+- **Model adapter.** `model.ask(prompt, output: TypeName [, provider: "local" | "remote:..."])` uses the local provider by default; the fake local provider (deterministic answer derived from the output type, or `TEMPO_FAKE_MODEL_OUTPUT`) is the only provider tested here (no real local model endpoint was reachable). The answer is parsed and validated against the output record/enum/schema before the program receives it; invalid JSON, missing/unknown fields, or wrong types return `Err(InvalidOutput(...))` and never reach the program. Remote providers need `model.use` in `uses`/package grants (checked as `E_MODEL`) and a non-empty `TEMPO_MODEL_SECRET`; without them the call returns `Err(Denied)`, and remote transport is not implemented (with the secret, a `TEMPO_FAKE_MODEL_OUTPUT` answer is validated, otherwise `Err(Unavailable(... no endpoint configured))`). Agent `model "local:fake"` / `"remote:..."` declarations are checked; remote agents without `uses model.use` fail `E_MODEL`.
+- **Example and tests.** `examples/m6/` has a trusted `classify` v1.0.0 tool, good and bad candidates under `candidates/` (excluded from the package source walk), two `revise` blocks, a `retry` helper, a `verified` report, and an agent task that calls the checked tool and `model.ask` (`agent: trusted/ok/1`). `src/m6_tests.blood` has 11 VM/native unit tests and `src/m6_real_tests.blood` has 6 native tests. New diagnostic codes: `E_REVISE`, `E_MODEL`, each with failure tests. Full runs: VM 191 picked, 166 executed, 166 passed, 0 failed, 25 refused; native 191 picked, 134 executed, 134 passed, 0 failed, 57 refused; `-k "m6 unit"` 11/11; `-k "m6 real"` 6/6.
+- **Benchmarks** (`tempo m6-bench`, code commit `ed322558c7f64ed0d25f0d415fb500ba9a4eed6f`, Linux x86_64, AMD Ryzen 7 3800X, 2 vCPUs, 3.8 GiB RAM, Blood 0.0.26, Clang 22.1.8, three runs): gate expression evaluation 0.86–1.23 µs/gate; model wrapper overhead (JSON/schema validation + `Outcome` construction, excluding fake provider answer synthesis) 6.47–7.19 µs/call (validate 3.24–3.66 µs + outcome 3.11–3.53 µs); fake provider answer synthesis 2.22–2.44 µs; total 8.72–9.50 µs. Method and table are in `docs/13-roadmap.md` M6 status.
+- **Limits.** No Windows/macOS native test here; registry-backed `revise`/`approve`/`canary` run on the native build (VM tests cover pure gate/model/retry logic and the example runs on the VM engine). Only the fake local provider is exercised; no real local model was reachable at `127.0.0.1:11434` and no remote transport exists. Multiple `revise` blocks are supported, and one candidate per run is selected with `--candidate` (default: first); the package source walk skips `candidates/`. Details: `docs/07-tools.md` §7.10, `docs/08-agents.md` §8.9, `docs/11-runtime.md` M6 notes.
+
 ## What M5 adds
 
 - **Workflow journal and resume.** `step <name> { ... }` in a `workflow`
@@ -358,7 +378,7 @@ declarations (memory/agent references fail with `E_REF`); row checking of
 isolation (M4); bytecode VM and scheduler (M3); native binary build here (no
 Clang); `tempo new`, `--json`, `--report`, `--seed`, `tempo doctor`.
 
-M1 report fields `trace`, `checks`, and `capabilities_used` are empty lists;
+M1 report `trace` and `capabilities_used` remain empty lists; since M6 `checks` lists named `verify@L<line>:C<col>` and `tool:<name>` entries with `passed`;
 `all` waits for every arm before raising the first declared failure (no
 fail-fast cancellation); tools run inline; `text.len()` counts bytes.
 `uint` and `bytes` are still carried as `int` and `text`. The full list of
@@ -405,8 +425,8 @@ engine. See `proof/README.md` for what it covers.
 - **M3 (done):** native runtime: parallel scheduler, budgets, cancellation, isolation.
 - **M4 (done):** tools, registry, tool pipeline, MCP endpoint.
 - **M5 (done):** workflows with journal/resume, agents, durable memory (session, table migrations, optimistic concurrency), inspect commands, live MCP.
-- **M6 (next):** tool evolution (`revise`), verification polish, optional models.
-- **M7:** security hardening and cross-platform 0.1 release. **M8:** evolution and benchmarks.
+- **M6 (done):** tool evolution (`revise` with gates, isolation, audit, rollback), verification polish (`verified` checks, retry helpers), optional model adapter.
+- **M7 (next):** security hardening and cross-platform 0.1 release. **M8:** evolution and benchmarks.
 
 Each milestone ends in a working language you can run; details and exit
 criteria are in `docs/13-roadmap.md`.

@@ -1,0 +1,19 @@
+record Classification {
+    label: text,
+    confidence: int,
+}
+
+tool classify(text: text) -> text
+    version 2.0.0-rc.3
+    purpose "Candidate classifier with a broken contract."
+    ensures result == "never"
+{
+    "bad"
+}
+
+test "classify_cases" {
+    let r = classify("hello")
+    verify r is ok(_) else raise Unverified("call failed")
+    let got = r?
+    verify got == "candidate" else raise Unverified("wrong label")
+}

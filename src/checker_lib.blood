@@ -45,6 +45,17 @@ pub fn check_builtin(name: str, args: Vec<ArgTy>, line: u64, col: u64) -> Option
         need_count(name.clone(), args.clone(), 1u64, line, col)?
         return .Some(Ty.Unit)
     }
+    if name == "retry_delay" {
+        need_count(name.clone(), args.clone(), 3u64, line, col)?
+        arg_expect(args[0u64].clone(), Ty.Int, "retry_delay")?;
+        arg_expect(args[1u64].clone(), Ty.Text, "retry_delay")?;
+        arg_expect(args[2u64].clone(), Ty.Dur, "retry_delay")?;
+        return .Some(Ty.Dur)
+    }
+    if name == "is_retryable" {
+        need_count(name.clone(), args.clone(), 1u64, line, col)?;
+        return .Some(Ty.Bool)
+    }
     if name == "sleep" {
         need_count(name.clone(), args.clone(), 1u64, line, col)?
         arg_expect(args[0u64].clone(), Ty.Dur, "sleep")?

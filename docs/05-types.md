@@ -282,3 +282,24 @@ anonymous records are structural.
   `forget`; `put_if_version` returns an `Outcome`, not a `bool`. Access
   policies are checked on every call with caller identity `main`.
 - `E_AGENT`, `E_WORKFLOW`, and `E_MIGRATE` are the new diagnostic codes.
+
+## 5.13 M6 implementation notes
+
+- `model.ask(...)` type-checks to `any`; static checks (`E_MODEL`) require
+  `output: <TypeName>` (or `schema:`) naming a declared record, enum, alias,
+  or primitive, a text-literal `provider:` when given, and `uses model.use`
+  for any `remote...` provider (also required on `agent ... model
+  "remote:..."` declarations). The runtime validates the answer against the
+  declared output type before returning it; a mismatched answer is
+  `Err(InvalidOutput)` at runtime, not a type error at check time.
+- `retry(attempts:, backoff:, base:, on:) { ... }` is typed `any` because the
+  block's value type is not tracked through the policy; callers usually
+  unwrap it with `when ok/err` or `??`. `retry_delay(attempt: int, backoff:
+  text, base: duration) -> duration` and `is_retryable(x) -> bool` are
+  statically typed built-ins.
+- `E_REVISE` covers static errors in `revise` blocks (unknown tool, no
+  candidate, duplicate labels, no gates, unsupported gate expression,
+  unsupported promote condition, missing `else keep current`, missing or
+  malformed rollback). `E_MODEL` covers invalid `model.ask` calls and remote
+  model declarations without `model.use`. `verified` check entries are
+  runtime values typed through the existing `Report.checks` list.

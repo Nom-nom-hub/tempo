@@ -118,7 +118,7 @@ test "cli: cmd_check diagnostics and exit codes" {
     assert agent_ok.code == 0u8
     let unsupported = cmd_check("a.tempo", "revise f {\n}\n")
     assert unsupported.code == 2u8
-    assert unsupported.err.contains("error[E_UNSUPPORTED]")
+    assert unsupported.err.contains("error[E_REVISE]")
 }
 
 test "cli: cmd_run output, runtime failure, and exit codes" {

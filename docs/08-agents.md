@@ -238,5 +238,35 @@ differ.
   under `Fs.with_lock` on `.state.lock`; inspect with `tempo agent list`,
   `tempo agent show <name>`, `tempo workflow list`, `tempo workflow show
   <name>`.
-- **Model providers** remain future work (M6); none are required for core
-  runtime or tests.
+- **Model calls (M6).** `model "local:fake"` and `model "remote:..."` are
+  accepted on agent declarations; a remote agent without `uses model.use`
+  fails `E_MODEL`. Inside a `task` or `fn`, `model.ask(prompt, output:
+  <Type> [, provider: "local" | "remote:..."])` returns an `Outcome`: the
+  local default is a deterministic fake provider, the answer is validated
+  against the declared output type before the program sees it, invalid
+  output returns `Err(InvalidOutput)`, and remote providers additionally
+  need `uses model.use` plus a non-empty `TEMPO_MODEL_SECRET` (otherwise
+  `Err(Denied)`); remote transport is not implemented. An agent task can
+  call a checked tool and `model.ask` in the same body (see `examples/m6/`;
+  on the native run the tool call goes through the worker path and the model
+  answer through schema validation). Only the fake local provider is
+  tested; no real local model endpoint was reachable here.
+
+### M6 model adapter notes (2026-12-30)
+
+- `src/m6_check.blood` checks `model.ask` arguments: `output:`/`schema:`
+  must name a declared type, `provider:` must be a text literal, and remote
+  providers require `model.use` in `ctx.cur_uses`; `m6_check_revises` rejects
+  remote agent `model` clauses without `uses model.use`.
+- `src/m6_eval.blood` implements the call: the default local provider
+  synthesizes a valid answer for the output type (or uses
+  `TEMPO_FAKE_MODEL_OUTPUT`), parses it as JSON, and validates it with the
+  M4 schema converter before returning `Ok(value)`. Invalid JSON or schema
+  mismatch returns `Err(InvalidOutput(...))`; the raw answer is never
+  returned to the program. Remote providers check runtime grants and
+  `TEMPO_MODEL_SECRET`; with the secret they validate
+  `TEMPO_FAKE_MODEL_OUTPUT` or return `Err(Unavailable(... no endpoint
+  configured))`.
+- `verified` reports inside tasks/functions now name each check and tool
+  call (see `docs/04-semantics.md` §4.16); `retry` blocks and
+  `retry_delay`/`is_retryable` are usable in task and helper bodies.

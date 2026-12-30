@@ -1,0 +1,1211 @@
+namespace tempo
+
+// ---------------------------------------------------------------------------
+// M6 real layer: revise gates with real evidence, approvals, canary rollback,
+// candidate sandbox workers, dry-run, model test runner, benchmarks, audit.
+// ---------------------------------------------------------------------------
+
+fn m6_rd(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path.clone()) ?? "".clone()
+}
+
+fn m6_wr(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try { std.sys.write_text(path.clone(), text.clone())? }
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn m6_mkdirs(dir: str) needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir.clone())? }
+    let _ = r
+}
+
+fn m6_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(path)? }
+    match r {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+fn m6_append(path: str, line: str) needs { std.sys.Fs } {
+    let cur = m6_rd(path.clone())
+    let _ = m6_wr(path.clone(), "${cur}${line}")
+}
+
+fn m6_join(xs: Vec<str>, sep: str) -> str {
+    let s = ""
+    let i = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            s = "${s}${sep}"
+        }
+        s = "${s}${xs[i]}"
+        i = i + 1u64
+    }
+    s
+}
+
+fn m6_plain_name(name: str) -> str {
+    let sep = std.text.find(name.clone(), "__".clone()) ?? 999999u64
+    if sep < name.len() {
+        return name[sep + 2u64..name.len()].clone()
+    }
+    name.clone()
+}
+
+pub fn m6_reg_dir() -> str needs { std.sys.Host } {
+    m4_registry_path(m4_env("TEMPO_REGISTRY_DIR".clone()), m4_env("HOME".clone()))
+}
+
+fn m6_actor() -> str needs { std.sys.Host } {
+    let a = m4_env("TEMPO_ACTOR".clone())
+    if a != "" {
+        return a
+    }
+    "owner".clone()
+}
+
+fn m6_safe(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let c = s[i..i + 1u64]
+        if c == "/" || c == "|" || c == " " {
+            out = "${out}_"
+        } else {
+            out = "${out}${c}"
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn m6_dirname(path: str) -> str {
+    let i = path.len()
+    let found = false
+    let at = 0u64
+    while i > 0u64 && !found {
+        i = i - 1u64
+        if path.byte(i) == 47u8 {
+            found = true
+            at = i
+        }
+    }
+    if found {
+        if at == 0u64 {
+            return "/".clone()
+        }
+        return path[0u64..at].clone()
+    }
+    ".".clone()
+}
+
+fn m6_resolve(base: str, rel: str) -> str {
+    if rel.starts_with("/") {
+        return rel.clone()
+    }
+    join_path(base.clone(), rel.clone())
+}
+
+fn m6_base_of(source: str) -> str {
+    if source == "" || source == "." {
+        return ".".clone()
+    }
+    if source.ends_with(".tempo") {
+        return m6_dirname(source)
+    }
+    if source.ends_with("/") {
+        return source[0u64..source.len() - 1u64].clone()
+    }
+    source.clone()
+}
+
+fn m6_reg_active_rec(reg: M4Registry, name: str) -> Option<ToolRec> {
+    match m4_reg_active_version(reg.clone(), name.clone()) {
+        .Some(v) => m4_reg_find_version(reg, name, v),
+        .None => .None,
+    }
+}
+
+fn m6_reg_find_any(reg: M4Registry, name: str, version: str) -> Option<ToolRec> {
+    m4_reg_find_version(reg, name, version)
+}
+
+fn m6_make_rec(program: Program, d: FnDecl, state: str, source_path: str) -> Result<ToolRec, Raised> {
+    let pair_r: Result<(str, str), Raised> = try reg_decl_schemas(program.clone(), d.clone())
+    let pair = match pair_r {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    let fp_r: Result<str, Raised> = try reg_decl_fingerprint(program.clone(), d.clone())
+    let fp = match fp_r {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    let plain = m6_plain_name(d.name.clone())
+    let tests = reg_tool_tests(program.clone(), d.name.clone())
+    .Ok(ToolRec { name: plain, version: d.version.clone(), purpose: d.purpose.clone(), uses: d.uses.clone(), raises: tool_raises_label(d.clone()), input_schema: pair.0, output_schema: pair.1, fingerprint: fp, tests: tests, state: state.clone(), source_path: source_path.clone(), func_name: d.name.clone() })
+}
+
+fn m6_find_revises(program: Program, name: str) -> Vec<ReviseDecl> {
+    let out: Vec<ReviseDecl> = Vec.new()
+    let i = 0u64
+    while i < program.revises.len() {
+        if program.revises[i].tool == name {
+            out.push(program.revises[i].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn m6_pick_candidate(rd: ReviseDecl, sel: str) -> Option<ReviseCandidate> {
+    if rd.candidates.len() == 0u64 {
+        return .None
+    }
+    if sel == "" {
+        return .Some(rd.candidates[0u64].clone())
+    }
+    let i = 0u64
+    while i < rd.candidates.len() {
+        let c = rd.candidates[i].clone()
+        if c.label == sel || c.version == sel {
+            return .Some(c)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn m6_revise_matches_cand(rd: ReviseDecl, sel: str) -> bool {
+    if sel == "" {
+        return true
+    }
+    let i = 0u64
+    while i < rd.candidates.len() {
+        let c = rd.candidates[i].clone()
+        if c.label == sel || c.version == sel {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn m6_first_suite(gates: Vec<ReviseGate>) -> str {
+    let i = 0u64
+    while i < gates.len() {
+        let e = gates[i].clone().expr
+        match m6_gate_call_name(e) {
+            .Some(s) => {
+                if s != "" {
+                    return s
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    "*".clone()
+}
+
+pub fn m6_gate_call_name(e: Expr) -> Option<str> {
+    match e {
+        .Call { callee, args, .. } => {
+            let is_g = match callee.clone() {
+                .Ident { name, .. } => name == "tests" || name == "verified" || name == "bench",
+                _ => false,
+            }
+            if is_g && args.len() == 1u64 {
+                match args[0u64].value.clone() {
+                    .TextLit { value, .. } => return .Some(value),
+                    _ => {},
+                }
+            }
+            .None
+        },
+        .Binary { left, right, .. } => {
+            match m6_gate_call_name(left) {
+                .Some(s) => return .Some(s),
+                .None => {},
+            }
+            m6_gate_call_name(right)
+        },
+        .Field { base, .. } => m6_gate_call_name(base),
+        .Unary { expr, .. } => m6_gate_call_name(expr),
+        _ => .None,
+    }
+}
+
+fn m6_count_contracts(d: FnDecl) -> u64 {
+    d.reqs.len() + d.ens.len()
+}
+
+// ---------------------------------------------------------------------------
+// Candidate suite runner (hidden CLI: tempo m6-suite <path> <suite>)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_m6_suite(path: str, suite: str) -> CliOut needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.tasks.Tasks, HostOps } {
+    let program = match m4_program_for(path.clone()) {
+        .Ok(p) => p,
+        .Err(co) => return co,
+    }
+    let mut_d: Option<FnDecl> = .None
+    let fi = 0u64
+    while fi < program.fns.len() {
+        if program.fns[fi].kind == "tool" && mut_d.is_none() {
+            mut_d = .Some(program.fns[fi].clone())
+        }
+        fi = fi + 1u64
+    }
+    let tool_d = match mut_d {
+        .Some(d) => d,
+        .None => return CliOut { code: 2u8, out: "", err: "tempo m6-suite: no tool declaration in '${path}'\n" },
+    }
+    let grants = tool_d.uses.clone()
+    let env_vars = std.sys.Env.vars()
+    let fs_root = m4_env("TEMPO_M4_FS_ROOT".clone())
+    let h = host_real_env(PathOs.Linux, fs_root.clone(), path.clone(), 0u64, env_vars)
+    let ev = Ev { fns: program.fns.clone(), records: program.records.clone(), enums: program.enums.clone(), consts: Vec.new(), grants: grants.clone(), uses: grants.clone(), mems: program.mems.clone(), wf: "candidate".clone(), host: h }
+    let const_env = Env { vars: Vec.new() }
+    let ci = 0u64
+    while ci < program.consts.len() {
+        let c = program.consts[ci].clone()
+        let cr: Result<Evaluated, Throw> = try eval_expr(mut const_env, ev.clone(), c.value.clone())
+        match cr {
+            .Ok(ce) => {
+                ev.consts.push((c.name.clone(), ce.val.clone()))
+                const_env.vars.push((c.name.clone(), ce.val))
+            },
+            .Err(_) => {},
+        }
+        ci = ci + 1u64
+    }
+    let total = 0u64
+    let passed = 0u64
+    let failed = 0u64
+    let ti = 0u64
+    while ti < program.tests.len() {
+        let td = program.tests[ti].clone()
+        let target = match td.target.clone() {
+            .Some(x) => x,
+            .None => "".clone(),
+        }
+        let take = suite == "*" || suite == "" || suite == "all" || suite == td.name || suite == target
+        if take {
+            total = total + 1u64
+            let tenv = Env { vars: const_env.vars.clone() }
+            let tr: Result<Evaluated, Throw> = try eval_block(mut tenv, ev.clone(), td.body.clone())
+            match tr {
+                .Ok(_) => {
+                    passed = passed + 1u64
+                },
+                .Err(_) => {
+                    failed = failed + 1u64
+                },
+            }
+        }
+        ti = ti + 1u64
+    }
+    let contracts = m6_count_contracts(tool_d)
+    let line = "suite total=${total} passed=${passed} failed=${failed} contracts=${contracts}\n".clone()
+    CliOut { code: if total > 0u64 && failed == 0u64 { 0u8 } else { 1u8 }, out: line, err: "" }
+}
+
+struct M6SuiteResult {
+    pub total: i64
+    pub passed: i64
+    pub failed: i64
+    pub contracts: i64
+    pub ok: bool
+}
+
+fn m6_bin() -> str needs { std.sys.Host } {
+    let b = m4_env("TEMPO_BIN".clone())
+    if b != "" {
+        return b
+    }
+    if m6_exists("/tmp/tempo-bin".clone()) {
+        return "/tmp/tempo-bin".clone()
+    }
+    let sp: Result<str, std.sys.IoError> = try { std.sys.Process.self_path()? }
+    match sp {
+        .Ok(p) => p.clone(),
+        .Err(_) => "".clone(),
+    }
+}
+
+fn m6_parse_kv_int(line: str, key: str) -> i64 {
+    let parts = line.split(" ")
+    let i = 0u64
+    while i < parts.len() {
+        let p = parts[i].clone()
+        if p.starts_with("${key}=".clone()) {
+            let v = p[key.len() + 1u64..p.len()].clone()
+            return std.text.parse_i64(v) ?? 0i64
+        }
+        i = i + 1u64
+    }
+    0i64
+}
+
+fn m6_run_suite_child(cand_path: str, suite: str, sandbox: str, regdir: str) -> M6SuiteResult needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let mem = join_path(sandbox.clone(), "mem".clone())
+    let st = join_path(sandbox.clone(), "state".clone())
+    let fsr = join_path(sandbox.clone(), "fs".clone())
+    m6_mkdirs(mem.clone())
+    m6_mkdirs(st.clone())
+    m6_mkdirs(fsr.clone())
+    let env: Vec<str> = ["PATH=/usr/bin:/bin".clone(), "HOME=/tmp".clone(), "TEMPO_MEMORY_DIR=${mem}".clone(), "TEMPO_STATE_DIR=${st}".clone(), "TEMPO_M4_FS_ROOT=${fsr}".clone(), "TEMPO_WORKFLOW_RUN=candidate".clone(), "TEMPO_M4_GRANTS=".clone(), "TEMPO_INPROC_TOOLS=1".clone()]
+    let cmd: std.sys.Command = std.sys.command(m6_bin())
+    std.sys.arg(mut cmd, "m6-suite".clone())
+    std.sys.arg(mut cmd, cand_path.clone())
+    std.sys.arg(mut cmd, suite.clone())
+    cmd.env = .Some(env)
+    let gr: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+    let _ = regdir
+    match gr {
+        .Err(_) => M6SuiteResult { total: 0i64, passed: 0i64, failed: 0i64, contracts: 0i64, ok: false },
+        .Ok(o) => {
+            let lines = o.stdout.split("\n")
+            let i = 0u64
+            while i < lines.len() {
+                let line = lines[i].clone().trim()
+                if line.starts_with("suite ".clone()) {
+                    let t = m6_parse_kv_int(line.clone(), "total".clone())
+                    let p = m6_parse_kv_int(line.clone(), "passed".clone())
+                    let f = m6_parse_kv_int(line.clone(), "failed".clone())
+                    let c = m6_parse_kv_int(line.clone(), "contracts".clone())
+                    let exit_ok = match o.status {
+                        std.sys.Exit.Code { code } => code == 0u8,
+                        _ => false,
+                    }
+                    return M6SuiteResult { total: t, passed: p, failed: f, contracts: c, ok: t > 0i64 && f == 0i64 && exit_ok }
+                }
+                i = i + 1u64
+            }
+            M6SuiteResult { total: 0i64, passed: 0i64, failed: 0i64, contracts: 0i64, ok: false }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Candidate sandboxed worker (no production memory, own state/fs root)
+// ---------------------------------------------------------------------------
+
+fn m6_cand_key(rec: ToolRec, sandbox: str) -> str {
+    let canon = "${rec.source_path}|${rec.func_name}|${rec.version}|${rec.fingerprint}|${sandbox}"
+    reg_fnv1a_hex(canon)
+}
+
+fn m6_cand_dir(rec: ToolRec, sandbox: str) -> str {
+    "/tmp/tempo-m6-cand-workers/${m6_cand_key(rec.clone(), sandbox.clone())}".clone()
+}
+
+fn m6_cand_pid(dir: str) -> u64 needs { std.sys.Host } {
+    let p = m6_rd(join_path(dir.clone(), "pid".clone()))
+    (m4_parse_i64(p) ?? 0i64).to_u64()
+}
+
+fn m6_cand_alive(pid: u64) -> bool needs { std.sys.Host } {
+    if pid == 0u64 {
+        return false
+    }
+    if worker_pid_gone(pid) {
+        return false
+    }
+    let stat = m6_rd("/proc/${pid}/stat".clone())
+    if stat != "" {
+        let idx = std.text.find(stat.clone(), ") ".clone()) ?? 0u64
+        let at = idx + 2u64
+        if idx > 0u64 && at < stat.len() && stat[at..at + 1u64] == "Z" {
+            return false
+        }
+    }
+    true
+}
+
+fn m6_cand_cleanup(dir: str) needs { std.sys.Host } {
+    let pid = m6_cand_pid(dir.clone())
+    if m6_cand_alive(pid) {
+        let ps = "${pid}"
+        let script = "for c in $$(ps -o pid= --ppid ${ps} 2>/dev/null); do kill -9 -$$c 2>/dev/null; kill -9 $$c 2>/dev/null; done; kill -9 -${ps} 2>/dev/null; kill -9 ${ps} 2>/dev/null; exit 0"
+        let cmd: std.sys.Command = std.sys.command("/bin/sh".clone())
+        std.sys.arg(mut cmd, "-c".clone())
+        std.sys.arg(mut cmd, script.clone())
+        let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+        match r {
+            .Ok(ch) => {
+                let _w: Result<Option<std.sys.Exit>, std.sys.IoError> = try { ch.wait_within(2000000000u64)? }
+                let _out: std.sys.Output = ch.close() ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 }
+            },
+            .Err(_) => {},
+        }
+    }
+    let names: Vec<str> = ["req".clone(), "pid".clone(), "ready".clone(), "stop".clone()]
+    let i = 0u64
+    while i < names.len() {
+        let _r: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(join_path(dir.clone(), names[i].clone()))? }
+        i = i + 1u64
+    }
+}
+
+fn m6_cand_start(dir: str, rec: ToolRec, sandbox: str) -> bool needs { std.sys.Host, std.sys.Fs } {
+    let bin = m6_bin()
+    if bin == "" {
+        return false
+    }
+    m6_mkdirs(dir.clone())
+    let mem = join_path(sandbox.clone(), "mem".clone())
+    let st = join_path(sandbox.clone(), "state".clone())
+    let fsr = join_path(sandbox.clone(), "fs".clone())
+    m6_mkdirs(mem.clone())
+    m6_mkdirs(st.clone())
+    m6_mkdirs(fsr.clone())
+    let gstr = m6_join(rec.uses.clone(), ";;".clone())
+    let path_env = m4_env("PATH".clone())
+    let home_env = m4_env("HOME".clone())
+    let env: Vec<str> = ["PATH=${path_env}".clone(), "HOME=${home_env}".clone(), "TEMPO_M4_GRANTS=${gstr}".clone(), "TEMPO_M4_FS_ROOT=${fsr}".clone(), "TEMPO_WORKER_GATE=active".clone(), "TEMPO_MEMORY_DIR=${mem}".clone(), "TEMPO_STATE_DIR=${st}".clone(), "TEMPO_WORKFLOW_RUN=candidate".clone(), "TEMPO_INPROC_TOOLS=0".clone()]
+    let cmd: std.sys.Command = std.sys.command(bin)
+    std.sys.arg(mut cmd, "m4-worker".clone())
+    std.sys.arg(mut cmd, rec.source_path.clone())
+    std.sys.arg(mut cmd, dir.clone())
+    std.sys.arg(mut cmd, rec.func_name.clone())
+    cmd.env = .Some(env)
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    match r {
+        .Ok(child) => {
+            let pid = child.pid().to_u64()
+            match std.sys.IoChild.detach(move child) {
+                std.Result.Ok { .. } => {},
+                std.Result.Err { error: std.sys.IoDetachError { child: ch2, .. } } => {
+                    std.sys.IoChild.abort(move ch2)
+                    return false
+                },
+            }
+            let _ = m6_wr(join_path(dir.clone(), "pid".clone()), "${pid}".clone())
+            let ready = join_path(dir.clone(), "ready".clone())
+            let spins = 0u64
+            while spins < 1000u64 {
+                if m6_exists(ready.clone()) {
+                    return true
+                }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+                spins = spins + 1u64
+            }
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+fn m6_cand_request(rec: ToolRec, sandbox: str, input_json: str, timeout_ns: u64) -> Result<str, str> needs { std.sys.Host, std.sys.Fs, std.sys.Clock } {
+    let dir = m6_cand_dir(rec.clone(), sandbox.clone())
+    let pid = m6_cand_pid(dir.clone())
+    if !(pid > 0u64 && m6_cand_alive(pid) && m6_exists(join_path(dir.clone(), "ready".clone()))) {
+        m6_cand_cleanup(dir.clone())
+        if !m6_cand_start(dir.clone(), rec.clone(), sandbox.clone()) {
+            return .Err("Crash".clone())
+        }
+    }
+    let now = std.sys.Clock.now().to_i64()
+    let id = "${now}"
+    if !m6_wr(join_path(dir.clone(), "req".clone()), "${id}\n${input_json}") {
+        return .Err("Crash".clone())
+    }
+    let resp_path = join_path(dir.clone(), "resp.${id}".clone())
+    let start = std.sys.Clock.now()
+    let done = false
+    let reply = "".clone()
+    let failure = "".clone()
+    while !done {
+        if m6_exists(resp_path.clone()) {
+            reply = m6_rd(resp_path.clone())
+            let _rm: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(resp_path.clone())? }
+            done = true
+        } else if !m6_cand_alive(m6_cand_pid(dir.clone())) {
+            failure = "Crash".clone()
+            done = true
+        } else if std.sys.Clock.now() - start > timeout_ns {
+            failure = "Timeout".clone()
+            done = true
+        } else {
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+    }
+    if failure != "" {
+        return .Err(failure)
+    }
+    .Ok(reply)
+}
+
+fn m6_cand_call(program: Program, d: FnDecl, rec: ToolRec, sandbox: str, input_json: str) -> Result<str, str> needs { std.sys.Host, std.sys.Fs, std.sys.Clock } {
+    match m4_parse_input(program.clone(), d.clone(), input_json.clone()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("InvalidInput: ${e}".clone()),
+    }
+    let reply = match m6_cand_request(rec.clone(), sandbox.clone(), input_json, 5_000_000_000u64) {
+        .Ok(r) => r,
+        .Err(k) => return .Err("${k}".clone()),
+    }
+    let jv = match m4_json_parse(reply.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("Crash: protocol error: ${e}".clone()),
+    }
+    let ok = match m4_jget(jv.clone(), "ok".clone()) {
+        .Some(v) => m4_jbool_of(v) ?? false,
+        .None => false,
+    }
+    if !ok {
+        let msg = match m4_jget(jv, "message".clone()) {
+            .Some(v) => m4_jstr_of(v) ?? "".clone(),
+            .None => "".clone(),
+        }
+        return .Err(msg)
+    }
+    let value_json = match m4_jget(jv, "value".clone()) {
+        .Some(v) => m4_jdump(v, 0u64),
+        .None => "null".clone(),
+    }
+    match m4_validate_output(program, d, value_json.clone()) {
+        .Ok(_) => .Ok(value_json),
+        .Err(e) => .Err("InvalidOutput: ${e}".clone()),
+    }
+}
+
+fn m6_pipeline_bench_call(program: Program, rec: ToolRec, input_json: str) -> bool needs { std.sys.Host } {
+    let r = m4_pipeline_call(program, rec, input_json, rec.uses.clone(), 5_000_000_000u64)
+    r.ok
+}
+
+fn m6_static_input_ty(program: Program, te: TypeExpr) -> str {
+    match te {
+        .Named { name, .. } => {
+            if name == "text" || name == "bytes" {
+                return "\"bench\"".clone()
+            }
+            if name == "int" || name == "uint" {
+                return "1".clone()
+            }
+            if name == "float" {
+                return "0.5".clone()
+            }
+            if name == "bool" {
+                return "true".clone()
+            }
+            if name == "duration" {
+                return "\"1ms\"".clone()
+            }
+            if name == "list" {
+                return "[]".clone()
+            }
+            if name == "maybe" {
+                return "null".clone()
+            }
+            if name == "map" {
+                return "{}".clone()
+            }
+            let ri = 0u64
+            while ri < program.records.len() {
+                let r = program.records[ri].clone()
+                if r.name == name {
+                    let s = "{"
+                    let fi = 0u64
+                    while fi < r.fields.len() {
+                        if fi > 0u64 {
+                            s = "${s},"
+                        }
+                        let k = tool_json_str(r.fields[fi].name.clone())
+                        let v = m6_static_input_ty(program.clone(), r.fields[fi].ty.clone())
+                        s = "${s}${k}:${v}"
+                        fi = fi + 1u64
+                    }
+                    return "${s}}".clone()
+                }
+                ri = ri + 1u64
+            }
+            let ei = 0u64
+            while ei < program.enums.len() {
+                let en = program.enums[ei].clone()
+                if en.name == name && en.cases.len() > 0u64 {
+                    return tool_json_str(en.cases[0u64].name.clone())
+                }
+                ei = ei + 1u64
+            }
+            "null".clone()
+        },
+        .Record { fields, .. } => {
+            let s = "{"
+            let fi = 0u64
+            while fi < fields.len() {
+                if fi > 0u64 {
+                    s = "${s},"
+                }
+                let k = tool_json_str(fields[fi].0.clone())
+                let v = m6_static_input_ty(program.clone(), fields[fi].1.clone())
+                s = "${s}${k}:${v}"
+                fi = fi + 1u64
+            }
+            "${s}}".clone()
+        },
+        .Fn { .. } => "null".clone(),
+    }
+}
+
+fn m6_synth_input(program: Program, d: FnDecl) -> str {
+    let s = "{"
+    let first = true
+    let i = 0u64
+    while i < d.params.len() {
+        let p = d.params[i].clone()
+        if p.default.is_none() {
+            if !first {
+                s = "${s},"
+            }
+            first = false
+            let k = tool_json_str(p.name.clone())
+            let v = m6_static_input_ty(program.clone(), p.ty.clone())
+            s = "${s}${k}:${v}"
+        }
+        i = i + 1u64
+    }
+    "${s}}".clone()
+}
+
+fn m6_bench_candidate(program: Program, d: FnDecl, rec: ToolRec, input_json: str, sandbox: str) -> (bool, f64, f64, f64, i64) needs { std.sys.Host, std.sys.Fs, std.sys.Clock } {
+    let samples: Vec<i64> = Vec.new()
+    let ok = true
+    let i = 0i64
+    while i < 6i64 {
+        let t0 = std.sys.Clock.now().to_i64()
+        let r = m6_cand_call(program.clone(), d.clone(), rec.clone(), sandbox.clone(), input_json.clone())
+        let t1 = std.sys.Clock.now().to_i64()
+        match r {
+            .Ok(_) => {
+                if i > 0i64 {
+                    samples.push(t1 - t0)
+                }
+            },
+            .Err(_) => {
+                ok = false
+                i = 6i64
+            },
+        }
+        i = i + 1i64
+    }
+    m6_cand_cleanup(m6_cand_dir(rec, sandbox))
+    let st = m6_stats(samples)
+    (ok && st.3 > 0i64, st.0, st.1, st.2, st.3)
+}
+
+fn m6_bench_trusted(program: Program, rec: ToolRec, input_json: str) -> (bool, f64, f64, f64, i64) needs { std.sys.Host, std.sys.Clock, std.sys.Fs } {
+    let samples: Vec<i64> = Vec.new()
+    let ok = true
+    let i = 0i64
+    while i < 6i64 {
+        let t0 = std.sys.Clock.now().to_i64()
+        let good = m6_pipeline_bench_call(program.clone(), rec.clone(), input_json.clone())
+        let t1 = std.sys.Clock.now().to_i64()
+        if !good {
+            ok = false
+            i = 6i64
+        } else if i > 0i64 {
+            samples.push(t1 - t0)
+        }
+        i = i + 1i64
+    }
+    let st = m6_stats(samples)
+    (ok && st.3 > 0i64, st.0, st.1, st.2, st.3)
+}
+
+// ---------------------------------------------------------------------------
+// Approvals, canary samples, audit
+// ---------------------------------------------------------------------------
+
+fn m6_approvals_path(regdir: str) -> str {
+    join_path(regdir, "approvals.txt".clone())
+}
+
+fn m6_canary_path(regdir: str, name: str) -> str {
+    join_path(regdir, "canary-${m6_safe(name.clone())}.txt".clone())
+}
+
+fn m6_audit_path(regdir: str) -> str {
+    join_path(regdir, "audit.log".clone())
+}
+
+fn m6_armed_path(regdir: str) -> str {
+    join_path(regdir, "revise-state.txt".clone())
+}
+
+fn m6_is_approved(regdir: str, name: str, version: str, fp: str) -> bool needs { std.sys.Fs } {
+    let txt = m6_rd(m6_approvals_path(regdir))
+    let lines = txt.split("\n")
+    let i = 0u64
+    while i < lines.len() {
+        let p = lines[i].clone().split("|")
+        if p.len() >= 6u64 && p[0u64] == "approval" && p[1u64] == name && p[2u64] == version && p[3u64] == fp && p[4u64] != "" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn cmd_m6_tool_approve(name: str, version: str, reviewer: str, reason: str) -> CliOut needs { std.sys.Host, std.sys.Fs } {
+    let regdir = m6_reg_dir()
+    m6_mkdirs(regdir.clone())
+    let reg = m4_reg_load(m4_registry_file())
+    let rec = match m6_reg_find_any(reg, name.clone(), version.clone()) {
+        .Some(r) => r,
+        .None => return CliOut { code: 2u8, out: "", err: "tempo: unknown tool version '${name}@${version}'\n" },
+    }
+    if reviewer == "" {
+        return CliOut { code: 2u8, out: "", err: "tempo: approve needs a reviewer name\n" }
+    }
+    let line = "approval|${name}|${version}|${rec.fingerprint}|${reviewer}|${reason}\n".clone()
+    m6_append(m6_approvals_path(regdir), line)
+    CliOut { code: 0u8, out: "approved ${name}@${version} by ${reviewer}\n".clone(), err: "" }
+}
+
+fn m6_armed_lines(regdir: str) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let out: Vec<Vec<str>> = Vec.new()
+    let lines = m6_rd(m6_armed_path(regdir)).split("\n")
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line != "" {
+            let p = line.split("|")
+            if p.len() == 10u64 && p[0u64] == "armed" {
+                out.push(p)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn m6_write_armed(regdir: str, lines: Vec<Vec<str>>) needs { std.sys.Fs } {
+    let txt = ""
+    let i = 0u64
+    while i < lines.len() {
+        let sep = "|".clone()
+        txt = "${txt}${m6_join(lines[i].clone(), sep)}\n"
+        i = i + 1u64
+    }
+    let _ = m6_wr(m6_armed_path(regdir), txt)
+}
+
+fn m6_remove_armed_for_tool(regdir: str, tool: str) needs { std.sys.Fs } {
+    let keep: Vec<Vec<str>> = Vec.new()
+    let lines = m6_armed_lines(regdir.clone())
+    let i = 0u64
+    while i < lines.len() {
+        if lines[i][1u64] != tool {
+            keep.push(lines[i].clone())
+        }
+        i = i + 1u64
+    }
+    m6_write_armed(regdir, keep)
+}
+
+fn m6_canary_value(c: M6Canary, metric: str) -> f64 {
+    if metric == "error_rate" {
+        c.error_rate
+    } else if metric == "latency_p95" {
+        c.latency_p95
+    } else {
+        c.verified_rate
+    }
+}
+
+pub fn cmd_m6_tool_canary(name: str, signal: str) -> CliOut needs { std.sys.Host, std.sys.Fs, std.sys.Clock } {
+    let regdir = m6_reg_dir()
+    m6_mkdirs(regdir.clone())
+    let line = "".clone()
+    let ms = 0i64
+    if signal == "ok" {
+        line = "ok|0\n".clone()
+    } else if signal == "fail" {
+        line = "fail|0\n".clone()
+    } else if signal == "unverified" {
+        line = "unverified|0\n".clone()
+    } else if signal.starts_with("latency:".clone()) {
+        let v = signal["latency:".len()..signal.len()].clone()
+        ms = std.text.parse_i64(v) ?? 0i64
+        line = "ok|${ms}\n".clone()
+    } else {
+        return CliOut { code: 2u8, out: "", err: "tempo: canary signal must be ok, fail, unverified, or latency:<ms>\n" }
+    }
+    m6_append(m6_canary_path(regdir.clone(), name.clone()), line)
+    let stats = m6_canary_stats(m6_rd(m6_canary_path(regdir.clone(), name.clone())))
+    let lines = m6_armed_lines(regdir.clone())
+    let i = 0u64
+    while i < lines.len() {
+        let p = lines[i].clone()
+        if p[1u64] == name {
+            let trusted_v = p[2u64].clone()
+            let trusted_fp = p[3u64].clone()
+            let cand_v = p[4u64].clone()
+            let cand_fp = p[5u64].clone()
+            let suite = p[6u64].clone()
+            let metric = p[7u64].clone()
+            let op = p[8u64].clone()
+            let threshold = parse_float_opt(p[9u64].clone()) ?? 0.0f64
+            let rb = M6Rollback { suite: suite, metric: metric.clone(), op: op.clone(), threshold: threshold }
+            if m6_rollback_triggered(rb, stats.clone()) {
+                let reg_p = m4_registry_file()
+                let reg = m4_reg_load(reg_p.clone())
+                match m4_reg_activate(reg, name.clone(), trusted_v.clone()) {
+                    .Ok(next) => {
+                        match m4_reg_save(reg_p, next) {
+                            .Err(e) => return CliOut { code: 2u8, out: "", err: "tempo: ${e}\n" },
+                            .Ok(_) => {},
+                        }
+                    },
+                    .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line("tempo-registry".clone(), e) },
+                }
+                let keep: Vec<Vec<str>> = Vec.new()
+                let li = 0u64
+                while li < lines.len() {
+                    if li != i {
+                        keep.push(lines[li].clone())
+                    }
+                    li = li + 1u64
+                }
+                m6_write_armed(regdir.clone(), keep)
+                let val = m6_canary_value(stats.clone(), metric.clone())
+                let reason = "canary ${metric} ${val} ${op} ${threshold} triggered by signal '${signal}'".clone()
+                let aj = m6_audit_json(m6_actor(), std.sys.Clock.now().to_i64(), name.clone(), "rolled_back".clone(), cand_v.clone(), trusted_v.clone(), cand_fp.clone(), trusted_fp.clone(), "canary rollback".clone(), "samples=${stats.total} error_rate=${stats.error_rate} latency_p95=${stats.latency_p95} verified_rate=${stats.verified_rate}".clone(), "".clone(), reason.clone())
+                m6_append(m6_audit_path(regdir.clone()), "${aj}\n".clone())
+                let out = "canary ${name}: ${signal} recorded; rolled back from ${cand_v} to ${trusted_v} (${reason})\n".clone()
+                return CliOut { code: 0u8, out: out, err: "" }
+            }
+        }
+        i = i + 1u64
+    }
+    CliOut { code: 0u8, out: "canary ${name}: ${signal} recorded; no rollback triggered\n".clone(), err: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Revise: dry-run, gates, promotion, rejection
+// ---------------------------------------------------------------------------
+
+fn m6_mk_ctx(rd: ReviseDecl, cand: ReviseCandidate, cand_d: FnDecl, trusted: ToolRec, regdir: str, suite_res: M6SuiteResult, bench_c: (bool, f64, f64, f64, i64), bench_t: (bool, f64, f64, f64, i64), approved: bool) -> M6GateCtx needs { std.sys.Fs } {
+    let ctx = m6_empty_gate_ctx()
+    ctx.cand_label = cand.label.clone()
+    ctx.cand_uses = cand_d.uses.clone()
+    ctx.cur_tool = rd.tool.clone()
+    ctx.cur_uses = trusted.uses.clone()
+    ctx.tests_all_pass = suite_res.ok
+    ctx.tests_passed = suite_res.passed
+    ctx.tests_failed = suite_res.failed
+    ctx.tests_total = suite_res.total
+    ctx.verified_all_pass = suite_res.ok && suite_res.contracts > 0i64
+    ctx.verified_passed = suite_res.passed
+    ctx.verified_failed = suite_res.failed
+    ctx.bench_ok = bench_c.0
+    ctx.bench_p50 = bench_c.1
+    ctx.bench_p95 = bench_c.2
+    ctx.bench_p99 = bench_c.3
+    ctx.bench_n = bench_c.4
+    ctx.cur_p50 = bench_t.1
+    ctx.cur_p95 = bench_t.2
+    ctx.cur_p99 = bench_t.3
+    ctx.cur_n = bench_t.4
+    ctx.review_approved = approved
+    let cs = m6_canary_stats(m6_rd(m6_canary_path(regdir, rd.tool.clone())))
+    ctx.canary_total = cs.total
+    ctx.canary_error_rate = cs.error_rate
+    ctx.canary_latency_p95 = cs.latency_p95
+    ctx.canary_verified_rate = cs.verified_rate
+    ctx
+}
+
+pub fn cmd_m6_tool_revise(name: str, path: str, cand_sel: str, dry_run: bool) -> CliOut needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, HostOps } {
+    let source = if path == "" { ".".clone() } else { path.clone() }
+    let program = match m4_program_for(source.clone()) {
+        .Ok(p) => p,
+        .Err(co) => return co,
+    }
+    let blocks = m6_find_revises(program.clone(), name.clone())
+    let chosen: Option<ReviseDecl> = .None
+    let bi = 0u64
+    while bi < blocks.len() && chosen.is_none() {
+        if m6_revise_matches_cand(blocks[bi].clone(), cand_sel.clone()) {
+            chosen = .Some(blocks[bi].clone())
+        }
+        bi = bi + 1u64
+    }
+    let rd = match chosen {
+        .Some(x) => x,
+        .None => return CliOut { code: 2u8, out: "", err: "tempo: no revise block for '${name}' in '${source}'\n" },
+    }
+    let cand = match m6_pick_candidate(rd.clone(), cand_sel.clone()) {
+        .Some(c) => c,
+        .None => return CliOut { code: 2u8, out: "", err: "tempo: revise '${name}' has no candidate '${cand_sel}'\n" },
+    }
+    let regdir = m6_reg_dir()
+    let reg_path = m4_registry_file()
+    let reg = m4_reg_load(reg_path.clone())
+    let trusted = match m6_reg_active_rec(reg.clone(), name.clone()) {
+        .Some(t) => t,
+        .None => return CliOut { code: 2u8, out: "", err: "tempo: no active version for '${name}'; register the trusted version first\n" },
+    }
+    let base = m6_base_of(source.clone())
+    let cand_path = m6_resolve(base, cand.from_path.clone())
+    if dry_run {
+        let out = "revise ${name} (dry-run)\ntrusted version: ${trusted.version} (${trusted.fingerprint})\ncandidate: ${cand.label} from ${cand_path} as ${cand.version}\ngates:\n".clone()
+        let gi = 0u64
+        while gi < rd.gates.len() {
+            let ge = m6_expr_text(rd.gates[gi].clone().expr)
+            out = "${out}  gate[${gi}] ${ge}\n"
+            gi = gi + 1u64
+        }
+        let pw = match rd.promote_when.clone() {
+            .Some(e) => m6_expr_text(e),
+            .None => "".clone(),
+        }
+        let rw = match rd.rollback_when.clone() {
+            .Some(e) => m6_expr_text(e),
+            .None => "".clone(),
+        }
+        out = "${out}promote ${rd.promote_version} when ${pw}\nelse keep current\nrollback to ${rd.rollback_version} when ${rw}\ndry-run: no changes made\n"
+        return CliOut { code: 0u8, out: out, err: "" }
+    }
+    let cand_program = match m4_program_for(cand_path.clone()) {
+        .Ok(p) => p,
+        .Err(co) => return co,
+    }
+    let cand_d = match m4_find_tool_plain(cand_program.clone(), name.clone()) {
+        .Some(d) => d,
+        .None => return CliOut { code: 2u8, out: "", err: "tempo: candidate source '${cand_path}' has no tool '${name}'\n" },
+    }
+    if cand_d.version != cand.version {
+        return CliOut { code: 2u8, out: "", err: "tempo: candidate '${cand.label}' declares version '${cand_d.version}' but revise says '${cand.version}'\n" }
+    }
+    let cand_rec = match m6_make_rec(cand_program.clone(), cand_d.clone(), "candidate".clone(), cand_path.clone()) {
+        .Ok(r) => r,
+        .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line("tempo-registry".clone(), e) },
+    }
+    let trusted_program = match m4_program_for(trusted.source_path.clone()) {
+        .Ok(p) => p,
+        .Err(co) => return co,
+    }
+    let trusted_d = match m4_find_tool_decl(trusted_program.clone(), trusted.func_name.clone()) {
+        .Some(d) => d,
+        .None => return CliOut { code: 2u8, out: "", err: "tempo: trusted tool declaration '${trusted.func_name}' not found in '${trusted.source_path}'\n" },
+    }
+    let next_reg = match m4_reg_register(reg.clone(), cand_rec.clone()) {
+        .Ok(r) => r,
+        .Err(e) => return CliOut { code: 2u8, out: "", err: diag_line("tempo-registry".clone(), e) },
+    }
+    match m4_reg_save(reg_path.clone(), next_reg.clone()) {
+        .Err(e) => return CliOut { code: 2u8, out: "", err: "tempo: ${e}\n" },
+        .Ok(_) => {},
+    }
+    m6_mkdirs(regdir.clone())
+    let sandbox = join_path(regdir.clone(), "candidates".clone())
+    let sandbox = join_path(sandbox, m6_safe(name.clone()))
+    let sandbox = join_path(sandbox, m6_safe(cand.version.clone()))
+    let suite = m6_first_suite(rd.gates.clone())
+    let sr = m6_run_suite_child(cand_path.clone(), suite.clone(), sandbox.clone(), regdir.clone())
+    let cand_input = m6_synth_input(cand_program.clone(), cand_d.clone())
+    let cur_input = m6_synth_input(trusted_program.clone(), trusted_d.clone())
+    let bench_c = m6_bench_candidate(cand_program.clone(), cand_d.clone(), cand_rec.clone(), cand_input, sandbox.clone())
+    let bench_t = m6_bench_trusted(trusted_program.clone(), trusted.clone(), cur_input)
+    let approved = m6_is_approved(regdir.clone(), name.clone(), cand.version.clone(), cand_rec.fingerprint.clone())
+    let ctx = m6_mk_ctx(rd.clone(), cand.clone(), cand_d.clone(), trusted.clone(), regdir.clone(), sr.clone(), bench_c.clone(), bench_t.clone(), approved)
+    let gate_texts: Vec<str> = Vec.new()
+    let gate_pass: Vec<bool> = Vec.new()
+    let all_pass = true
+    let gi = 0u64
+    while gi < rd.gates.len() {
+        let ge = m6_expr_text(rd.gates[gi].clone().expr)
+        let res = m6_eval_gate_expr(rd.gates[gi].clone().expr, ctx.clone())
+        let passed = match res {
+            .Ok(v) => match v {
+                .Bool(b) => b,
+                _ => false,
+            },
+            .Err(msg) => {
+                let _ = msg
+                false
+            },
+        }
+        gate_pass.push(passed)
+        if !passed {
+            all_pass = false
+        }
+        gate_texts.push("gate[${gi}] ${ge} => ${passed}".clone())
+        gi = gi + 1u64
+    }
+    let ctx2 = ctx.clone()
+    ctx2.all_gates_pass = all_pass
+    let promote_ok = match rd.promote_when.clone() {
+        .Some(pe) => match m6_eval_gate_expr(pe, ctx2.clone()) {
+            .Ok(v) => match v {
+                .Bool(b) => b,
+                _ => false,
+            },
+            .Err(_) => false,
+        },
+        .None => false,
+    }
+    let gates_line = m6_join(gate_texts.clone(), "; ".clone())
+    let bench_line = "candidate_p95_ns=${bench_c.2} trusted_p95_ns=${bench_t.2} candidate_n=${bench_c.4} trusted_n=${bench_t.4}".clone()
+    let sdiff = m6_schema_diff(trusted.input_schema.clone(), trusted.output_schema.clone(), cand_rec.input_schema.clone(), cand_rec.output_schema.clone())
+    let out = ""
+    let oi = 0u64
+    while oi < gate_texts.len() {
+        out = "${out}${gate_texts[oi]}\n"
+        oi = oi + 1u64
+    }
+    let now = std.sys.Clock.now().to_i64()
+    let actor = m6_actor()
+    if all_pass && promote_ok {
+        let act = match m4_reg_activate(next_reg, name.clone(), cand.version.clone()) {
+            .Ok(r) => r,
+            .Err(e) => return CliOut { code: 2u8, out: out, err: diag_line("tempo-registry".clone(), e) },
+        }
+        match m4_reg_save(reg_path.clone(), act) {
+            .Err(e) => return CliOut { code: 2u8, out: out, err: "tempo: ${e}\n" },
+            .Ok(_) => {},
+        }
+        match m6_rollback_spec(rd.rollback_when.clone().unwrap_or(Expr.BoolLit { value: false, line: 1u64, col: 1u64 })) {
+            .Ok(rb) => {
+                m6_remove_armed_for_tool(regdir.clone(), name.clone())
+                let armed = "armed|${name}|${trusted.version}|${trusted.fingerprint}|${cand.version}|${cand_rec.fingerprint}|${rb.suite}|${rb.metric}|${rb.op}|${rb.threshold}\n".clone()
+                m6_append(m6_armed_path(regdir.clone()), armed)
+            },
+            .Err(_) => {},
+        }
+        let aj = m6_audit_json(actor, now, name.clone(), "promoted".clone(), trusted.version.clone(), cand.version.clone(), trusted.fingerprint.clone(), cand_rec.fingerprint.clone(), gates_line, bench_line, sdiff, "all gates passed".clone())
+        m6_append(m6_audit_path(regdir.clone()), "${aj}\n".clone())
+        out = "${out}revise ${name}: promoted ${cand.version} (${cand.label}); trusted ${trusted.version} stays as rollback target\n"
+        out = "${out}audit: ${m6_audit_path(regdir.clone())}\n"
+        return CliOut { code: 0u8, out: out, err: "" }
+    }
+    let reason = if !all_pass {
+        let first = ""
+        let fi = 0u64
+        while fi < gate_pass.len() {
+            if !gate_pass[fi] {
+                first = gate_texts[fi].clone()
+                fi = gate_pass.len()
+            } else {
+                fi = fi + 1u64
+            }
+        }
+        "gate failed: ${first}".clone()
+    } else {
+        "promote condition false".clone()
+    }
+    let aj = m6_audit_json(actor, now, name.clone(), "rejected".clone(), trusted.version.clone(), cand.version.clone(), trusted.fingerprint.clone(), cand_rec.fingerprint.clone(), gates_line, bench_line, sdiff, reason.clone())
+    m6_append(m6_audit_path(regdir.clone()), "${aj}\n".clone())
+    out = "${out}revise ${name}: rejected candidate ${cand.version} (${cand.label}): ${reason}; active stays ${trusted.version}\n"
+    let _ = ctx2
+    CliOut { code: 1u8, out: out, err: "" }
+}
+
+// ---------------------------------------------------------------------------
+// M6 benchmarks
+// ---------------------------------------------------------------------------
+
+pub fn cmd_m6_bench() -> CliOut needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let src = r#"tool bench_tool(x: int) -> int
+    version 1.0.0
+{
+    x
+}
+revise bench_tool {
+    candidate bench_v2 from "bench_v2.tempo" as 2.0.0
+    gate tests("bench_cases").all_pass
+    promote 2.0.0 when all_gates_pass and review_approved
+    else keep current
+    rollback to 1.0.0 when canary("bench").error_rate > 0.01
+}
+"#
+    let ge = match parse(src) {
+        .Ok(p) => p.revises[0u64].gates[0u64].expr.clone(),
+        .Err(_) => Expr.BoolLit { value: true, line: 1u64, col: 1u64 },
+    }
+    let ctx = m6_empty_gate_ctx()
+    ctx.cand_label = "bench_v2".clone()
+    ctx.cur_tool = "bench_tool".clone()
+    ctx.tests_all_pass = true
+    ctx.tests_passed = 2i64
+    ctx.tests_failed = 0i64
+    ctx.tests_total = 2i64
+    ctx.verified_all_pass = true
+    ctx.bench_ok = true
+    ctx.bench_p50 = 1000.0f64
+    ctx.bench_p95 = 2000.0f64
+    ctx.bench_p99 = 3000.0f64
+    ctx.bench_n = 5i64
+    ctx.cur_p50 = 1500.0f64
+    ctx.cur_p95 = 2500.0f64
+    ctx.cur_p99 = 3500.0f64
+    ctx.cur_n = 5i64
+    ctx.review_approved = true
+    ctx.all_gates_pass = true
+    let ng = 2000i64
+    let g0 = std.sys.Clock.now().to_i64()
+    let gi = 0i64
+    while gi < ng {
+        let _r = m6_eval_gate_expr(ge.clone(), ctx.clone())
+        gi = gi + 1i64
+    }
+    let g1 = std.sys.Clock.now().to_i64()
+    let gate_ns = (g1 - g0) / ng
+    let msrc = "record M6Answer { label: text, confidence: int }\n"
+    let mprog = match parse(msrc) {
+        .Ok(p) => match check(p) {
+            .Ok(cp) => cp,
+            .Err(_) => p,
+        },
+        .Err(_) => Program { module_name: "m6".clone(), imports: Vec.new(), fns: Vec.new(), records: Vec.new(), enums: Vec.new(), aliases: Vec.new(), consts: Vec.new(), tests: Vec.new(), mems: Vec.new(), revises: Vec.new(), stmts: Vec.new() },
+    }
+    let te = TypeExpr.Named { name: "M6Answer".clone(), args: Vec.new(), line: 1u64, col: 1u64 }
+    let answer = m6_fake_answer_json(mprog.clone(), te.clone())
+    let nv = 1000i64
+    let v0 = std.sys.Clock.now().to_i64()
+    let vi = 0i64
+    while vi < nv {
+        let _v = m6_model_validate(mprog.clone(), te.clone(), answer.clone())
+        vi = vi + 1i64
+    }
+    let v1 = std.sys.Clock.now().to_i64()
+    let validate_ns = (v1 - v0) / nv
+    let p0 = std.sys.Clock.now().to_i64()
+    let pi = 0i64
+    while pi < nv {
+        let _a = m6_fake_answer_json(mprog.clone(), te.clone())
+        pi = pi + 1i64
+    }
+    let p1 = std.sys.Clock.now().to_i64()
+    let provider_ns = (p1 - p0) / nv
+    let o0 = std.sys.Clock.now().to_i64()
+    let oi = 0i64
+    while oi < nv {
+        match m6_model_validate(mprog.clone(), te.clone(), answer.clone()) {
+            .Ok(v) => {
+                let _o = Value.Ok { value: v, report: make_report(true, true, 1u64, 0i64, .None) }
+            },
+            .Err(msg) => {
+                let _o = Value.Err { error: mk_fail("InvalidOutput".clone(), msg.clone(), false), report: make_report(false, false, 1u64, 0i64, .None) }
+            },
+        }
+        oi = oi + 1i64
+    }
+    let o1 = std.sys.Clock.now().to_i64()
+    let outcome_ns = (o1 - o0) / nv
+    let wrapper_ns = validate_ns + outcome_ns
+    let total_ns = wrapper_ns + provider_ns
+    let out = "m6 bench (Linux native)\ngate_eval_ns=${gate_ns}\nmodel_validate_ns=${validate_ns}\nmodel_outcome_ns=${outcome_ns}\nmodel_provider_ns=${provider_ns}\nmodel_wrapper_overhead_ns=${wrapper_ns}\nmodel_call_total_ns=${total_ns}\n"
+    let _ = m6_wr("/tmp/m6_bench_result.txt".clone(), out.clone())
+    CliOut { code: 0u8, out: out, err: "" }
+}

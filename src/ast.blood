@@ -209,6 +209,33 @@ pub struct ImportDecl {
     pub col: u64
 }
 
+pub struct ReviseCandidate {
+    pub label: str
+    pub from_path: str
+    pub version: str
+    pub line: u64
+    pub col: u64
+}
+
+pub struct ReviseGate {
+    pub expr: Expr
+    pub line: u64
+    pub col: u64
+}
+
+pub struct ReviseDecl {
+    pub tool: str
+    pub candidates: Vec<ReviseCandidate>
+    pub gates: Vec<ReviseGate>
+    pub promote_version: str
+    pub promote_when: Option<Expr>
+    pub else_keep: bool
+    pub rollback_version: str
+    pub rollback_when: Option<Expr>
+    pub line: u64
+    pub col: u64
+}
+
 pub struct M5Migration {
     pub from_version: u64
     pub to_version: u64
@@ -246,6 +273,7 @@ pub struct Program {
     pub consts: Vec<ConstDecl>
     pub tests: Vec<TestDecl>
     pub mems: Vec<MemoryDecl>
+    pub revises: Vec<ReviseDecl>
     pub stmts: Vec<Stmt>
 }
 

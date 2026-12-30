@@ -396,7 +396,7 @@ fn mem_outcome_err(e: MemError) -> Value {
 }
 
 fn mem_ev_program(ev: Ev) -> Program {
-    Program { module_name: "memory".clone(), imports: Vec.new(), fns: ev.fns.clone(), records: ev.records.clone(), enums: ev.enums.clone(), aliases: Vec.new(), consts: Vec.new(), tests: Vec.new(), mems: ev.mems.clone(), stmts: Vec.new() }
+    Program { module_name: "memory".clone(), imports: Vec.new(), fns: ev.fns.clone(), records: ev.records.clone(), enums: ev.enums.clone(), aliases: Vec.new(), consts: Vec.new(), tests: Vec.new(), mems: ev.mems.clone(), revises: Vec.new(), stmts: Vec.new() }
 }
 
 fn mem_rec_field(v: Value, field: str) -> Option<Value> {

@@ -1,0 +1,86 @@
+namespace tempo
+
+// M6 checker helpers: model.ask static checks. Revise checks live in m6.blood.
+
+pub fn m6_type_named_known(ctx: Ctx, name: str) -> bool {
+    if name == "text" || name == "int" || name == "uint" || name == "float" || name == "bool"
+        || name == "duration" || name == "unit" || name == "bytes" {
+        return true
+    }
+    let i = 0u64
+    while i < ctx.records.len() {
+        if ctx.records[i].name == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < ctx.enums.len() {
+        if ctx.enums[i].name == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < ctx.aliases.len() {
+        if ctx.aliases[i].name == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn m6_check_model_call(ctx: Ctx, args: Vec<Arg>, line: u64, col: u64) -> Ty fails { Raised } {
+    let output_type = "".clone()
+    let provider = "local".clone()
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        match a.name.clone() {
+            .Some(n) => {
+                if n == "output" || n == "schema" {
+                    match a.value.clone() {
+                        .Ident { name, .. } => {
+                            output_type = name.clone()
+                        },
+                        _ => {
+                            fail cerr("E_MODEL", "model.ask ${n}: must name a declared type", a.line, a.col)
+                        },
+                    }
+                } else if n == "provider" {
+                    match a.value.clone() {
+                        .TextLit { value, .. } => {
+                            provider = value.clone()
+                        },
+                        _ => {
+                            fail cerr("E_MODEL", "model.ask provider: must be a text literal", a.line, a.col)
+                        },
+                    }
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    if output_type == "" {
+        fail cerr("E_MODEL", "model.ask needs 'output: <Type>' so the answer can be validated", line, col)
+    }
+    if !m6_type_named_known(ctx.clone(), output_type.clone()) {
+        fail cerr("E_MODEL", "model.ask output type '${output_type}' is not declared", line, col)
+    }
+    if provider.starts_with("remote".clone()) {
+        let ok = false
+        let u = 0u64
+        while u < ctx.cur_uses.len() {
+            if ctx.cur_uses[u].starts_with("model.use".clone()) {
+                ok = true
+            }
+            u = u + 1u64
+        }
+        if !ok {
+            fail cerr("E_MODEL", "remote model provider '${provider}' requires 'uses model.use'", line, col)
+        }
+    }
+    Ty.Any
+}

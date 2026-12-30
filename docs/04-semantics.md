@@ -141,6 +141,12 @@ recoverable step), agent task, and `spawn` body is a **task**:
 - Every `tempo run` writes a report when `--report <path>` is given and keeps
   the last report for `tempo trace last`. Reports are JSON, stable across
   releases (schema versioned).
+- Since M6, `report.checks` is filled: each `verify` in the block is a
+  `Check` named `verify@L<line>:C<col>` and each tool call inside the block
+  is a `Check` named `tool:<name>`, each with `passed: bool`. On success all
+  are `passed: true`; on failure checks before the failed line stay true and
+  the first check at the failed line is `passed: false`. The report is built
+  on both the success and failure paths.
 - A tool result is never marked `ok` unless input validation, preconditions,
   output validation, and postconditions all passed. If a tool performs a side
   effect and then output validation fails, the outcome is `err(InvalidOutput)`
@@ -410,3 +416,100 @@ deadline exit.
 - **Static diagnostics.** `E_AGENT` covers unknown agents, invalid agent
   calls, and task/member errors; `E_WORKFLOW` covers invalid step and
   workflow constructs; `E_MIGRATE` covers migration chain errors.
+
+## 4.16 M6 implementation notes
+
+- **Gate evidence (never hand-set flags).** `src/m6.blood` evaluates gate
+  expressions over `M6GateCtx`; `src/m6_disk.blood` fills that context from
+  real runs:
+  - `tests("suite")` runs `tempo m6-suite <candidate_path> <suite>` in a child
+    process with a sandboxed environment (below) and reads
+    `suite total=N passed=N failed=N contracts=N`; `all_pass` requires
+    `total > 0` and `failed == 0`.
+  - `verified("suite")` requires the same suite to pass and the candidate
+    tool declaration to have at least one `requires`/`ensures` contract
+    (`contracts > 0`).
+  - `bench("suite")` measures wall time around a candidate sandboxed worker
+    call (`m6_cand_request`, 1 warmup + 5 samples) and around the trusted
+    worker pipeline (`m4_pipeline_call`, 5 samples) using synthetic input
+    derived from the parameter types; the evidence fields are `ok`, `p50`,
+    `p95`, `p99`, `n` in nanoseconds (`m6_stats`, nearest-rank p50/p95/p99).
+    A candidate that produces no sample has `ok=false` and huge p-values so
+    comparisons fail.
+  - `permissions(cand) within permissions(current)` compares the declared
+    `uses` vectors with `m4_tool_grants`; `permissions(cand)` alone is the
+    list of candidate uses.
+  - `review_approved` reads `<registry>/approvals.txt`; `tempo tool approve
+    <name> <version> <reviewer> [reason]` appends a line bound to the current
+    registered fingerprint of that name+version, and the gate is true only
+    when name, version, and candidate fingerprint all match. Approving an
+    unregistered version fails.
+  - `canary("name")` reads `<registry>/canary-<tool>.txt` recorded by `tempo
+    tool canary <name> ok|fail|unverified|latency:<ms>` (`ok|ms` lines);
+    `error_rate = fail/total`, `verified_rate = ok/total`, `latency_p95` is
+    the nearest-rank p95 of the latency column in ms; an empty signal file
+    yields zeros and zero samples.
+  - `all_gates_pass` is true only when every gate expression evaluated true.
+- **Candidate isolation.** Candidate suites execute in
+  `<registry>/candidates/<tool>/<version>/{mem,state,fs}` with
+  `TEMPO_MEMORY_DIR`, `TEMPO_STATE_DIR`, and `TEMPO_M4_FS_ROOT` set to those
+  directories, `TEMPO_WORKFLOW_RUN=candidate`, empty grants, and
+  `TEMPO_INPROC_TOOLS=1` (candidate tests call their own tool in-process inside
+  the sandbox process). Candidate benchmark/execution workers use separate
+  persistent worker directories under `/tmp/tempo-m6-cand-workers/<hash>` with
+  the same sandbox memory/state/fs variables, and are cleaned up after the
+  run. Because the child process never sees the production memory or state
+  directories, a candidate memory read cannot see production data; the native
+  isolation test writes a production value, runs the candidate, proves the
+  candidate suite returns `isolated`, proves the value is absent from the
+  candidate sandbox, and proves production memory still holds it.
+- **Promotion, rejection, rollback, audit.** `tempo tool revise` registers the
+  candidate version (`state: candidate`), evaluates gates, then evaluates the
+  `promote ... when` expression (`all_gates_pass`, `review_approved`, `and`,
+  `or`, `not`). If any gate or the promote condition is false or
+  `else keep current` is absent (the checker already requires it), nothing is
+  activated; a `rejected` JSON line is appended to `<registry>/audit.log`
+  with time, actor (`TEMPO_ACTOR` or `owner`), tool, action, from/to version
+  and fingerprint, gate results, bench summary, schema diff, and reason, and
+  the CLI exits 1. On promotion the candidate is activated via
+  `m4_reg_activate`/`m4_reg_save`, a `promoted` audit line is appended, and an
+  armed line
+  `armed|tool|trusted_version|trusted_fp|cand_version|cand_fp|canary_name|metric|op|threshold`
+  is written to `<registry>/revise-state.txt`. `tempo tool canary <name>
+  <ok|fail|unverified|latency:ms>` records the signal, computes the canary
+  statistics for that tool, and for each armed line whose condition is true
+  activates the trusted version again, appends a `rolled_back` audit line
+  (from candidate to trusted), and removes that armed line; the file is
+  emptied when no lines remain. `--dry-run` prints candidate, gates,
+  promote/else/rollback lines and `dry-run: no changes made` without creating
+  registry files, candidate directories, approvals, or audit entries.
+- **Model adapter.** `model.ask` is evaluated by `m6_eval_model_ask`
+  (`src/m6_eval.blood`) and checked by `m6_check_model_call`
+  (`src/m6_check.blood`). The default `local` provider is a deterministic fake
+  provider: `m6_fake_answer_json` synthesizes JSON from the output type
+  (`text` -> `"ok"`, `int` -> `1`, records/enums/aliases recurse), and
+  `TEMPO_FAKE_MODEL_OUTPUT` overrides the answer when set. The answer string
+  is parsed with `m4_json_parse` and validated against the declared output
+  type with `m4_jval_to_value` before an `Outcome.Ok` is returned; invalid
+  JSON, missing required fields, unknown fields, and wrong types return
+  `Err(InvalidOutput(...))` with `retryable: false` (the program never sees
+  the raw answer). A provider whose name starts with `remote` is denied
+  (`Err(Denied)`, not retryable) unless `model.use` is in the function/agent
+  uses or the runtime grants and `TEMPO_MODEL_SECRET` is non-empty; with the
+  secret it validates `TEMPO_FAKE_MODEL_OUTPUT` if set, otherwise returns
+  `Err(Unavailable(... no endpoint configured))`. No remote transport is
+  implemented. No real local model endpoint was reachable in this sandbox
+  (`127.0.0.1:11434` refused; no `ollama` or `llama-server` binary), so only
+  the fake local provider and the remote gate/validation path with a fake
+  answer are tested.
+- **Retry policy.** `retry(attempts:, backoff:, base:, on:) { block }` evaluates
+  the block up to `max(1, attempts)` times. A block result is retried when it
+  is `Err`, or when it throws and the failure is retryable (or `on: "all"`).
+  Retryable means `Failure.retryable` is true or kind is `Internal`,
+  `Unavailable`, `Timeout`, `RateLimited`, or `Storage`. Delays:
+  `none` -> 0, `fixed` -> `base`, `exponential` -> `base * 2^(attempt-1)`
+  (capped near 3e18 ns). On success the block's `Ok` outcome is returned as
+  is and a plain value is wrapped in `Ok`; on exhausted failure the last
+  `Err`/thrown failure is returned as an `Err` outcome. `retry_delay(attempt,
+  backoff, base)` returns the same delay as a duration; `is_retryable(x)`
+  returns the boolean predicate above.

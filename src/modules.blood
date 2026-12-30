@@ -887,6 +887,7 @@ pub fn mod_rw_prog(prog: Program, c: ModCtx) -> Program fails { Raised } {
         consts: consts,
         tests: tests,
         mems: Vec.new(),
+        revises: Vec.new(),
         stmts: stmts,
     }
 }
@@ -969,6 +970,7 @@ pub fn mod_link_inner(entry: str, files: Vec<(str, str)>) -> Program fails { Rai
                 consts: only.consts.clone(),
                 tests: only.tests.clone(),
                 mems: only.mems.clone(),
+                revises: only.revises.clone(),
                 stmts: only.stmts.clone(),
             }
         }
@@ -1076,6 +1078,7 @@ pub fn mod_link_inner(entry: str, files: Vec<(str, str)>) -> Program fails { Rai
         consts: out_consts,
         tests: out_tests,
         mems: Vec.new(),
+        revises: Vec.new(),
         stmts: out_stmts,
     }
 }

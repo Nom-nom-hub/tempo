@@ -331,3 +331,62 @@ prints. It is generated from the declaration; it cannot drift from the code.
   pipeline failures (including a side-effect file proving precondition failure
   happens before the body), MCP over stdio, cross-project package enable/deny,
   table memory config, and `tool bench`.
+
+## 7.10 M6 implementation notes
+
+The M6 implementation covers the single-name, selected-candidate subset of
+§7.7; where this section and §7.7 differ, this section is what the code does.
+
+- **Commands.** `tempo tool revise <name> [--dry-run] [--candidate <label>]
+  [path]` loads the package/program at `path` (default `.`), finds the `revise`
+  block(s) for `<name>` (all blocks whose tool matches; with `--candidate
+  <label>` the block containing that candidate, otherwise the first block and
+  its first candidate), resolves the candidate source path relative to the
+  package/source location, registers the candidate as a new version with
+  state `candidate`, and evaluates its gates. `--dry-run` prints the trusted
+  active version and fingerprint, the candidate label/source/version, each
+  gate expression text, the promote/else/rollback lines, and `dry-run: no
+  changes made`; it does not write the registry, approvals, canary file,
+  audit log, or candidate sandbox.
+- **Gate evidence.** `tests`/`verified` run `tempo m6-suite` on the candidate
+  source in a sandboxed child (see `docs/04-semantics.md` §4.16);
+  `bench` measures the candidate sandboxed worker against the trusted worker
+  pipeline with 1 warmup + 5 samples and reports nearest-rank p50/p95/p99 in
+  nanoseconds; `permissions` compares declared `uses` with `m4_tool_grants`;
+  `review_approved` checks `<registry>/approvals.txt` entries written by
+  `tempo tool approve <name> <version> <reviewer> [reason]` (bound to
+  name+version+fingerprint); `canary("name")` computes `error_rate`,
+  `latency_p95` (ms), and `verified_rate` from `<registry>/canary-<tool>.txt`
+  written by `tempo tool canary <name> <ok|fail|unverified|latency:ms>`.
+  Candidate bench inputs are derived from the parameter types (`text` ->
+  `"x"`, `int` -> `1`, `bool` -> `true`, records recursively); the benchmark
+  gate itself is still a normal expression such as
+  `bench("b").p95 <= current.bench("b").p95 * 100.0`.
+- **Promotion and audit.** All gates plus the `promote ... when` expression
+  must be true. Promotion activates the candidate, appends a `promoted` line
+  to `<registry>/audit.log` (JSON: `time_ns`, `actor`, `tool`, `action`,
+  `from_version`, `to_version`, `from_fingerprint`, `to_fingerprint`, `gates`,
+  `bench`, `schema_diff`, `reason`), and arms `<registry>/revise-state.txt`.
+  Rejection leaves the trusted version active, appends a `rejected` line with
+  the gate results and first failing reason, and exits 1. `tempo tool canary
+  <name> <signal>` records the signal; if an armed rollback condition on the
+  tool becomes true it activates the trusted version, appends a `rolled_back`
+  line, and clears the armed line. The audit log therefore shows both the
+  promotion and the rollback.
+- **`tempo tool approve`** refuses an unknown name/version and requires a
+  reviewer; the optional reason is recorded in the approvals file.
+- **Example.** `examples/m6/` demonstrates the full loop: register `classify`
+  v1.0.0, `tool revise classify --dry-run`, a rejected candidate
+  (`classify_bad` fails tests/verified/bench), approve then promote
+  `classify_good` to `2.0.0-rc.2`, then `tool canary classify fail` rolls
+  back to `1.0.0`. The example notes show the exact command order (a candidate
+  must have been registered by a first `revise` run before `tool approve` can
+  bind its fingerprint).
+- **Limits.** Registry-backed revise/approve/canary/rollback are native-build
+  commands (VM tests cover the pure gate evaluator, rollback specs, stats,
+  audit JSON, model validation, retry helpers, and diagnostic codes; the
+  example itself runs on both engines). One candidate is evaluated and
+  promoted per `revise` invocation (select with `--candidate`); competing
+  candidates are not ranked. Candidate suites must be named and callable from
+  a `test` block (use `test <tool> "<suite>"` when the tool has `uses` rows).
+  Remote model transport is not implemented.
