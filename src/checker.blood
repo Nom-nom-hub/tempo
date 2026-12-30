@@ -14,6 +14,7 @@ pub enum Ty {
     Text
     Fail
     Maybe(Ty)
+    Task(Ty)
     List(Ty)
     Map(Ty, Ty)
     Outcome(Ty, Ty)
@@ -101,6 +102,10 @@ pub fn ty_str(t: Ty) -> str {
         .Maybe(inner) => {
             let s = ty_str(inner)
             "maybe<${s}>"
+        },
+        .Task(inner) => {
+            let s = ty_str(inner)
+            "Task<${s}>"
         },
         .List(inner) => {
             let s = ty_str(inner)
@@ -223,6 +228,11 @@ pub fn compat(a: Ty, b: Ty) -> bool {
         },
         .Maybe(x) => match b {
             .Maybe(y) => compat(x, y),
+            .Any => true,
+            _ => false,
+        },
+        .Task(x) => match b {
+            .Task(y) => compat(x, y),
             .Any => true,
             _ => false,
         },
@@ -408,8 +418,10 @@ pub fn is_builtin_fn_name(name: str) -> bool {
 pub fn resolve_type(ctx: Ctx, te: TypeExpr, depth: u64) -> Ty fails { Raised } {
     match te {
         .Named { name, args, line, col } => resolve_named(ctx, name, args, line, col, depth)?,
-        .Fn { line, col, .. } => {
-            fail cerr("E_UNSUPPORTED", "function types are not supported in M1", line, col)
+        .Fn { .. } => {
+            // M3: function values are first-class; a function type is carried
+            // as `any` and calls through it are checked at run time.
+            Ty.Any
         },
         .Record { fields, .. } => {
             let out: Vec<(str, Ty)> = Vec.new()
@@ -529,9 +541,22 @@ pub fn resolve_named(ctx: Ctx, name: str, args: Vec<TypeExpr>, line: u64, col: u
         }
         fail cerr("E_REF", "unknown agent '${an}' (agent declarations arrive in M5)", line, col)
     }
-    if name == "Task" || name == "Channel" || name == "Stream" || name == "Tool"
-        || name == "Session" || name == "Table" || name == "any" {
-        fail cerr("E_UNSUPPORTED", "type '${name}' is not supported in M2", line, col)
+    if name == "any" {
+        if args.len() > 0u64 {
+            fail cerr("E_TYPE", "type 'any' takes no type arguments", line, col)
+        }
+        return Ty.Any
+    }
+    if name == "Task" {
+        if args.len() != 1u64 {
+            fail cerr("E_ARITY", "type 'Task' takes 1 type argument, got ${args.len()}", line, col)
+        }
+        let inner = resolve_type(ctx, args[0u64].clone(), depth)?
+        return Ty.Task(inner)
+    }
+    if name == "Channel" || name == "Stream" || name == "Tool"
+        || name == "Session" || name == "Table" {
+        fail cerr("E_UNSUPPORTED", "type '${name}' is not supported in M3", line, col)
     }
     if is_error_kind(name.clone()) {
         // Error kinds are values; accept them as a Failure annotation.
