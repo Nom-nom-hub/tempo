@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tempo 0.1.0 documentation</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+<a class="brand" href="index.html">Tempo</a>
+<nav aria-label="Site">
+<a href="install.html">Install</a>
+<a href="quickstart.html">Quickstart</a>
+<a href="language.html">Language</a>
+<a href="tools.html">Tools</a>
+<a href="agents.html">Agents</a>
+<a href="security.html">Security</a>
+</nav>
+</header>
+<main>
+<h1>Tempo 0.1.0</h1>
+<p>Tempo is a scripting language for agent workflows. It has built-in support for parallel work, typed tools, agents, durable memory, verified results, and capability-scoped system access. The compiler and runtime are written in Blood.</p>
+<p class="note">Current release: 0.1.0. This site is a small guide to the project docs. The full source and specs are in the <a href="https://github.com/Nom-nom-hub/tempo">GitHub repository</a>.</p>
+<h2>Start here</h2>
+<ul>
+<li><a href="install.html">Install</a> the prebuilt binary for Linux, macOS, or Windows. Check the toolchain with <code>tempo doctor</code>.</li>
+<li><a href="quickstart.html">Quickstart</a>: run a program, check a file, and run tests.</li>
+<li><a href="language.html">Language reference</a>: grammar, types, and evaluation rules.</li>
+<li><a href="tools.html">Tools</a>: typed tool declarations, the registry, MCP, and gated tool evolution.</li>
+<li><a href="agents.html">Agents</a>: workflows, agent instances, mailboxes, and memory.</li>
+<li><a href="security.html">Security</a>: grants, path sandbox, worker isolation, and the M7 review.</li>
+</ul>
+<h2>What is in 0.1</h2>
+<table>
+<tr><th>Area</th><th>Status</th></tr>
+<tr><td>Language core</td><td>Parser, type checker, evaluator, bytecode VM, modules, packages.</td></tr>
+<tr><td>Runtime</td><td>Capability engine, scheduler, parallel/race/timeout, task spawn, tool workers.</td></tr>
+<tr><td>Tools</td><td>Schema generation, on-disk registry, pipeline, persistent workers, MCP server.</td></tr>
+<tr><td>Workflows and agents</td><td>Journal and resume, agent instances, mailboxes, table and session memory, migrations.</td></tr>
+<tr><td>Evolution</td><td>Gated <code>revise</code>, review approval, canary rollback, audit log, model adapter with fake local provider.</td></tr>
+<tr><td>Hardening</td><td>Security review fixes, <code>tempo doctor</code>, CI matrix, 0.1.0 release.</td></tr>
+</table>
+<h2>Limits</h2>
+<p>0.1.0 is an early release. Linux x86-64, macOS 15 arm64, and Windows x86-64 pass the <a href="https://github.com/Nom-nom-hub/tempo/actions/runs/52778045756">CI matrix</a> with zero failed tests. Windows x86-64 has one skipped native test (task cancellation): task start and cancel use POSIX shell tools, and task cancellation does not kill a process group on Windows yet. The detail is in the <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/12-platform.md">platform notes</a>. Windows was tested on a hosted runner, not a physical Windows machine. Read <a href="security.html">Security</a> for open items, including the lack of HTTPS/TLS and OS-level sandbox confinement.</p>
+</main>
+<footer>
+<p>Tempo 0.1.0 documentation. See the <a href="https://github.com/Nom-nom-hub/tempo">repository</a>, <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/13-roadmap.md">roadmap</a>, and <a href="https://github.com/Nom-nom-hub/tempo/releases">releases</a>.</p>
+</footer>
+</body>
+</html>

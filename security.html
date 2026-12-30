@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+<a class="brand" href="index.html">Tempo</a>
+<nav aria-label="Site">
+<a href="install.html">Install</a>
+<a href="quickstart.html">Quickstart</a>
+<a href="language.html">Language</a>
+<a href="tools.html">Tools</a>
+<a href="agents.html">Agents</a>
+<a href="security.html">Security</a>
+</nav>
+</header>
+<main>
+<h1>Security</h1>
+<p>The security model is specified in <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/10-security.md">docs/10-security.md</a>. The M7 review in <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/14-security-review.md">docs/14-security-review.md</a> goes through each claim and lists every fixed and open item.</p>
+<h2>Default is no authority</h2>
+<p>Code without grants can compute, print, and use values passed to it. It cannot read files, open sockets, start processes, read environment variables, use secrets, or call a model. Each operation needs a declared atom in <code>uses</code> and a matching grant from the package manifest and host.</p>
+<table>
+<tr><th>Atom</th><th>Authority</th></tr>
+<tr><td><code>fs.read</code>, <code>fs.write</code>, <code>fs.delete</code></td><td>Filesystem operations under granted roots. The three atoms are separate.</td></tr>
+<tr><td><code>process.spawn</code></td><td>Start an allowlisted executable with an argument vector (no shell string).</td></tr>
+<tr><td><code>env.read</code></td><td>Read named environment variables.</td></tr>
+<tr><td><code>net.get</code>, <code>net.post</code></td><td>Network calls to granted targets (current real transport is plain TCP HTTP to <code>ip:port</code>).</td></tr>
+<tr><td><code>clock.now</code>, <code>random</code></td><td>Read time and randomness.</td></tr>
+<tr><td><code>memory.*</code></td><td>Read, write, delete, or query declared memory namespaces.</td></tr>
+<tr><td><code>model.use</code></td><td>Call a model adapter.</td></tr>
+<tr><td><code>secret</code>, <code>secret.reveal</code></td><td>Secret handles and reveal. Not implemented in 0.1.0.</td></tr>
+</table>
+<h2>Fixes in M7</h2>
+<ul>
+<li><strong>Path sandbox:</strong> the real filesystem layer resolves the target and the sandbox root, then checks physical containment. A symlink that leaves the root is denied with <code>Denied</code>.</li>
+<li><strong>Delete authority:</strong> <code>fs.delete</code> now requires the <code>fs.delete</code> atom in the checker and runtime. <code>fs.write</code> no longer authorizes delete.</li>
+<li><strong>MCP grants:</strong> <code>tools/call</code> uses host grants from <code>TEMPO_MCP_GRANTS</code> (default empty), not the tool's own <code>uses</code>.</li>
+<li><strong>MCP stream bound:</strong> a request line above 1,048,576 bytes gets a JSON-RPC error and the server exits with code 1.</li>
+<li><strong>Git dependency fetch:</strong> repository and tag names are validated, and git is started with an argument vector rather than through a shell.</li>
+<li><strong>Child environment:</strong> <code>process.run</code> passes only <code>PATH</code> to the child, never the parent's other variables.</li>
+<li><strong>Host paths:</strong> real host call sites pick path rules from the current target OS instead of assuming Linux.</li>
+</ul>
+<h2>Still open in 0.1.0</h2>
+<ul>
+<li>No HTTPS or TLS. <code>pkg/tls</code> is not used. The real network layer is plain HTTP over TCP to numeric <code>ip:port</code> addresses with no DNS resolution, no redirect handling, and no certificate checks.</li>
+<li>No OS-level confinement (seccomp, namespaces, macOS sandbox, or Windows Job Objects). Worker and task termination use POSIX <code>/bin/sh</code> scripts, so those paths do not work on Windows.</li>
+<li>Process output, worker memory, and file-descriptor limits are not enforced.</li>
+<li>Secrets are a stub: <code>secret.get</code> returns <code>***</code>; there is no key store or reveal operation.</li>
+<li>Registry and lock fingerprints are 64-bit FNV-1a, not cryptographic signatures. Registry signatures are not implemented.</li>
+<li>Capability audit records are in memory only. The M6 audit log is a file with unlocked read-modify-write append.</li>
+<li>CLI <code>tempo tool call</code> still defaults caller grants to the tool's <code>uses</code> for local use. MCP does not.</li>
+<li>Host grant files, named profiles, and interactive <code>tempo run --ask</code> are not implemented; authority comes from package <code>grants</code> and environment overrides.</li>
+</ul>
+<h2>Tests</h2>
+<p>Each fixed finding has a test that fails before the fix and passes after. The M7 tests are in <code>src/m7_tests.blood</code> (VM) and <code>src/m7_real_tests.blood</code> (native). Run them with <code>blood test --engine vm -k "m7 unit"</code> and <code>blood test --engine native -k "m7 real"</code>.</p>
+</main>
+<footer><p><a href="index.html">Back to index</a></p></footer>
+</body>
+</html>

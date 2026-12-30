@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Language reference</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+<a class="brand" href="index.html">Tempo</a>
+<nav aria-label="Site">
+<a href="install.html">Install</a>
+<a href="quickstart.html">Quickstart</a>
+<a href="language.html">Language</a>
+<a href="tools.html">Tools</a>
+<a href="agents.html">Agents</a>
+<a href="security.html">Security</a>
+</nav>
+</header>
+<main>
+<h1>Language reference</h1>
+<p>Tempo files use the <code>.tempo</code> suffix. The full grammar, type system, and evaluation rules are in <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/03-grammar.md">docs/03-grammar.md</a>, <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/05-types.md">docs/05-types.md</a>, and <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/04-semantics.md">docs/04-semantics.md</a>.</p>
+<h2>Core forms</h2>
+<ul>
+<li><code>fn name(a: int) -&gt; int { ... }</code>: pure function. Add <code>uses ...</code> to declare capabilities.</li>
+<li><code>let</code>, assignment, <code>if</code>/<code>else</code>, <code>when</code>, <code>while</code>, <code>for</code>, <code>return</code>, <code>raise</code>, <code>verify</code>.</li>
+<li>Records, enums, <code>type</code> aliases, lists, maps, <code>maybe&lt;T&gt;</code>, and <code>Outcome&lt;T, E&gt;</code>.</li>
+<li><code>?</code> propagates an error; <code>??</code> supplies a fallback; <code>is</code> matches a variant.</li>
+<li><code>test "name" { ... }</code> declares a test run by <code>tempo test</code>.</li>
+</ul>
+<h2>Parallel work</h2>
+<pre><code>parallel(limit: 2) {
+    a: first_task(),
+    b: second_task(),
+}
+race { fast: fast_task(), slow: slow_task() }
+timeout(100ms) { work() }
+sequence { first(); then(); }
+gather(tasks)
+first_ok(tasks)</code></pre>
+<p>See <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/06-parallel.md">docs/06-parallel.md</a> for cancellation, budgets, and virtual time in tests.</p>
+<h2>Outcome and failures</h2>
+<pre><code>when result {
+    ok(value) =&gt; print("ok: ${value}"),
+    err(reason) =&gt; print("failed: ${reason}"),
+}</code></pre>
+<p>Standard failure kinds include <code>Denied</code>, <code>Limit</code>, <code>Timeout</code>, <code>Unavailable</code>, <code>InvalidInput</code>, <code>InvalidOutput</code>, and <code>Conflict</code>. Diagnostics use the form <code>path:line:col: error[CODE]: message</code>.</p>
+<h2>Capabilities in code</h2>
+<pre><code>fn read_config() -&gt; Outcome&lt;text, Failure&gt;
+    uses fs.read("config/*.json")
+{
+    fs.read("config/app.json")
+}</code></pre>
+<p>A function without <code>uses</code> has no authority. Checker errors use <code>E_CAP</code>. The runtime checks grants again at every call boundary.</p>
+<h2>Modules and packages</h2>
+<p>Use <code>module a.b</code> and <code>import a.b as c</code> to link files. A package has <code>tempo.pkg</code> (name, version, entry, dependencies, enabled tools, grants) and <code>tempo.lock</code> with dependency fingerprints. See <a href="tools.html">Tools</a>.</p>
+<h2>Tests and reports</h2>
+<p><code>verified { ... }</code> produces a <code>Report</code> with <code>checks</code> entries named <code>verify@L&lt;line&gt;:C&lt;col&gt;</code> and <code>tool:&lt;name&gt;</code>. <code>retry(attempts:, backoff:, base:, on:) { ... }</code> retries an outcome or raised failure.</p>
+</main>
+<footer><p><a href="index.html">Back to index</a></p></footer>
+</body>
+</html>

@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agents, workflows, and memory</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+<a class="brand" href="index.html">Tempo</a>
+<nav aria-label="Site">
+<a href="install.html">Install</a>
+<a href="quickstart.html">Quickstart</a>
+<a href="language.html">Language</a>
+<a href="tools.html">Tools</a>
+<a href="agents.html">Agents</a>
+<a href="security.html">Security</a>
+</nav>
+</header>
+<main>
+<h1>Agents, workflows, and memory</h1>
+<p>Workflows, agents, and durable memory are described in <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/08-agents.md">docs/08-agents.md</a> and <a href="https://github.com/Nom-nom-hub/tempo/blob/m7-hardening-release-0.1/docs/09-memory.md">docs/09-memory.md</a>.</p>
+<h2>Workflows</h2>
+<p>A <code>workflow</code> runs <code>step</code> blocks. Each completed step is committed to a journal, so a killed run resumes from the last committed step.</p>
+<pre><code>workflow flow(tag: text) -&gt; Outcome&lt;text, Failure&gt; {
+    verified {
+        step prepare {
+            print("preparing ${tag}")
+        }
+        step finish {
+            print("finished ${tag}")
+        }
+        "done ${tag}"
+    }
+}</code></pre>
+<p>Inspect runs with <code>tempo workflow list</code> and <code>tempo workflow show &lt;name&gt;</code>. State is stored under <code>TEMPO_STATE_DIR</code>.</p>
+<h2>Agents</h2>
+<p>An <code>agent</code> declares tasks and functions. Start an instance with <code>worker.start(name:, steps:)</code>, then call <code>handle(...)</code> or another task. Instances have status, a step budget, and stop control.</p>
+<pre><code>agent worker
+    purpose "Handle one note."
+    uses memory.read("team.notes"), memory.write("team.notes")
+    model none
+{
+    task handle(inst: text, id: text, text: text) -&gt; text
+        uses memory.read("team.notes"), memory.write("team.notes")
+    {
+        "${inst}: ${text}"
+    }
+}</code></pre>
+<ul>
+<li><strong>Mailboxes:</strong> <code>send</code>, <code>receive(duration)</code>, <code>mailbox_post</code>, and <code>mailbox_take</code>. Messages are file-backed and FIFO.</li>
+<li><strong>Shared context:</strong> <code>ctx_set</code> and <code>ctx_get</code> for tasks in the same workflow run.</li>
+<li><strong>Budgets:</strong> a step budget stops the instance with <code>Limit(... budget exhausted ...)</code>.</li>
+<li><strong>Inspect:</strong> <code>tempo agent list</code> and <code>tempo agent show &lt;name&gt;</code>.</li>
+</ul>
+<h2>Durable memory</h2>
+<p>Declare a <code>memory</code> with a namespace, kind, and access policy. Table memory maps typed keys to records; session memory is scoped to a run and can expire.</p>
+<pre><code>memory notes
+    kind table of Note keyed by id
+    namespace "team.notes"
+    allow read { main }
+    allow write { main }</code></pre>
+<ul>
+<li><strong>Writes:</strong> <code>put</code>, <code>remove</code>, <code>put_if_absent</code>, and <code>put_if_version</code> for optimistic concurrency.</li>
+<li><strong>Reads:</strong> <code>get</code>, <code>find</code>, <code>list</code>, <code>count</code>, <code>keys</code>, and <code>version_of</code>.</li>
+<li><strong>Migrations:</strong> <code>version N</code> and <code>migrate A -&gt; B { ... }</code>; older code receives <code>Conflict</code>.</li>
+<li><strong>Storage:</strong> locked file backend under <code>TEMPO_MEMORY_DIR</code> (default <code>/tmp/tempo-m3-memory</code>) with namespace prefix <code>TEMPO_MEMORY_NS_PREFIX</code>.</li>
+<li><strong>Inspect:</strong> <code>tempo memory list</code> and <code>tempo memory show &lt;namespace&gt;</code>.</li>
+</ul>
+<h2>Model calls</h2>
+<p><code>model.ask(prompt, output: TypeName)</code> validates the answer against a declared type before the program receives it. The default local provider is deterministic and is the only provider tested in 0.1.0. Remote providers are gated by <code>model.use</code> and <code>TEMPO_MODEL_SECRET</code>, but remote transport is not implemented yet.</p>
+</main>
+<footer><p><a href="index.html">Back to index</a></p></footer>
+</body>
+</html>
