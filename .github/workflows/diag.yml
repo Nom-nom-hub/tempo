@@ -24,6 +24,15 @@ jobs:
           fi
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld
+      - name: build
+        shell: bash
+        run: |
+          set -e
+          cd src
+          BLOOD_CC=clang blood build -o "$RUNNER_TEMP/tempo-bin"
+          cp "$RUNNER_TEMP/tempo-bin" /tmp/tempo-bin
+          chmod +x /tmp/tempo-bin
+          /tmp/tempo-bin version
       - name: native
         shell: bash
         run: |
@@ -34,5 +43,5 @@ jobs:
           grep -E '^listed=' "$RUNNER_TEMP/native.log" | tail -1
           echo "--- non-listing lines ---"
           grep -v -E '^(tempo\.|refused )' "$RUNNER_TEMP/native.log" | head -80
-          echo "--- context ---"
-          grep -n -B2 -A8 -E 'fail cases|blood failure|assert failed' "$RUNNER_TEMP/native.log" | head -160
+          echo "--- failed names ---"
+          awk '/^tempo\./ {name=$0} /fail cases/ {print "FAILED: " name}' "$RUNNER_TEMP/native.log" | head -40
