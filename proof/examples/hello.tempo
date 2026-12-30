@@ -1,0 +1,6 @@
+# Tempo proof example: hello.
+fn greet(name: text) -> text {
+    "hello, ${name}"
+}
+
+print(greet("agent"))

@@ -1,0 +1,53 @@
+# Tempo proof example: race, parallel, all, timeout, and sequence in one script.
+
+fn slow(tag: text, delay: duration) -> text {
+    sleep(delay)
+    tag
+}
+
+fn fetch_docs() -> text {
+    slow("docs", 20ms)
+}
+
+fn fetch_logs() -> text {
+    slow("logs", 10ms)
+}
+
+fn compose(a: text, b: text) -> text {
+    a + "+" + b
+}
+
+# race: both arms start; "fast" finishes at 5ms, "slow" is cancelled and joined.
+let winner = race {
+    slow("slow", 40ms),
+    slow("fast", 5ms),
+}?
+
+# parallel: independent arms run together; each field is an Outcome.
+let batch = parallel(limit: 2) {
+    docs: fetch_docs(),
+    logs: fetch_logs(),
+}
+
+# all: fail-fast; all arms must succeed to produce plain values.
+let merged = all {
+    left: batch.docs?,
+    right: batch.logs?,
+}
+
+# timeout: returns err(Timeout) when the body misses its deadline.
+let late = timeout(15ms) {
+    slow("never", 80ms)
+}
+
+# sequence: ordered, traced steps; ? stops at the first failure.
+let report = sequence {
+    let text = compose(merged.left, merged.right)
+    verify text == "docs+logs" else raise "unexpected merge order"
+    text
+}?
+
+print(report)
+print(batch.logs)
+print(late)
+print(winner)
