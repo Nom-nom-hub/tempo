@@ -1,0 +1,276 @@
+namespace tempo
+
+// M2 CLI tests: package check/run/test/schema, capability rejection, lock
+// integrity, pkg helper logic, and the new argument parser. Pure functions only.
+
+priv fn m2c_manifest(grants: str) -> str {
+    "Package {\n    name: \"checkout\"\n    version: \"0.1.0\"\n    entry: \"src/main.tempo\"\n    dependencies: [\n        { name: \"shared\", source: \"path:deps/shared\", version: \"0.1.0\" },\n    ]\n    enabled_tools: [\"format_total\"]\n    grants: [${grants}]\n}\n"
+}
+
+priv fn m2c_main() -> str {
+    r#"import shared.calc as calc
+
+tool format_total(amount: int, currency: text = "USD") -> text
+    version 1.0.0
+    purpose "Format an order total as text."
+    uses fs.read("docs/**")
+    raises ToolError
+    requires amount >= 0
+    ensures result != ""
+{
+    let doubled = calc.double(amount)
+    "${doubled} ${currency}"
+}
+
+let total = format_total(21)
+print(total ?? "unexpected")
+print(total.report.verified)
+
+test format_total "formats a total with the default currency" {
+    let answer = format_total(21)
+    when answer {
+        ok(text) => {
+            verify text == "42 USD" else raise "wrong total: ${text}"
+        },
+        err(reason) => {
+            raise "unexpected failure: ${reason.message}"
+        },
+    }
+}
+
+test format_total "rejects a negative amount" {
+    let answer = format_total(-1)
+    verify answer is err(PreconditionFailed) else raise "negative totals must be rejected"
+}
+"#
+}
+
+priv fn m2c_calc(extra: str) -> str {
+    "module calc\nfn double(x: int) -> int {\n    x * 2\n}\n${extra}\n"
+}
+
+priv fn m2c_dep_pkg() -> str {
+    r#"Package {
+    name: "shared"
+    version: "0.1.0"
+    entry: "calc.tempo"
+}
+"#
+}
+
+priv fn m2c_dep_files(calc_src: str) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push(("calc.tempo".clone(), calc_src.clone()))
+    files.push(("tempo.pkg".clone(), m2c_dep_pkg()))
+    files
+}
+
+priv fn m2c_pf(grants: str, calc_src: str, with_lock: bool, lock_override: str) -> PkgFiles {
+    let msrc = m2c_manifest(grants)
+    let manifest = match pkg_parse_manifest(msrc) {
+        .Ok(m) => m,
+        .Err(_) => PkgManifest { name: "", version: "", entry: "", deps: Vec.new(), enabled_tools: Vec.new(), grants: Vec.new() },
+    }
+    let main_files: Vec<(str, str)> = [("src/main.tempo".clone(), m2c_main())]
+    let dep_files: Vec<(str, Vec<(str, str)>)> = [("shared".clone(), m2c_dep_files(calc_src))]
+    let lock_src: Option<str> = .None
+    if with_lock {
+        let lock = pkg_make_lock(manifest.clone(), dep_files.clone())
+        if lock_override != "" {
+            lock_src = .Some(lock_override.clone())
+        } else {
+            lock_src = .Some(lock)
+        }
+    }
+    PkgFiles { manifest: manifest, main_files: main_files, dep_files: dep_files, lock_src: lock_src }
+}
+
+test "m2 cli: package check, run, test, and tool schema" {
+    let pf = m2c_pf("\"fs.read(\\\"docs/**\\\")\"".clone(), m2c_calc("".clone()), true, "".clone())
+    let ck = pcmd_check_pkg(pf.clone())
+    assert ck.code == 0u8
+    assert ck.err == ""
+    provide { std.tasks.Tasks.Deterministic } {
+        let run = pcmd_run_pkg(pf.clone())
+        assert run.code == 0u8
+        assert run.out == "42 USD\ntrue\n"
+        assert run.err == ""
+        let t = pcmd_test_pkg(pf.clone())
+        assert t.code == 0u8
+        assert t.out.contains("ok   src/main.tempo: format_total: formats a total with the default currency [stubs: fs.read(\"docs/**\")]")
+        assert t.out.contains("ok   src/main.tempo: format_total: rejects a negative amount [stubs: fs.read(\"docs/**\")]")
+        assert t.out.contains("2 passed, 0 failed, 2 total")
+    }
+    let sch = pcmd_tool_schema_pkg(pf.clone(), "format_total".clone())
+    assert sch.code == 0u8
+    assert sch.out.contains("\"name\": \"format_total\"")
+    assert sch.out.contains("\"properties\"")
+    assert sch.out.contains("\"currency\"")
+    let bad = pcmd_tool_schema_pkg(pf.clone(), "nope".clone())
+    assert bad.code == 2u8
+    assert bad.err.contains("error[E_TOOL]")
+}
+
+test "m2 cli: package rejects an ungranted capability before running" {
+    let pf = m2c_pf("".clone(), m2c_calc("".clone()), true, "".clone())
+    let ck = pcmd_check_pkg(pf.clone())
+    assert ck.code == 2u8
+    assert ck.err.contains("error[E_CAP]")
+    assert ck.err.contains("fs.read")
+    provide { std.tasks.Tasks.Deterministic } {
+        let run = pcmd_run_pkg(pf.clone())
+        assert run.code == 2u8
+        assert run.out == ""
+        assert run.err.contains("error[E_CAP]")
+    }
+}
+
+test "m2 cli: bad or missing lock fails with a clear message" {
+    let pf = m2c_pf("\"fs.read(\\\"docs/**\\\")\"".clone(), m2c_calc("".clone()), true, "".clone())
+    let tampered = m2c_pf("\"fs.read(\\\"docs/**\\\")\"".clone(), m2c_calc("fn extra() -> int { 2 }".clone()), true, "".clone())
+    let bad = PkgFiles { manifest: tampered.manifest.clone(), main_files: tampered.main_files.clone(), dep_files: tampered.dep_files.clone(), lock_src: pf.lock_src.clone() }
+    let r = pcmd_check_pkg(bad)
+    assert r.code == 2u8
+    assert r.err.starts_with("tempo.lock:")
+    assert r.err.contains("error[E_LOCK]")
+    assert r.err.contains("shared")
+    let nolock = m2c_pf("\"fs.read(\\\"docs/**\\\")\"".clone(), m2c_calc("".clone()), false, "".clone())
+    let r2 = pcmd_check_pkg(nolock)
+    assert r2.code == 2u8
+    assert r2.err.contains("error[E_LOCK]")
+    assert r2.err.contains("missing")
+    let wrong_pkg = m2c_pf("\"fs.read(\\\"docs/**\\\")\"".clone(), m2c_calc("".clone()), true, "tempo.lock v1\npackage other 0.1.0 src/main.tempo\ndep shared path:deps/shared 0.1.0 00000000\n".clone())
+    let r3 = pcmd_check_pkg(wrong_pkg)
+    assert r3.code == 2u8
+    assert r3.err.contains("error[E_LOCK]")
+}
+
+test "m2 cli: pkg lock, fetch, add, and dep checks" {
+    let pf = m2c_pf("\"fs.read(\\\"docs/**\\\")\"".clone(), m2c_calc("".clone()), false, "".clone())
+    let lock_text = pcmd_make_lock_text(pf.clone())
+    match lock_text {
+        .Ok(t) => {
+            assert t.starts_with("tempo.lock v1\npackage checkout 0.1.0 src/main.tempo\ndep shared path:deps/shared 0.1.0 ")
+            let pf_locked = PkgFiles { manifest: pf.manifest.clone(), main_files: pf.main_files.clone(), dep_files: pf.dep_files.clone(), lock_src: .Some(t.clone()) }
+            match pcmd_pkg_fetch_result(pf_locked) {
+                .Ok(out) => {
+                    assert out.contains("fetched shared (path:deps/shared)")
+                    assert !out.contains("missing")
+                },
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    match pcmd_pkg_fetch_result(pf.clone()) {
+        .Ok(out) => assert out.contains("tempo.lock is missing"),
+        .Err(_) => assert false,
+    }
+    match pcmd_pkg_add_text(m2c_manifest("\"fs.read(\\\"docs/**\\\")\"".clone()), "other".clone(), "path:deps/other".clone(), "0.2.0".clone()) {
+        .Ok(text) => {
+            assert text.contains("name: \"other\"")
+            assert text.contains("source: \"path:deps/other\"")
+            assert text.contains("version: \"0.2.0\"")
+            let parsed = pkg_parse_manifest(text)
+            match parsed {
+                .Ok(m) => assert m.deps.len() == 2u64,
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    match pcmd_pkg_add_text(m2c_manifest("\"fs.read(\\\"docs/**\\\")\"".clone()), "shared".clone(), "path:deps/shared".clone(), "0.1.0".clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_PKG",
+    }
+    match pcmd_pkg_add_text(m2c_manifest("\"fs.read(\\\"docs/**\\\")\"".clone()), "x".clone(), "http:bad".clone(), "0.1.0".clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_PKG",
+    }
+    let gh = m2c_pf("\"fs.read(\\\"docs/**\\\")\"".clone(), m2c_calc("".clone()), false, "".clone())
+    let ghm = PkgManifest { name: gh.manifest.name.clone(), version: gh.manifest.version.clone(), entry: gh.manifest.entry.clone(), deps: [PkgDep { name: "remote".clone(), source: "github:acme/tools@v1".clone(), version: "1.0.0".clone() }], enabled_tools: Vec.new(), grants: Vec.new() }
+    let ghf = PkgFiles { manifest: ghm, main_files: gh.main_files.clone(), dep_files: Vec.new(), lock_src: .None }
+    match pcmd_make_lock_text(ghf) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.code == "E_PKG"
+            assert e.message.contains("github")
+        },
+    }
+    let dep = PkgDep { name: "shared".clone(), source: "path:deps/shared".clone(), version: "0.1.0".clone() }
+    match pcmd_check_dep_pkg(dep.clone(), .Some(m2c_dep_pkg())) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let wrong = PkgDep { name: "shared".clone(), source: "path:deps/shared".clone(), version: "9.9.9".clone() }
+    match pcmd_check_dep_pkg(wrong, .Some(m2c_dep_pkg())) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "E_PKG",
+    }
+}
+
+test "m2 cli: tool schema from a single file and argument parsing" {
+    let src = "tool double(n: int) -> int\n    version 1.0.0\n    purpose \"Double a number.\"\n{\n    n * 2\n}\n"
+    let r = pcmd_tool_schema_src("a.tempo".clone(), src.clone(), "double".clone())
+    assert r.code == 0u8
+    assert r.out.contains("\"name\": \"double\"")
+    assert r.out.contains("\"input\"")
+    let bad = pcmd_tool_schema_src("a.tempo".clone(), src.clone(), "missing".clone())
+    assert bad.code == 2u8
+    assert bad.err.contains("a.tempo:0:0: error[E_TOOL]")
+    let bad_src = pcmd_tool_schema_src("a.tempo".clone(), "fn f( {\n".clone(), "f".clone())
+    assert bad_src.code == 2u8
+    assert bad_src.err.contains("error[E_PARSE]")
+    match parse_args(["tool".clone(), "schema".clone(), ".".clone(), "format_total".clone()]) {
+        .Ok(Command.ToolSchema { path, tool }) => {
+            assert path == "."
+            assert tool == "format_total"
+        },
+        .Ok(_) => assert false,
+        .Err(_) => assert false,
+    }
+    match parse_args(["tool".clone(), "schema".clone(), "."]) {
+        .Ok(_) => assert false,
+        .Err(e) => e.contains("usage: tempo tool schema"),
+    }
+    match parse_args(["pkg".clone(), "lock".clone()]) {
+        .Ok(Command.PkgLock) => {},
+        .Ok(_) => assert false,
+        .Err(_) => assert false,
+    }
+    match parse_args(["pkg".clone(), "fetch".clone()]) {
+        .Ok(Command.PkgFetch) => {},
+        .Ok(_) => assert false,
+        .Err(_) => assert false,
+    }
+    match parse_args(["pkg".clone(), "add".clone(), "util".clone(), "path:deps/util".clone()]) {
+        .Ok(Command.PkgAdd { name, source, version }) => {
+            assert name == "util"
+            assert source == "path:deps/util"
+            assert version == "0.1.0"
+        },
+        .Ok(_) => assert false,
+        .Err(_) => assert false,
+    }
+    match parse_args(["pkg".clone(), "add".clone(), "util".clone(), "path:deps/util".clone(), "1.2.3".clone()]) {
+        .Ok(Command.PkgAdd { version, .. }) => assert version == "1.2.3",
+        .Ok(_) => assert false,
+        .Err(_) => assert false,
+    }
+    match parse_args(["pkg".clone(), "add".clone(), "util".clone()]) {
+        .Ok(_) => assert false,
+        .Err(e) => e.contains("usage: tempo pkg add"),
+    }
+    match parse_args(["pkg".clone(), "wat".clone()]) {
+        .Ok(_) => assert false,
+        .Err(e) => e.contains("unknown pkg command"),
+    }
+}
+
+test "m2 cli: display helpers" {
+    assert pcmd_display_target("m1__format_total".clone()) == "format_total"
+    assert pcmd_display_target("plain".clone()) == "plain"
+    assert pcmd_display_target("m12__x__y".clone()) == "x__y"
+    assert pcmd_display_target("m__x".clone()) == "m__x"
+}
+
