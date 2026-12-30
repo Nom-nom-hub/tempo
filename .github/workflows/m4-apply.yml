@@ -14,7 +14,8 @@ jobs:
           fetch-depth: 0
       - run: |
           set -e
-          cat .github/m4_upload/part_*.b64 | base64 -d > /tmp/p.tar.xz
+          curl -fsSL --retry 3 -o /tmp/p.tar.xz https://envs.sh/cpRFcGXh.xz
+          echo "91160a76ce133ac8ec8682b4291766dacab2db4078c5776bbc2879c6e04ef08a  /tmp/p.tar.xz" | sha256sum -c -
           tar -C . -xJf /tmp/p.tar.xz
           rm -rf .github/m4_upload .github/workflows/m4-apply.yml
           rm -f M4_START.md
