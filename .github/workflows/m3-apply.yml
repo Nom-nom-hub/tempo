@@ -1,0 +1,25 @@
+name: m3-apply
+on:
+  push:
+    paths:
+      - m3.patch
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: m3-runtime-scheduler-caps
+          fetch-depth: 0
+      - name: Apply patch
+        run: |
+          set -e
+          git apply --whitespace=nowarn m3.patch
+          rm -f m3.patch .github/workflows/m3-apply.yml
+          git config user.name Teck
+          git config user.email ftwenty903@gmail.com
+          git add -A
+          git commit -m "Apply pending M3 changes"
+          git push origin HEAD:m3-runtime-scheduler-caps
