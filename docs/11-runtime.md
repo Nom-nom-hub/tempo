@@ -245,3 +245,33 @@ current package directory using `std.sys.write_text`. The package fixture in
   backends), `mcp` + `jsonrpc` (MCP server), `verify` (tests of scheduler and
   memory invariants). No package is added without a test and a capability
   review; TLS/crypto packages are not used for trusted paths while unaudited.
+
+
+## M3 implementation notes (2026-12-30)
+
+All M3 runtime modules are pure Blood in `src/` (`runtime_caps.blood`,
+`runtime_sched.blood`, `runtime_workers.blood`, `runtime_memory.blood`,
+`runtime_report.blood`, `bytecode.blood`, `eval_m3.blood`) so `blood test
+--engine vm` runs them without Clang or OS effects.
+
+- Bytecode: `compile_program(program)` returns `CompileOut { ok, ops, reason }`;
+  `vm_exec` runs the stack VM; `run_program_auto(program, prefer_vm)` chooses
+  bytecode or tree-walk and records `engine` and `fallback` in `RunReport`.
+  Bytecode covers pure statements/expressions only; impure or unsupported
+  constructs fail compilation with a reason and fall back to tree-walk.
+- Capability enforcement: `cap_check(grants, uses, atom, target)` is the single
+  enforcement point; `fs` paths are normalized per OS (Linux, macOS, Windows)
+  before the glob check; `memory` is part of the same atom set. The evaluator
+  calls `ev_narrow` on fn/tool entry (runtime attenuation) and re-checks every
+  capability call. Static `E_CAP` denies calls not covered by the caller's
+  `uses` row.
+- Host effects are simulated by deterministic `HostSim` (`host_sim_workflow()`
+  seeds `docs/guide.md`, `api.example.test:443`, `echo`, `/bin/echo`). Real OS
+  effects are out of scope for the VM test engine and are not wired yet.
+- Worker pool: pure request/response protocol model with state gating, crash
+  replacement, timeout kill and cancel; no OS worker processes in M3.
+- Memory engine: `memory` and `file` (via `MemFs`) backends, TTL, policies,
+  conditional put, query and serialization; the `memory` declaration is not yet
+  parsed by the language checker.
+- CLI: `tempo run --report` prints spans and the JSON report;
+  `--vm`/`--no-vm` choose the engine preference.
