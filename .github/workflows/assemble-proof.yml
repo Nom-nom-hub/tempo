@@ -1,0 +1,23 @@
+name: assemble-proof
+on:
+  push:
+    paths:
+      - "proof/.parts/ready"
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/stage-1-research'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Assemble proof/tempo.blood from parts
+        run: |
+          set -euo pipefail
+          cat proof/.parts/p1 proof/.parts/p2 proof/.parts/p3 > proof/tempo.blood
+          git rm -q -r proof/.parts
+          git rm -q .github/workflows/assemble-proof.yml
+          git -c user.name=Teck -c user.email=ftwenty903@gmail.com commit -m "Add Blood proof slice: lexer, parser, evaluator, runner"
+          git push origin HEAD:stage-1-research
