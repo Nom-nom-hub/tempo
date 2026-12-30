@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "properties": {
+    "repo": {"type": "string"},
+    "number": {"type": "integer"},
+    "state": {"type": "string", "default": "open"},
+    "note": {
+      "oneOf": [
+        {"type": "string"},
+        {"type": "null"}
+      ]
+    },
+    "labels": {
+      "type": "array",
+      "items": {"type": "string"}
+    }
+  },
+  "required": ["repo", "number"]
+}
