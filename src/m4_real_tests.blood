@@ -44,7 +44,7 @@ priv fn m4_dummy_rec() -> ToolRec {
 }
 
 priv fn m4_empty_prog() -> Program {
-    Program { module_name: "empty".clone(), imports: Vec.new(), fns: Vec.new(), records: Vec.new(), enums: Vec.new(), aliases: Vec.new(), consts: Vec.new(), tests: Vec.new(), mems: Vec.new(), stmts: Vec.new() }
+    Program { module_name: "empty".clone(), imports: Vec.new(), fns: Vec.new(), records: Vec.new(), enums: Vec.new(), aliases: Vec.new(), consts: Vec.new(), tests: Vec.new(), mems: Vec.new(), revises: Vec.new(), stmts: Vec.new() }
 }
 
 priv fn m4_load_prog(path: str) -> Program needs { std.sys.Host, std.sys.Signals } {

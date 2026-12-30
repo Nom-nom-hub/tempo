@@ -1,0 +1,465 @@
+namespace tempo
+
+// M6 pure unit tests: revise gate evaluation on evidence, rollback conditions,
+// bench/canary statistics, audit JSON, fake model output and schema
+// validation, retry policy helpers, verified report checks, parser/checker
+// for revise and model.ask, CLI parsing, and one failure test per new
+// diagnostic code (E_REVISE, E_MODEL). Runs on the Blood VM engine and native.
+
+priv fn t6_check(src: str, grants: Vec<str>) -> Result<Program, Raised> {
+    match parse(src) {
+        .Err(e) => .Err(e),
+        .Ok(p) => {
+            let opts = CheckOpts { grants: grants.clone(), enforce_grants: true }
+            check_with(p, opts)
+        },
+    }
+}
+
+priv fn t6_code(src: str) -> str {
+    match t6_check(src.clone(), Vec.new()) {
+        .Ok(_) => "ok".clone(),
+        .Err(e) => e.code.clone(),
+    }
+}
+
+priv fn t6_gate_expr(gate: str) -> Expr fails { Raised } {
+    let src = "tool t(x: int) -> int\n    version 1.0.0\n{\n    x\n}\nrevise t {\n    candidate c from \"c.tempo\" as 2.0.0\n    gate ${gate}\n    promote 2.0.0 when all_gates_pass\n    else keep current\n    rollback to 1.0.0 when canary(\"s\").error_rate > 0.01\n}\n"
+    let p = match parse(src) {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
+    p.revises[0u64].gates[0u64].expr.clone()
+}
+
+priv fn t6_gate_ok(gate: str, ctx: M6GateCtx) -> bool fails { Raised } {
+    let gx = t6_gate_expr(gate.clone())?
+    match m6_eval_gate_expr(gx, ctx) {
+        .Ok(v) => match v {
+            .Bool(b) => b,
+            _ => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn t6_revise_src(gate: str) -> str {
+    "tool t(x: int) -> int\n    version 1.0.0\n{\n    x\n}\nrevise t {\n    candidate c from \"c.tempo\" as 2.0.0\n    gate ${gate}\n    promote 2.0.0 when all_gates_pass\n    else keep current\n    rollback to 1.0.0 when canary(\"s\").error_rate > 0.01\n}\n"
+}
+
+test "m6 unit: gate evaluation passes and fails on evidence" {
+    let ctx = m6_empty_gate_ctx()
+    ctx.cand_label = "c".clone()
+    ctx.cur_tool = "t".clone()
+    ctx.cand_uses = ["memory.read(\"a\")".clone(), "clock.now".clone()]
+    ctx.cur_uses = ["memory.read(\"a\")".clone(), "memory.read(\"b\")".clone(), "clock.now".clone()]
+    ctx.tests_all_pass = true
+    ctx.tests_passed = 2i64
+    ctx.tests_failed = 0i64
+    ctx.tests_total = 2i64
+    ctx.verified_all_pass = true
+    ctx.verified_passed = 2i64
+    ctx.bench_ok = true
+    ctx.bench_p50 = 100.0f64
+    ctx.bench_p95 = 200.0f64
+    ctx.bench_p99 = 300.0f64
+    ctx.bench_n = 5i64
+    ctx.cur_p50 = 150.0f64
+    ctx.cur_p95 = 250.0f64
+    ctx.cur_p99 = 350.0f64
+    ctx.cur_n = 5i64
+    ctx.review_approved = true
+    ctx.canary_total = 10i64
+    ctx.canary_error_rate = 0.0f64
+    ctx.canary_latency_p95 = 12.0f64
+    ctx.canary_verified_rate = 1.0f64
+    ctx.all_gates_pass = true
+
+    // tests gate
+    assert t6_gate_ok("tests(\"s\").all_pass".clone(), ctx.clone())?
+    assert t6_gate_ok("tests(\"s\").passed == 2".clone(), ctx.clone())?
+    ctx.tests_all_pass = false
+    ctx.tests_failed = 1i64
+    assert !t6_gate_ok("tests(\"s\").all_pass".clone(), ctx.clone())?
+    assert t6_gate_ok("tests(\"s\").failed == 1".clone(), ctx.clone())?
+    ctx.tests_all_pass = true
+
+    // verified gate
+    assert t6_gate_ok("verified(\"s\").all_pass".clone(), ctx.clone())?
+    ctx.verified_all_pass = false
+    assert !t6_gate_ok("verified(\"s\").all_pass".clone(), ctx.clone())?
+    ctx.verified_all_pass = true
+
+    // bench gate compares candidate p95 against current p95
+    assert t6_gate_ok("bench(\"b\").p95 <= current.bench(\"b\").p95 * 1.5".clone(), ctx.clone())?
+    assert !t6_gate_ok("bench(\"b\").p95 <= current.bench(\"b\").p95 * 0.5".clone(), ctx.clone())?
+    ctx.bench_ok = false
+    assert !t6_gate_ok("bench(\"b\").p95 <= current.bench(\"b\").p95 * 100.0".clone(), ctx.clone())?
+    ctx.bench_ok = true
+
+    // permissions gate: candidate uses must be a subset of current uses
+    assert t6_gate_ok("permissions(c) within permissions(t)".clone(), ctx.clone())?
+    ctx.cand_uses.push("net.get".clone())
+    assert !t6_gate_ok("permissions(c) within permissions(t)".clone(), ctx.clone())?
+    ctx.cand_uses = ["memory.read(\"a\")".clone(), "clock.now".clone()]
+
+    // review gate
+    assert t6_gate_ok("review_approved".clone(), ctx.clone())?
+    ctx.review_approved = false
+    assert !t6_gate_ok("review_approved".clone(), ctx.clone())?
+    ctx.review_approved = true
+
+    // canary gate reads recorded signals
+    assert t6_gate_ok("canary(\"p\").error_rate < 0.01".clone(), ctx.clone())?
+    ctx.canary_error_rate = 0.25f64
+    assert !t6_gate_ok("canary(\"p\").error_rate < 0.01".clone(), ctx.clone())?
+    ctx.canary_error_rate = 0.0f64
+
+    // boolean combinations for promote conditions
+    assert t6_gate_ok("all_gates_pass and review_approved".clone(), ctx.clone())?
+    assert t6_gate_ok("all_gates_pass and not review_approved".clone(), ctx.clone())? == false
+    ctx.all_gates_pass = false
+    assert !t6_gate_ok("all_gates_pass and review_approved".clone(), ctx.clone())?
+    assert t6_gate_ok("all_gates_pass or review_approved".clone(), ctx.clone())?
+}
+
+test "m6 unit: rollback spec and canary thresholds" {
+    let src = t6_revise_src("tests(\"s\").all_pass".clone())
+    let p = match parse(src) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let rw = match p.revises[0u64].rollback_when.clone() {
+        .Some(e) => e,
+        .None => {
+            assert false
+            return
+        },
+    }
+    match m6_rollback_spec(rw) {
+        .Ok(rb) => {
+            assert rb.suite == "s"
+            assert rb.metric == "error_rate"
+            assert rb.op == ">"
+            assert rb.threshold == 0.01f64
+            let low = M6Canary { total: 100i64, error_rate: 0.0f64, latency_p95: 10.0f64, verified_rate: 1.0f64 }
+            let high = M6Canary { total: 100i64, error_rate: 0.02f64, latency_p95: 10.0f64, verified_rate: 1.0f64 }
+            assert !m6_rollback_triggered(rb.clone(), low)
+            assert m6_rollback_triggered(rb, high)
+        },
+        .Err(_) => assert false,
+    }
+    // latency and verified_rate metrics
+    let lat_src = "tool t(x: int) -> int\n    version 1.0.0\n{\n    x\n}\nrevise t {\n    candidate c from \"c.tempo\" as 2.0.0\n    gate review_approved\n    promote 2.0.0 when all_gates_pass\n    else keep current\n    rollback to 1.0.0 when canary(\"p\").latency_p95 >= 50.0\n}\n"
+    let p2 = match parse(lat_src) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let rw2 = p2.revises[0u64].rollback_when ?? Expr.BoolLit { value: true, line: 1u64, col: 1u64 }
+    match m6_rollback_spec(rw2) {
+        .Ok(rb2) => {
+            let c = M6Canary { total: 4i64, error_rate: 0.0f64, latency_p95: 50.0f64, verified_rate: 1.0f64 }
+            assert m6_rollback_triggered(rb2, c)
+        },
+        .Err(_) => assert false,
+    }
+    let bad = "tool t(x: int) -> int\n    version 1.0.0\n{\n    x\n}\nrevise t {\n    candidate c from \"c.tempo\" as 2.0.0\n    gate review_approved\n    promote 2.0.0 when all_gates_pass\n    else keep current\n    rollback to 1.0.0 when canary(\"p\").bogus > 1.0\n}\n"
+    assert t6_code(bad) == "E_REVISE"
+}
+
+test "m6 unit: bench statistics and canary signal statistics" {
+    let st = m6_stats([10i64, 20i64, 30i64, 40i64, 50i64])
+    assert st.0 == 30.0f64
+    assert st.1 == 40.0f64
+    assert st.2 == 40.0f64
+    assert st.3 == 5i64
+    let empty = m6_stats(Vec.new())
+    assert empty.3 == 0i64
+    let cs = m6_canary_stats("ok|10\nok|20\nfail|30\nunverified|40\n")
+    assert cs.total == 4i64
+    assert cs.error_rate == 0.25f64
+    assert cs.verified_rate == 0.5f64
+    assert cs.latency_p95 == 30.0f64
+    let empty_cs = m6_canary_stats("".clone())
+    assert empty_cs.total == 0i64
+    assert empty_cs.error_rate == 0.0f64
+}
+
+test "m6 unit: audit record JSON and schema diff" {
+    let j = m6_audit_json("owner".clone(), 123i64, "classify".clone(), "promoted".clone(), "1.0.0".clone(), "2.0.0".clone(), "fp1".clone(), "fp2".clone(), "gate[0] => true".clone(), "p95=10".clone(), "input: same; output: same".clone(), "all gates passed".clone())
+    match m4_json_parse(j) {
+        .Ok(v) => {
+            match m4_jget(v.clone(), "action".clone()) {
+                .Some(x) => assert (m4_jstr_of(x) ?? "") == "promoted",
+                .None => assert false,
+            }
+            match m4_jget(v.clone(), "tool".clone()) {
+                .Some(x) => assert (m4_jstr_of(x) ?? "") == "classify",
+                .None => assert false,
+            }
+            match m4_jget(v.clone(), "from_version".clone()) {
+                .Some(x) => assert (m4_jstr_of(x) ?? "") == "1.0.0",
+                .None => assert false,
+            }
+            match m4_jget(v.clone(), "to_fingerprint".clone()) {
+                .Some(x) => assert (m4_jstr_of(x) ?? "") == "fp2",
+                .None => assert false,
+            }
+            match m4_jget(v.clone(), "time_ns".clone()) {
+                .Some(x) => assert (m4_jint_of(x) ?? 0i64) == 123i64,
+                .None => assert false,
+            }
+            match m4_jget(v.clone(), "gates".clone()) {
+                .Some(x) => assert (m4_jstr_of(x) ?? "").contains("gate[0]"),
+                .None => assert false,
+            }
+            match m4_jget(v.clone(), "reason".clone()) {
+                .Some(x) => assert (m4_jstr_of(x) ?? "") == "all gates passed",
+                .None => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    assert m6_schema_diff("a".clone(), "b".clone(), "a".clone(), "b".clone()) == "input: same; output: same"
+    assert m6_schema_diff("a".clone(), "b".clone(), "a".clone(), "c".clone()) == "input: same; output: changed"
+    assert m6_schema_diff("a".clone(), "b".clone(), "z".clone(), "b".clone()) == "input: changed; output: same"
+}
+
+test "m6 unit: fake local model output is generated and validated against schema" {
+    let src = "record M6Answer {\n    label: text,\n    confidence: int,\n}\n"
+    let p = match parse(src) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let ty = TypeExpr.Named { name: "M6Answer".clone(), args: Vec.new(), line: 1u64, col: 1u64 }
+    let answer = m6_fake_answer_json(p.clone(), ty.clone())
+    match m6_model_validate(p.clone(), ty.clone(), answer) {
+        .Ok(v) => match v {
+            .Rec { fields, .. } => {
+                match enum_field(fields, "label".clone()) {
+                    .Some(x) => assert show(x) == "ok",
+                    .None => assert false,
+                }
+                match enum_field(fields, "confidence".clone()) {
+                    .Some(x) => assert show(x) == "1",
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    // custom valid answer
+    match m6_model_validate(p.clone(), ty.clone(), "{\"label\":\"custom\",\"confidence\":7}".clone()) {
+        .Ok(v) => match v {
+            .Rec { fields, .. } => match enum_field(fields, "confidence".clone()) {
+                .Some(x) => assert show(x) == "7",
+                .None => assert false,
+            },
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    // failure test: invalid model output is refused, never handed to the program
+    match m6_model_validate(p.clone(), ty.clone(), "{not json".clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("invalid JSON"),
+    }
+    match m6_model_validate(p.clone(), ty.clone(), "{\"label\":\"x\"}".clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("missing required field 'confidence'"),
+    }
+    match m6_model_validate(p.clone(), ty.clone(), "{\"label\":\"x\",\"confidence\":\"no\"}".clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("expected an integer"),
+    }
+    match m6_model_validate(p.clone(), ty.clone(), "{\"label\":\"x\",\"confidence\":1,\"extra\":true}".clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("unknown field 'extra'"),
+    }
+    match m6_model_validate(p.clone(), ty.clone(), "\"plain\"".clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("expected an object"),
+    }
+}
+
+test "m6 unit: retry policy helpers" {
+    assert m6_retry_delay_ns(1i64, "none".clone(), 10000000i64) == 0i64
+    assert m6_retry_delay_ns(1i64, "fixed".clone(), 10000000i64) == 10000000i64
+    assert m6_retry_delay_ns(2i64, "fixed".clone(), 10000000i64) == 10000000i64
+    assert m6_retry_delay_ns(1i64, "exponential".clone(), 10000000i64) == 10000000i64
+    assert m6_retry_delay_ns(2i64, "exponential".clone(), 10000000i64) == 20000000i64
+    assert m6_retry_delay_ns(3i64, "exponential".clone(), 10000000i64) == 40000000i64
+    assert m6_retry_delay_ns(2i64, "exponential".clone(), 0i64) == 0i64
+    let retryable = Value.Fail { kind: "Unavailable".clone(), message: "x".clone(), retryable: false }
+    let not_retryable = Value.Fail { kind: "InvalidInput".clone(), message: "x".clone(), retryable: false }
+    let flagged = Value.Fail { kind: "InvalidInput".clone(), message: "x".clone(), retryable: true }
+    assert m6_error_retryable(retryable)
+    assert !m6_error_retryable(not_retryable)
+    assert m6_error_retryable(flagged)
+    assert !m6_error_retryable(Value.Text("nope".clone()))
+    // validator: retry_delay and is_retryable are usable from Tempo code
+    let src = "fn wait_policy() -> text {\n    let d = retry_delay(2, \"exponential\", 10ms)\n    if is_retryable(Unavailable(\"busy\")) {\n        \"$${d}\"\n    } else {\n        \"no\"\n    }\n}\n"
+    assert t6_code(src) == "ok"
+}
+
+test "m6 unit: verified report names each check and its result" {
+    let src = "tool ping(x: int) -> int\n    version 1.0.0\n    purpose \"ping\"\n{\n    x\n}\nlet rep = verified {\n    verify 1 + 1 == 2 else raise Unverified(\"math\")\n    verify ping(1) is ok(_) else raise Unverified(\"ping\")\n}\n"
+    let p = match parse(src) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let body = match p.stmts[0u64].clone() {
+        .Let { value, .. } => match value {
+            .Verified { body, .. } => body,
+            _ => {
+                assert false
+                return
+            },
+        },
+        _ => {
+            assert false
+            return
+        },
+    }
+    let checks = m6_collect_checks(body.clone(), p.fns.clone())
+    assert checks.len() == 3u64
+    assert checks[0u64].1.starts_with("verify@".clone())
+    assert checks[1u64].1.starts_with("verify@".clone())
+    assert checks[2u64].1 == "tool:ping"
+    let ok_vals = m6_check_values(checks.clone(), true, 0u64)
+    assert ok_vals.len() == 3u64
+    match ok_vals[0u64].clone() {
+        .Rec { fields, .. } => {
+            match enum_field(fields.clone(), "name".clone()) {
+                .Some(x) => assert show(x).starts_with("verify@".clone()),
+                .None => assert false,
+            }
+            match enum_field(fields, "passed".clone()) {
+                .Some(x) => assert show(x) == "true",
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let fail_line = checks[2u64].2
+    let bad_vals = m6_check_values(checks.clone(), false, fail_line)
+    assert bad_vals.len() == 2u64
+    match bad_vals[1u64].clone() {
+        .Rec { fields, .. } => match enum_field(fields, "passed".clone()) {
+            .Some(x) => assert show(x) == "false",
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+    match bad_vals[0u64].clone() {
+        .Rec { fields, .. } => match enum_field(fields, "passed".clone()) {
+            .Some(x) => assert show(x) == "true",
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+    let rep = m6_make_report_checks(true, true, 3u64, 1000i64, .None, ok_vals)
+    match value_field(rep, "checks".clone(), 1u64, 1u64)? {
+        .List(xs) => assert xs.len() == 3u64,
+        _ => assert false,
+    }
+}
+
+test "m6 unit: parser and checker accept revise blocks, model.ask, and retry" {
+    let src = t6_revise_src("tests(\"s\").all_pass".clone())
+    assert t6_code(src) == "ok"
+    let full = "record M6Out {\n    answer: text,\n}\nfn ask_local() -> text {\n    let r = model.ask(\"hello\", output: M6Out)\n    when r {\n        ok(v) => v.answer,\n        err(_) => \"failed\",\n        _ => \"other\",\n    }\n}\nfn wait_retry() -> text {\n    let r = retry(attempts: 2, backoff: \"fixed\", base: 1ms) {\n        \"done\"\n    }\n    when r {\n        ok(v) => v,\n        err(_) => \"failed\",\n        _ => \"other\",\n    }\n}\n"
+    assert t6_code(full) == "ok"
+    let with_agent = "agent helper\n    purpose \"local model agent\"\n    model \"local:fake\"\n{\n    task ask() -> text {\n        let r = model.ask(\"hi\", output: text)\n        when r {\n            ok(v) => v,\n            err(_) => \"failed\",\n            _ => \"other\",\n        }\n    }\n}\n"
+    assert t6_code(with_agent) == "ok"
+}
+
+test "m6 unit: CLI parses revise, approve, canary, m6-bench and m6-suite" {
+    match parse_args(["tool".clone(), "revise".clone(), "classify".clone(), "--dry-run".clone(), "--candidate".clone(), "good".clone(), "examples/m6".clone()]) {
+        .Ok(Command.ToolRevise { name, path, candidate, dry_run }) => {
+            assert name == "classify"
+            assert path == "examples/m6"
+            assert candidate == "good"
+            assert dry_run
+        },
+        _ => assert false,
+    }
+    match parse_args(["tool".clone(), "approve".clone(), "classify".clone(), "2.0.0".clone(), "reviewer-1".clone(), "looks".clone(), "good".clone()]) {
+        .Ok(Command.ToolApprove { name, version, reviewer, reason }) => {
+            assert name == "classify"
+            assert version == "2.0.0"
+            assert reviewer == "reviewer-1"
+            assert reason == "looks good"
+        },
+        _ => assert false,
+    }
+    match parse_args(["tool".clone(), "canary".clone(), "classify".clone(), "fail".clone()]) {
+        .Ok(Command.ToolCanary { name, signal }) => {
+            assert name == "classify"
+            assert signal == "fail"
+        },
+        _ => assert false,
+    }
+    match parse_args(["m6-bench".clone()]) {
+        .Ok(Command.M6Bench) => assert true,
+        _ => assert false,
+    }
+    match parse_args(["m6-suite".clone(), "cand.tempo".clone(), "cases".clone()]) {
+        .Ok(Command.M6Suite { path, suite }) => {
+            assert path == "cand.tempo"
+            assert suite == "cases"
+        },
+        _ => assert false,
+    }
+    match parse_args(["tool".clone(), "revise".clone()]) {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+}
+
+test "m6 unit: E_REVISE diagnostic for every invalid revise block" {
+    let bads: Vec<str> = [
+        "revise missing {\n    candidate c from \"c.tempo\" as 2.0.0\n    gate review_approved\n    promote 2.0.0 when all_gates_pass\n    else keep current\n    rollback to 1.0.0 when canary(\"s\").error_rate > 0.01\n}\n",
+        "tool t(x: int) -> int\n    version 1.0.0\n{\n    x\n}\nrevise t {\n    gate review_approved\n    promote 2.0.0 when all_gates_pass\n    else keep current\n    rollback to 1.0.0 when canary(\"s\").error_rate > 0.01\n}\n",
+        "tool t(x: int) -> int\n    version 1.0.0\n{\n    x\n}\nrevise t {\n    candidate c from \"c.tempo\" as 2.0.0\n    promote 2.0.0 when all_gates_pass\n    else keep current\n    rollback to 1.0.0 when canary(\"s\").error_rate > 0.01\n}\n",
+        "tool t(x: int) -> int\n    version 1.0.0\n{\n    x\n}\nrevise t {\n    candidate c from \"c.tempo\" as 2.0.0\n    gate bogus_gate\n    promote 2.0.0 when all_gates_pass\n    else keep current\n    rollback to 1.0.0 when canary(\"s\").error_rate > 0.01\n}\n",
+        "tool t(x: int) -> int\n    version 1.0.0\n{\n    x\n}\nrevise t {\n    candidate c from \"c.tempo\" as 2.0.0\n    gate tests(\"s\").all_pass\n    promote 9.9.9 when all_gates_pass\n    else keep current\n    rollback to 1.0.0 when canary(\"s\").error_rate > 0.01\n}\n",
+        "tool t(x: int) -> int\n    version 1.0.0\n{\n    x\n}\nrevise t {\n    candidate c from \"c.tempo\" as 2.0.0\n    gate tests(\"s\").all_pass\n    promote 2.0.0 when all_gates_pass\n    rollback to 1.0.0 when canary(\"s\").error_rate > 0.01\n}\n",
+        "tool t(x: int) -> int\n    version 1.0.0\n{\n    x\n}\nrevise t {\n    candidate c from \"c.tempo\" as 2.0.0\n    gate tests(\"s\").all_pass\n    promote 2.0.0 when all_gates_pass\n    else keep current\n}\n",
+        "tool t(x: int) -> int\n    version 1.0.0\n{\n    x\n}\nrevise t {\n    candidate c from \"c.tempo\" as 2.0.0\n    gate tests(\"s\").all_pass\n    promote 2.0.0 when missing_name\n    else keep current\n    rollback to 1.0.0 when canary(\"s\").error_rate > 0.01\n}\n",
+    ]
+    let i = 0u64
+    while i < bads.len() {
+        let code = t6_code(bads[i].clone())
+        assert code == "E_REVISE"
+        i = i + 1u64
+    }
+}
+
+test "m6 unit: E_MODEL diagnostic for invalid model usage" {
+    let missing = "record R { x: int }\nfn f() -> int {\n    let a = model.ask(\"hi\")\n    1\n}\n"
+    assert t6_code(missing) == "E_MODEL"
+    let unknown = "record R { x: int }\nfn f() -> int {\n    let a = model.ask(\"hi\", output: Missing)\n    1\n}\n"
+    assert t6_code(unknown) == "E_MODEL"
+    let remote_call = "record R { x: int }\nfn f() -> int {\n    let a = model.ask(\"hi\", output: R, provider: \"remote:test\")\n    1\n}\n"
+    assert t6_code(remote_call) == "E_MODEL"
+    let remote_agent = "agent a\n    purpose \"remote agent\"\n    model \"remote:test\"\n{\n    task t() -> int {\n        1\n    }\n}\n"
+    assert t6_code(remote_agent) == "E_MODEL"
+    let bad_output = "fn f() -> int {\n    let a = model.ask(\"hi\", output: \"text\")\n    1\n}\n"
+    assert t6_code(bad_output) == "E_MODEL"
+    let bad_provider = "record R { x: int }\nfn f() -> int {\n    let a = model.ask(\"hi\", output: R, provider: variable)\n    1\n}\n"
+    assert t6_code(bad_provider) == "E_MODEL"
+}

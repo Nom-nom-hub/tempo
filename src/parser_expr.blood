@@ -737,8 +737,22 @@ pub fn p_primary(mut p: Parser) -> Expr fails { Raised } {
                 let body = p_block(mut p)?
                 return Expr.Timeout { dur: dur, body: body, line: line, col: col }
             }
+            if w == "retry" {
+                p_bump(mut p)
+                if !is_sym(p_kind(p), "(") {
+                    fail mkerr("E_PARSE", "retry needs '(options) { block }'", line, col)
+                }
+                p_bump(mut p)
+                let rargs = p_args_after_open(mut p)?
+                let rbody = p_block(mut p)?
+                rargs.push(Arg { name: .None, value: Expr.Block { body: rbody, line: line, col: col }, line: line, col: col })
+                return Expr.Call { callee: Expr.Ident { name: "retry".clone(), line: line, col: col }, type_args: Vec.new(), args: rargs, line: line, col: col }
+            }
             if w == "verified" {
                 p_bump(mut p)
+                if is_sym(p_kind(p), "(") {
+                    return Expr.Ident { name: "verified".clone(), line: line, col: col }
+                }
                 let body = p_block(mut p)?
                 return Expr.Verified { body: body, line: line, col: col }
             }
@@ -841,6 +855,112 @@ pub fn p_last_segment(path: str) -> str {
     parts[parts.len() - 1u64].clone()
 }
 
+pub fn p_version_until_word(mut p: Parser, stop: str) -> str fails { Raised } {
+    let out = "".clone()
+    let done = false
+    while !done {
+        let k = p_kind(p)
+        if p_at_end(p) || p_is_sep(k.clone()) {
+            done = true
+        } else if is_word(k.clone(), stop.clone()) {
+            done = true
+        } else {
+            out.push(tok_version_text(k.clone()))
+            p_bump(mut p)
+        }
+    }
+    out
+}
+
+pub fn p_revise_decl(mut p: Parser, line: u64, col: u64) -> ReviseDecl fails { Raised } {
+    let tool = p_expect_ident(mut p)?
+    p_skip_nl(mut p)
+    if !is_sym(p_kind(p), "{") {
+        fail mkerr("E_PARSE", "expected '{' after 'revise ${tool}'", p_line(p), p_col(p))
+    }
+    p_bump(mut p)
+    let candidates: Vec<ReviseCandidate> = Vec.new()
+    let gates: Vec<ReviseGate> = Vec.new()
+    let promote_version = "".clone()
+    let promote_when: Option<Expr> = .None
+    let else_keep = false
+    let rollback_version = "".clone()
+    let rollback_when: Option<Expr> = .None
+    let done = false
+    while !done {
+        p_skip_seps(mut p)
+        let k = p_kind(p)
+        if p_at_end(p) {
+            fail mkerr("E_PARSE", "unterminated revise block for '${tool}'", line, col)
+        }
+        if is_sym(k.clone(), "}") {
+            p_bump(mut p)
+            done = true
+        } else if is_word(k.clone(), "candidate") {
+            let cl = p_line(p)
+            let cc = p_col(p)
+            p_bump(mut p)
+            let label = p_expect_ident(mut p)?
+            if !is_word(p_kind(p), "from") {
+                fail mkerr("E_PARSE", "expected 'from' after candidate '${label}'", p_line(p), p_col(p))
+            }
+            p_bump(mut p)
+            let from_path = p_expect_text(mut p, "candidate source path")?
+            if !is_word(p_kind(p), "as") {
+                fail mkerr("E_PARSE", "expected 'as' after candidate source '${from_path}'", p_line(p), p_col(p))
+            }
+            p_bump(mut p)
+            let version = p_version_until_word(mut p, "__never__".clone())?
+            candidates.push(ReviseCandidate { label: label, from_path: from_path, version: version, line: cl, col: cc })
+        } else if is_word(k.clone(), "gate") {
+            let gl = p_line(p)
+            let gc = p_col(p)
+            p_bump(mut p)
+            let mut_left = p_expr(mut p)?
+            if is_word(p_kind(p), "within") {
+                p_bump(mut p)
+                let right = p_expr(mut p)?
+                mut_left = Expr.Binary { op: "within".clone(), left: mut_left, right: right, line: gl, col: gc }
+            }
+            gates.push(ReviseGate { expr: mut_left, line: gl, col: gc })
+        } else if is_word(k.clone(), "promote") {
+            p_bump(mut p)
+            promote_version = p_version_until_word(mut p, "when".clone())?
+            if !is_word(p_kind(p), "when") {
+                fail mkerr("E_PARSE", "expected 'when' after promote version '${promote_version}'", p_line(p), p_col(p))
+            }
+            p_bump(mut p)
+            promote_when = .Some(p_expr(mut p)?)
+        } else if is_word(k.clone(), "else") {
+            p_bump(mut p)
+            if !is_word(p_kind(p), "keep") {
+                fail mkerr("E_PARSE", "expected 'keep current' after 'else'", p_line(p), p_col(p))
+            }
+            p_bump(mut p)
+            if !is_word(p_kind(p), "current") {
+                fail mkerr("E_PARSE", "expected 'keep current' after 'else'", p_line(p), p_col(p))
+            }
+            p_bump(mut p)
+            else_keep = true
+        } else if is_word(k.clone(), "rollback") {
+            p_bump(mut p)
+            if !is_word(p_kind(p), "to") {
+                fail mkerr("E_PARSE", "expected 'to' after 'rollback'", p_line(p), p_col(p))
+            }
+            p_bump(mut p)
+            rollback_version = p_version_until_word(mut p, "when".clone())?
+            if !is_word(p_kind(p), "when") {
+                fail mkerr("E_PARSE", "expected 'when' after rollback version '${rollback_version}'", p_line(p), p_col(p))
+            }
+            p_bump(mut p)
+            rollback_when = .Some(p_expr(mut p)?)
+        } else {
+            fail mkerr("E_PARSE", "expected candidate, gate, promote, else, rollback, or '}' in revise '${tool}'", p_line(p), p_col(p))
+        }
+    }
+    ReviseDecl { tool: tool, candidates: candidates, gates: gates, promote_version: promote_version, promote_when: promote_when, else_keep: else_keep, rollback_version: rollback_version, rollback_when: rollback_when, line: line, col: col }
+}
+
 pub fn parse_program(mut p: Parser) -> Program fails { Raised } {
     let module_name = ""
     let imports: Vec<ImportDecl> = Vec.new()
@@ -851,6 +971,7 @@ pub fn parse_program(mut p: Parser) -> Program fails { Raised } {
     let consts: Vec<ConstDecl> = Vec.new()
     let tests: Vec<TestDecl> = Vec.new()
     let mems: Vec<MemoryDecl> = Vec.new()
+    let revises: Vec<ReviseDecl> = Vec.new()
     let stmts: Vec<Stmt> = Vec.new()
     p_skip_seps(mut p)
     let done = false
@@ -955,6 +1076,13 @@ pub fn parse_program(mut p: Parser) -> Program fails { Raised } {
                     fns.push(ads[ai].clone())
                     ai = ai + 1u64
                 }
+            } else if is_word(k2.clone(), "revise") {
+                if is_pub {
+                    fail mkerr("E_PARSE", "'pub' cannot come before 'revise'", line, col)
+                }
+                p_bump(mut p)
+                let rd = p_revise_decl(mut p, line, col)?
+                revises.push(rd)
             } else if is_later_decl_keyword(word_of(k2.clone())) {
                 let w = word_of(k2.clone())
                 fail mkerr("E_UNSUPPORTED", "declaration '${w}' is not part of Tempo M1", p_line(p), p_col(p))
@@ -975,7 +1103,7 @@ pub fn parse_program(mut p: Parser) -> Program fails { Raised } {
             }
         }
     }
-    Program { module_name: module_name, imports: imports, fns: fns, records: records, enums: enums, aliases: aliases, consts: consts, tests: tests, mems: mems, stmts: stmts }
+    Program { module_name: module_name, imports: imports, fns: fns, records: records, enums: enums, aliases: aliases, consts: consts, tests: tests, mems: mems, revises: revises, stmts: stmts }
 }
 
 pub fn parse(src: str) -> Result<Program, Raised> {

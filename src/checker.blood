@@ -413,6 +413,7 @@ pub fn is_builtin_type_name(name: str) -> bool {
 pub fn is_builtin_fn_name(name: str) -> bool {
     name == "print" || name == "sleep" || name == "len" || name == "str" || name == "abs" || name == "gather" || name == "first_ok" || name == "ctx_set" || name == "ctx_get" || name == "mailbox_post" || name == "mailbox_take"
         || name == "min" || name == "max" || name == "range" || name == "map"
+        || name == "retry_delay" || name == "is_retryable"
         || name == "ok" || name == "err" || name == "some"
 }
 

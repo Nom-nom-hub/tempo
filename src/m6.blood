@@ -1,0 +1,991 @@
+namespace tempo
+
+// ---------------------------------------------------------------------------
+// M6 pure logic: revise gate evaluation, rollback specs, canary/bench stats,
+// audit JSON, model fake output and schema validation, static revise checks.
+// ---------------------------------------------------------------------------
+
+pub struct M6Canary {
+    pub total: i64
+    pub error_rate: f64
+    pub latency_p95: f64
+    pub verified_rate: f64
+}
+
+pub struct M6Rollback {
+    pub suite: str
+    pub metric: str
+    pub op: str
+    pub threshold: f64
+}
+
+pub struct M6GateCtx {
+    pub cand_label: str
+    pub cand_uses: Vec<str>
+    pub cur_tool: str
+    pub cur_uses: Vec<str>
+    pub tests_all_pass: bool
+    pub tests_passed: i64
+    pub tests_failed: i64
+    pub tests_total: i64
+    pub verified_all_pass: bool
+    pub verified_passed: i64
+    pub verified_failed: i64
+    pub bench_ok: bool
+    pub bench_p50: f64
+    pub bench_p95: f64
+    pub bench_p99: f64
+    pub bench_n: i64
+    pub cur_p50: f64
+    pub cur_p95: f64
+    pub cur_p99: f64
+    pub cur_n: i64
+    pub review_approved: bool
+    pub canary_total: i64
+    pub canary_error_rate: f64
+    pub canary_latency_p95: f64
+    pub canary_verified_rate: f64
+    pub all_gates_pass: bool
+}
+
+pub fn m6_empty_gate_ctx() -> M6GateCtx {
+    M6GateCtx {
+        cand_label: "".clone(),
+        cand_uses: Vec.new(),
+        cur_tool: "".clone(),
+        cur_uses: Vec.new(),
+        tests_all_pass: false,
+        tests_passed: 0i64,
+        tests_failed: 0i64,
+        tests_total: 0i64,
+        verified_all_pass: false,
+        verified_passed: 0i64,
+        verified_failed: 0i64,
+        bench_ok: false,
+        bench_p50: 0.0f64,
+        bench_p95: 0.0f64,
+        bench_p99: 0.0f64,
+        bench_n: 0i64,
+        cur_p50: 0.0f64,
+        cur_p95: 0.0f64,
+        cur_p99: 0.0f64,
+        cur_n: 0i64,
+        review_approved: false,
+        canary_total: 0i64,
+        canary_error_rate: 0.0f64,
+        canary_latency_p95: 0.0f64,
+        canary_verified_rate: 0.0f64,
+        all_gates_pass: false,
+    }
+}
+
+fn m6_rec_field(v: Value, name: str) -> Result<Value, str> {
+    match v {
+        .Rec { fields, .. } => {
+            let i = 0u64
+            while i < fields.len() {
+                if fields[i].0 == name {
+                    return .Ok(fields[i].1.clone())
+                }
+                i = i + 1u64
+            }
+            .Err("record has no field '${name}'".clone())
+        },
+        other => {
+            let s = show(other)
+            .Err("expected a record, got ${s}".clone())
+        },
+    }
+}
+
+fn m6_call_arg_text(args: Vec<Arg>) -> Result<str, str> {
+    if args.len() != 1u64 {
+        return .Err("gate function expects one string argument".clone())
+    }
+    match args[0u64].value.clone() {
+        .TextLit { value, .. } => .Ok(value),
+        _ => .Err("gate function expects a string literal argument".clone()),
+    }
+}
+
+fn m6_as_f64(v: Value) -> Result<f64, str> {
+    match v {
+        .Float(f) => .Ok(f),
+        .Int(n) => .Ok(n.to_f64()),
+        .Dur(d) => .Ok(d.to_f64()),
+        other => {
+            let s = show(other)
+            .Err("expected a number, got ${s}".clone())
+        },
+    }
+}
+
+pub fn m6_within(left: Vec<str>, right: Vec<str>) -> bool {
+    match m4_tool_grants(right, left) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn m6_eval_call(e: Expr, ctx: M6GateCtx) -> Result<Value, str> {
+    match e.clone() {
+        .Call { callee, args, .. } => {
+            match callee.clone() {
+                .Ident { name, .. } => {
+                    if name == "tests" {
+                        let suite = m6_call_arg_text(args)?;
+                        let _ = suite
+                        let fields: Vec<(str, Value)> = [
+                            ("all_pass".clone(), Value.Bool(ctx.tests_all_pass)),
+                            ("passed".clone(), Value.Int(ctx.tests_passed)),
+                            ("failed".clone(), Value.Int(ctx.tests_failed)),
+                            ("total".clone(), Value.Int(ctx.tests_total)),
+                            ("coverage".clone(), Value.Float(if ctx.tests_total > 0i64 { ctx.tests_passed.to_f64() / ctx.tests_total.to_f64() } else { 0.0f64 })),
+                        ]
+                        return .Ok(Value.Rec { ty: "TestsEvidence".clone(), fields: fields })
+                    }
+                    if name == "verified" {
+                        let suite = m6_call_arg_text(args)?;
+                        let _ = suite
+                        let fields: Vec<(str, Value)> = [
+                            ("all_pass".clone(), Value.Bool(ctx.verified_all_pass)),
+                            ("passed".clone(), Value.Int(ctx.verified_passed)),
+                            ("failed".clone(), Value.Int(ctx.verified_failed)),
+                            ("total".clone(), Value.Int(ctx.tests_total)),
+                        ]
+                        return .Ok(Value.Rec { ty: "VerifiedEvidence".clone(), fields: fields })
+                    }
+                    if name == "bench" {
+                        let suite = m6_call_arg_text(args)?;
+                        let _ = suite
+                        let p50 = if ctx.bench_ok { ctx.bench_p50 } else { 9000000000000000.0f64 }
+                        let p95 = if ctx.bench_ok { ctx.bench_p95 } else { 9000000000000000.0f64 }
+                        let p99 = if ctx.bench_ok { ctx.bench_p99 } else { 9000000000000000.0f64 }
+                        let fields: Vec<(str, Value)> = [
+                            ("ok".clone(), Value.Bool(ctx.bench_ok)),
+                            ("p50".clone(), Value.Float(p50)),
+                            ("p95".clone(), Value.Float(p95)),
+                            ("p99".clone(), Value.Float(p99)),
+                            ("n".clone(), Value.Int(ctx.bench_n)),
+                        ]
+                        return .Ok(Value.Rec { ty: "BenchEvidence".clone(), fields: fields })
+                    }
+                    if name == "canary" {
+                        let suite = m6_call_arg_text(args)?;
+                        let _ = suite
+                        let fields: Vec<(str, Value)> = [
+                            ("n".clone(), Value.Int(ctx.canary_total)),
+                            ("error_rate".clone(), Value.Float(ctx.canary_error_rate)),
+                            ("latency_p95".clone(), Value.Float(ctx.canary_latency_p95)),
+                            ("verified_rate".clone(), Value.Float(ctx.canary_verified_rate)),
+                        ]
+                        return .Ok(Value.Rec { ty: "CanaryEvidence".clone(), fields: fields })
+                    }
+                    if name == "permissions" {
+                        if args.len() != 1u64 {
+                            return .Err("permissions expects one tool name".clone())
+                        }
+                        match args[0u64].value.clone() {
+                            .Ident { name: tn, .. } => {
+                                let uses: Vec<str> = if tn == ctx.cand_label {
+                                    ctx.cand_uses.clone()
+                                } else if tn == ctx.cur_tool {
+                                    ctx.cur_uses.clone()
+                                } else {
+                                    return .Err("permissions: unknown tool '${tn}' in revise block".clone())
+                                }
+                                let vs: Vec<Value> = Vec.new()
+                                let i = 0u64
+                                while i < uses.len() {
+                                    vs.push(Value.Text(uses[i].clone()))
+                                    i = i + 1u64
+                                }
+                                return .Ok(Value.List(vs))
+                            },
+                            _ => return .Err("permissions expects a tool identifier".clone()),
+                        }
+                    }
+                    .Err("unknown gate function '${name}'".clone())
+                },
+                .Field { base, name, .. } => {
+                    match base.clone() {
+                        .Ident { name: bn, .. } => {
+                            if bn == "current" && name == "bench" {
+                                let suite = m6_call_arg_text(args)?;
+                                let _ = suite
+                                let fields: Vec<(str, Value)> = [
+                                    ("ok".clone(), Value.Bool(ctx.cur_n > 0i64)),
+                                    ("p50".clone(), Value.Float(if ctx.cur_n > 0i64 { ctx.cur_p50 } else { 9000000000000000.0f64 })),
+                                    ("p95".clone(), Value.Float(if ctx.cur_n > 0i64 { ctx.cur_p95 } else { 9000000000000000.0f64 })),
+                                    ("p99".clone(), Value.Float(if ctx.cur_n > 0i64 { ctx.cur_p99 } else { 9000000000000000.0f64 })),
+                                    ("n".clone(), Value.Int(ctx.cur_n)),
+                                ]
+                                return .Ok(Value.Rec { ty: "BenchEvidence".clone(), fields: fields })
+                            }
+                            .Err("unknown gate call '${bn}.${name}'".clone())
+                        },
+                        _ => .Err("unknown gate call".clone()),
+                    }
+                },
+                _ => .Err("unsupported gate call".clone()),
+            }
+        },
+        _ => {
+            let _ = e
+            .Err("not a call".clone())
+        },
+    }
+}
+
+pub fn m6_eval_gate_expr(e: Expr, ctx: M6GateCtx) -> Result<Value, str> {
+    match e.clone() {
+        .BoolLit { value, .. } => .Ok(Value.Bool(value)),
+        .IntLit { value, .. } => .Ok(Value.Int(value)),
+        .FloatLit { value, .. } => .Ok(Value.Float(value)),
+        .DurLit { value, .. } => .Ok(Value.Dur(value)),
+        .TextLit { value, .. } => .Ok(Value.Text(value)),
+        .UnitLit { .. } => .Ok(Value.Unit),
+        .NoneLit { .. } => .Ok(Value.NoneV),
+        .Ident { name, .. } => {
+            if name == "review_approved" {
+                return .Ok(Value.Bool(ctx.review_approved))
+            }
+            if name == "all_gates_pass" {
+                return .Ok(Value.Bool(ctx.all_gates_pass))
+            }
+            if name == "current" {
+                return .Ok(Value.Text("__current__".clone()))
+            }
+            .Err("unknown gate name '${name}'".clone())
+        },
+        .Field { base, name, .. } => {
+            let bv = match m6_eval_gate_expr(base.clone(), ctx) {
+                .Ok(v) => v,
+                .Err(er) => return .Err(er),
+            }
+            m6_rec_field(bv, name)
+        },
+        .Unary { op, expr, .. } => {
+            let v = match m6_eval_gate_expr(expr.clone(), ctx) {
+                .Ok(x) => x,
+                .Err(er) => return .Err(er),
+            }
+            if op == "not" {
+                match v {
+                    .Bool(b) => return .Ok(Value.Bool(!b)),
+                    _ => return .Err("'not' needs a bool".clone()),
+                }
+            }
+            if op == "-" {
+                match v {
+                    .Int(n) => return .Ok(Value.Int(0i64 - n)),
+                    .Float(f) => return .Ok(Value.Float(0.0f64 - f)),
+                    _ => return .Err("unary '-' needs a number".clone()),
+                }
+            }
+            .Err("unknown unary operator '${op}' in gate".clone())
+        },
+        .Binary { op, left, right, .. } => {
+            if op == "and" || op == "or" {
+                let lv = match m6_eval_gate_expr(left.clone(), ctx.clone()) {
+                    .Ok(x) => x,
+                    .Err(er) => return .Err(er),
+                }
+                let lb = match lv {
+                    .Bool(b) => b,
+                    _ => return .Err("'${op}' needs bools".clone()),
+                }
+                if op == "and" && !lb {
+                    return .Ok(Value.Bool(false))
+                }
+                if op == "or" && lb {
+                    return .Ok(Value.Bool(true))
+                }
+                let rv = match m6_eval_gate_expr(right.clone(), ctx) {
+                    .Ok(x) => x,
+                    .Err(er) => return .Err(er),
+                }
+                match rv {
+                    .Bool(rb) => return .Ok(Value.Bool(rb)),
+                    _ => return .Err("'${op}' needs bools".clone()),
+                }
+            }
+            let lv = match m6_eval_gate_expr(left.clone(), ctx.clone()) {
+                .Ok(x) => x,
+                .Err(er) => return .Err(er),
+            }
+            let rv = match m6_eval_gate_expr(right.clone(), ctx) {
+                .Ok(x) => x,
+                .Err(er) => return .Err(er),
+            }
+            if op == "within" {
+                let la = match lv {
+                    .List(xs) => xs,
+                    _ => return .Err("'within' left side must be a permission set".clone()),
+                }
+                let ra = match rv {
+                    .List(xs) => xs,
+                    _ => return .Err("'within' right side must be a permission set".clone()),
+                }
+                let ls: Vec<str> = Vec.new()
+                let i = 0u64
+                while i < la.len() {
+                    match la[i].clone() {
+                        .Text(t) => ls.push(t),
+                        _ => {},
+                    }
+                    i = i + 1u64
+                }
+                let rs: Vec<str> = Vec.new()
+                let i = 0u64
+                while i < ra.len() {
+                    match ra[i].clone() {
+                        .Text(t) => rs.push(t),
+                        _ => {},
+                    }
+                    i = i + 1u64
+                }
+                return .Ok(Value.Bool(m6_within(ls, rs)))
+            }
+            if op == "==" || op == "!=" {
+                let eq = match lv.clone() {
+                    .Bool(a) => match rv.clone() {
+                        .Bool(b) => a == b,
+                        _ => false,
+                    },
+                    .Text(a) => match rv.clone() {
+                        .Text(b) => a == b,
+                        _ => false,
+                    },
+                    .Int(a) => match rv.clone() {
+                        .Int(b) => a == b,
+                        .Float(b) => a.to_f64() == b,
+                        _ => false,
+                    },
+                    .Float(a) => match rv.clone() {
+                        .Float(b) => a == b,
+                        .Int(b) => a == b.to_f64(),
+                        _ => false,
+                    },
+                    _ => false,
+                }
+                return .Ok(Value.Bool(if op == "==" { eq } else { !eq }))
+            }
+            let lf = m6_as_f64(lv)?;
+            let rf = m6_as_f64(rv)?;
+            if op == "<" {
+                return .Ok(Value.Bool(lf < rf))
+            }
+            if op == "<=" {
+                return .Ok(Value.Bool(lf <= rf))
+            }
+            if op == ">" {
+                return .Ok(Value.Bool(lf > rf))
+            }
+            if op == ">=" {
+                return .Ok(Value.Bool(lf >= rf))
+            }
+            if op == "+" {
+                return .Ok(Value.Float(lf + rf))
+            }
+            if op == "-" {
+                return .Ok(Value.Float(lf - rf))
+            }
+            if op == "*" {
+                return .Ok(Value.Float(lf * rf))
+            }
+            if op == "/" {
+                if rf == 0.0f64 {
+                    return .Err("division by zero in gate".clone())
+                }
+                return .Ok(Value.Float(lf / rf))
+            }
+            .Err("unsupported operator '${op}' in gate".clone())
+        },
+        .Call { .. } => m6_eval_call(e, ctx),
+        .Fallback { left, right, .. } => {
+            match m6_eval_gate_expr(left.clone(), ctx.clone()) {
+                .Ok(v) => .Ok(v),
+                .Err(_) => m6_eval_gate_expr(right.clone(), ctx),
+            }
+        },
+        .Try { expr, .. } => m6_eval_gate_expr(expr.clone(), ctx),
+        .Is { value, .. } => m6_eval_gate_expr(value.clone(), ctx),
+        other => {
+            let s = m6_expr_text(other)
+            .Err("unsupported gate expression '${s}'".clone())
+        },
+    }
+}
+
+pub fn m6_check_gate_expr(e: Expr, cand_labels: Vec<str>, tool: str) -> Result<(), str> {
+    match e.clone() {
+        .BoolLit { .. } | .IntLit { .. } | .FloatLit { .. } | .DurLit { .. } | .TextLit { .. } | .UnitLit { .. } | .NoneLit { .. } => .Ok(()),
+        .Ident { name, .. } => {
+            if name == "review_approved" || name == "all_gates_pass" || name == "current" {
+                .Ok(())
+            } else {
+                .Err("unknown gate name '${name}'".clone())
+            }
+        },
+        .Field { base, .. } => m6_check_gate_expr(base.clone(), cand_labels, tool),
+        .Unary { expr, .. } => m6_check_gate_expr(expr.clone(), cand_labels, tool),
+        .Binary { left, right, .. } => {
+            m6_check_gate_expr(left.clone(), cand_labels.clone(), tool.clone())?;
+            m6_check_gate_expr(right.clone(), cand_labels, tool)
+        },
+        .Call { callee, args, .. } => {
+            match callee.clone() {
+                .Ident { name, .. } => {
+                    if name == "tests" || name == "verified" || name == "bench" || name == "canary" {
+                        if args.len() != 1u64 {
+                            return .Err("gate ${name}() expects one string argument".clone())
+                        }
+                        match args[0u64].value.clone() {
+                            .TextLit { .. } => return .Ok(()),
+                            _ => return .Err("gate ${name}() expects a string literal argument".clone()),
+                        }
+                    }
+                    if name == "permissions" {
+                        if args.len() != 1u64 {
+                            return .Err("gate permissions() expects one tool name".clone())
+                        }
+                        match args[0u64].value.clone() {
+                            .Ident { name: tn, .. } => {
+                                let ok = tn == tool
+                                let i = 0u64
+                                while i < cand_labels.len() && !ok {
+                                    if cand_labels[i] == tn {
+                                        return .Ok(())
+                                    }
+                                    i = i + 1u64
+                                }
+                                if ok {
+                                    return .Ok(())
+                                }
+                                return .Err("gate permissions(): unknown tool '${tn}'".clone())
+                            },
+                            _ => return .Err("gate permissions() expects a tool identifier".clone()),
+                        }
+                    }
+                    .Err("unknown gate function '${name}'".clone())
+                },
+                .Field { base, name, .. } => {
+                    match base.clone() {
+                        .Ident { name: bn, .. } => {
+                            if bn == "current" && name == "bench" {
+                                if args.len() != 1u64 {
+                                    return .Err("current.bench() expects one string argument".clone())
+                                }
+                                match args[0u64].value.clone() {
+                                    .TextLit { .. } => return .Ok(()),
+                                    _ => return .Err("current.bench() expects a string literal argument".clone()),
+                                }
+                            }
+                            .Err("unknown gate call '${bn}.${name}'".clone())
+                        },
+                        _ => .Err("unsupported gate call".clone()),
+                    }
+                },
+                _ => .Err("unsupported gate call".clone()),
+            }
+        },
+        other => {
+            let s = m6_expr_text(other)
+            .Err("unsupported gate expression '${s}'".clone())
+        },
+    }
+}
+
+pub fn m6_rollback_spec(e: Expr) -> Result<M6Rollback, str> {
+    match e.clone() {
+        .Binary { op, left, right, .. } => {
+            let goodop = op == ">" || op == ">=" || op == "<" || op == "<="
+            if !goodop {
+                return .Err("rollback condition must compare a canary metric with >, >=, <, or <=".clone())
+            }
+            let metric = match left.clone() {
+                .Field { base, name, .. } => {
+                    match base.clone() {
+                        .Call { callee, args, .. } => {
+                            match callee.clone() {
+                                .Ident { name: fn_name, .. } => {
+                                    if fn_name != "canary" {
+                                        return .Err("rollback condition must read canary(\"name\").<metric>".clone())
+                                    }
+                                    let suite = m6_call_arg_text(args)?;
+                                    (suite, name)
+                                },
+                                _ => return .Err("rollback condition must read canary(\"name\").<metric>".clone()),
+                            }
+                        },
+                        _ => return .Err("rollback condition must read canary(\"name\").<metric>".clone()),
+                    }
+                },
+                _ => return .Err("rollback condition must read canary(\"name\").<metric>".clone()),
+            }
+            if metric.1 != "error_rate" && metric.1 != "latency_p95" && metric.1 != "verified_rate" {
+                return .Err("unknown canary metric '${metric.1}' (use error_rate, latency_p95, or verified_rate)".clone())
+            }
+            let threshold = match right.clone() {
+                .FloatLit { value, .. } => value,
+                .IntLit { value, .. } => value.to_f64(),
+                _ => return .Err("rollback threshold must be a number literal".clone()),
+            }
+            .Ok(M6Rollback { suite: metric.0, metric: metric.1, op: op, threshold: threshold })
+        },
+        _ => .Err("rollback condition must be canary(\"name\").<metric> <op> <number>".clone()),
+    }
+}
+
+pub fn m6_rollback_triggered(rb: M6Rollback, c: M6Canary) -> bool {
+    let v = if rb.metric == "error_rate" {
+        c.error_rate
+    } else if rb.metric == "latency_p95" {
+        c.latency_p95
+    } else {
+        c.verified_rate
+    }
+    if rb.op == ">" {
+        return v > rb.threshold
+    }
+    if rb.op == ">=" {
+        return v >= rb.threshold
+    }
+    if rb.op == "<" {
+        return v < rb.threshold
+    }
+    v <= rb.threshold
+}
+
+pub fn m6_check_revises(program: Program) -> () fails { Raised } {
+    let i = 0u64
+    while i < program.revises.len() {
+        let rd = program.revises[i].clone()
+        let found_tool = false
+        let f = 0u64
+        while f < program.fns.len() {
+            let d = program.fns[f].clone()
+            if d.kind == "tool" && d.name == rd.tool {
+                found_tool = true
+            }
+            f = f + 1u64
+        }
+        if !found_tool {
+            fail cerr("E_REVISE", "revise block names unknown tool '${rd.tool}'", rd.line, rd.col)
+        }
+        if rd.candidates.len() == 0u64 {
+            fail cerr("E_REVISE", "revise '${rd.tool}' needs at least one candidate", rd.line, rd.col)
+        }
+        let labels: Vec<str> = Vec.new()
+        let versions: Vec<str> = Vec.new()
+        let ci = 0u64
+        while ci < rd.candidates.len() {
+            let c = rd.candidates[ci].clone()
+            if c.label == "" || c.from_path == "" || c.version == "" {
+                fail cerr("E_REVISE", "revise '${rd.tool}' candidate needs a label, source path, and version", c.line, c.col)
+            }
+            let li = 0u64
+            while li < labels.len() {
+                if labels[li] == c.label {
+                    fail cerr("E_REVISE", "revise '${rd.tool}' has duplicate candidate label '${c.label}'", c.line, c.col)
+                }
+                li = li + 1u64
+            }
+            labels.push(c.label.clone())
+            versions.push(c.version.clone())
+            ci = ci + 1u64
+        }
+        if rd.gates.len() == 0u64 {
+            fail cerr("E_REVISE", "revise '${rd.tool}' needs at least one gate", rd.line, rd.col)
+        }
+        let gi = 0u64
+        while gi < rd.gates.len() {
+            let g = rd.gates[gi].clone()
+            match m6_check_gate_expr(g.expr.clone(), labels.clone(), rd.tool.clone()) {
+                .Ok(_) => {},
+                .Err(msg) => fail cerr("E_REVISE", "revise '${rd.tool}' gate ${gi + 1u64}: ${msg}", g.line, g.col),
+            }
+            gi = gi + 1u64
+        }
+        let pv_ok = false
+        let vi = 0u64
+        while vi < versions.len() {
+            if versions[vi] == rd.promote_version {
+                pv_ok = true
+            }
+            vi = vi + 1u64
+        }
+        if !pv_ok {
+            fail cerr("E_REVISE", "revise '${rd.tool}' promote version '${rd.promote_version}' is not a candidate", rd.line, rd.col)
+        }
+        match rd.promote_when.clone() {
+            .None => fail cerr("E_REVISE", "revise '${rd.tool}' needs 'promote <version> when <condition>'", rd.line, rd.col),
+            .Some(pe) => {
+                match m6_check_promote_expr(pe.clone()) {
+                    .Ok(_) => {},
+                    .Err(msg) => fail cerr("E_REVISE", "revise '${rd.tool}' promote condition: ${msg}", rd.line, rd.col),
+                }
+            },
+        }
+        if !rd.else_keep {
+            fail cerr("E_REVISE", "revise '${rd.tool}' must include 'else keep current'", rd.line, rd.col)
+        }
+        if rd.rollback_version == "" {
+            fail cerr("E_REVISE", "revise '${rd.tool}' needs 'rollback to <version> when <condition>'", rd.line, rd.col)
+        }
+        match rd.rollback_when.clone() {
+            .None => fail cerr("E_REVISE", "revise '${rd.tool}' needs a rollback condition", rd.line, rd.col),
+            .Some(re) => {
+                match m6_rollback_spec(re.clone()) {
+                    .Ok(_) => {},
+                    .Err(msg) => fail cerr("E_REVISE", "revise '${rd.tool}' rollback: ${msg}", rd.line, rd.col),
+                }
+            },
+        }
+        i = i + 1u64
+    }
+    // Agent model declarations: remote providers need an explicit model.use row.
+    let fi = 0u64
+    while fi < program.fns.len() {
+        let d = program.fns[fi].clone()
+        if d.kind == "agent" && d.version.starts_with("remote".clone()) {
+            let ok = false
+            let u = 0u64
+            while u < d.uses.len() {
+                if d.uses[u].starts_with("model.use".clone()) {
+                    ok = true
+                }
+                u = u + 1u64
+            }
+            if !ok {
+                fail cerr("E_MODEL", "agent '${d.name}' uses remote model '${d.version}' without 'uses model.use'", d.line, d.col)
+            }
+        }
+        fi = fi + 1u64
+    }
+}
+
+fn m6_check_promote_expr(e: Expr) -> Result<(), str> {
+    match e.clone() {
+        .BoolLit { .. } => .Ok(()),
+        .Ident { name, .. } => {
+            if name == "all_gates_pass" || name == "review_approved" {
+                .Ok(())
+            } else {
+                .Err("unknown name '${name}' (use all_gates_pass or review_approved)".clone())
+            }
+        },
+        .Unary { op, expr, .. } => {
+            if op != "not" {
+                return .Err("unsupported operator '${op}'".clone())
+            }
+            m6_check_promote_expr(expr.clone())
+        },
+        .Binary { op, left, right, .. } => {
+            if op != "and" && op != "or" {
+                return .Err("unsupported operator '${op}' (use and/or)".clone())
+            }
+            m6_check_promote_expr(left.clone())?;
+            m6_check_promote_expr(right.clone())
+        },
+        _ => .Err("promote condition must use all_gates_pass, review_approved, and/or not".clone()),
+    }
+}
+
+pub fn m6_expr_text(e: Expr) -> str {
+    match e {
+        .BoolLit { value, .. } => if value { "true".clone() } else { "false".clone() },
+        .IntLit { value, .. } => "${value}".clone(),
+        .FloatLit { value, .. } => "${value}".clone(),
+        .DurLit { value, .. } => dur_text(value),
+        .TextLit { value, .. } => "\"${value}\"".clone(),
+        .UnitLit { .. } => "()".clone(),
+        .NoneLit { .. } => "none".clone(),
+        .Ident { name, .. } => name.clone(),
+        .Field { base, name, .. } => {
+            let b = m6_expr_text(base.clone())
+            "${b}.${name}".clone()
+        },
+        .Call { callee, args, .. } => {
+            let c = m6_expr_text(callee.clone())
+            let s = ""
+            let i = 0u64
+            while i < args.len() {
+                if i > 0u64 {
+                    s = "${s}, "
+                }
+                let a = m6_expr_text(args[i].value.clone())
+                s = "${s}${a}"
+                i = i + 1u64
+            }
+            "${c}(${s})".clone()
+        },
+        .Unary { op, expr, .. } => {
+            let x = m6_expr_text(expr.clone())
+            if op == "not" {
+                "not ${x}".clone()
+            } else {
+                "(-${x})".clone()
+            }
+        },
+        .Binary { op, left, right, .. } => {
+            let l = m6_expr_text(left.clone())
+            let r = m6_expr_text(right.clone())
+            "(${l} ${op} ${r})".clone()
+        },
+        _ => "<expr>".clone(),
+    }
+}
+
+pub fn m6_stats(samples: Vec<i64>) -> (f64, f64, f64, i64) {
+    let n = samples.len()
+    if n == 0u64 {
+        return (0.0f64, 0.0f64, 0.0f64, 0i64)
+    }
+    let out: Vec<i64> = Vec.new()
+    let i = 0u64
+    while i < n {
+        out.push(samples[i])
+        i = i + 1u64
+    }
+    let a = 1u64
+    while a < out.len() {
+        let v = out[a]
+        let b = a
+        let moving = true
+        while b > 0u64 && moving {
+            if out[b - 1u64] > v {
+                out[b] = out[b - 1u64]
+                b = b - 1u64
+            } else {
+                moving = false
+            }
+        }
+        out[b] = v
+        a = a + 1u64
+    }
+    let last = out.len() - 1u64
+    let p50 = out[(last * 50u64) / 100u64].to_f64()
+    let p95 = out[(last * 95u64) / 100u64].to_f64()
+    let p99 = out[(last * 99u64) / 100u64].to_f64()
+    (p50, p95, p99, n.to_i64())
+}
+
+pub fn m6_canary_stats(text: str) -> M6Canary {
+    let total = 0i64
+    let ok = 0i64
+    let fail = 0i64
+    let lat: Vec<i64> = Vec.new()
+    let lines = text.split("\n")
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone().trim()
+        if line != "" {
+            let p = line.split("|")
+            if p.len() == 2u64 {
+                total = total + 1i64
+                let kind = p[0u64].clone()
+                if kind == "ok" {
+                    ok = ok + 1i64
+                } else if kind == "fail" {
+                    fail = fail + 1i64
+                }
+                let ms = std.text.parse_i64(p[1u64].clone()) ?? 0i64
+                lat.push(ms)
+            }
+        }
+        i = i + 1u64
+    }
+    let sorted: Vec<i64> = Vec.new()
+    let j = 0u64
+    while j < lat.len() {
+        sorted.push(lat[j])
+        j = j + 1u64
+    }
+    let a = 1u64
+    while a < sorted.len() {
+        let v = sorted[a]
+        let b = a
+        let moving = true
+        while b > 0u64 && moving {
+            if sorted[b - 1u64] > v {
+                sorted[b] = sorted[b - 1u64]
+                b = b - 1u64
+            } else {
+                moving = false
+            }
+        }
+        sorted[b] = v
+        a = a + 1u64
+    }
+    let lat_p95 = 0.0f64
+    if sorted.len() > 0u64 {
+        let idx = (sorted.len() - 1u64) * 95u64 / 100u64
+        lat_p95 = sorted[idx].to_f64()
+    }
+    let er = if total > 0i64 { fail.to_f64() / total.to_f64() } else { 0.0f64 }
+    let vr = if total > 0i64 { ok.to_f64() / total.to_f64() } else { 0.0f64 }
+    M6Canary { total: total, error_rate: er, latency_p95: lat_p95, verified_rate: vr }
+}
+
+pub fn m6_audit_json(actor: str, now_ns: i64, tool: str, action: str, from_ver: str, to_ver: str, from_fp: str, to_fp: str, gates: str, bench: str, schema_diff: str, reason: str) -> str {
+    let a = tool_json_str(actor.clone())
+    let t = tool_json_str(tool.clone())
+    let ac = tool_json_str(action.clone())
+    let fv = tool_json_str(from_ver.clone())
+    let tv = tool_json_str(to_ver.clone())
+    let ff = tool_json_str(from_fp.clone())
+    let tf = tool_json_str(to_fp.clone())
+    let g = tool_json_str(gates.clone())
+    let b = tool_json_str(bench.clone())
+    let sd = tool_json_str(schema_diff.clone())
+    let r = tool_json_str(reason.clone())
+    "{\"time_ns\":${now_ns},\"actor\":${a},\"tool\":${t},\"action\":${ac},\"from_version\":${fv},\"to_version\":${tv},\"from_fingerprint\":${ff},\"to_fingerprint\":${tf},\"gates\":${g},\"bench\":${b},\"schema_diff\":${sd},\"reason\":${r}}".clone()
+}
+
+pub fn m6_schema_diff(old_in: str, old_out: str, new_in: str, new_out: str) -> str {
+    let a = if old_in == new_in { "input: same" } else { "input: changed" }
+    let b = if old_out == new_out { "output: same" } else { "output: changed" }
+    "${a}; ${b}".clone()
+}
+
+fn m6_find_record(program: Program, name: str) -> Option<RecordDecl> {
+    let i = 0u64
+    while i < program.records.len() {
+        if program.records[i].name == name {
+            return .Some(program.records[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn m6_find_enum(program: Program, name: str) -> Option<EnumDecl> {
+    let i = 0u64
+    while i < program.enums.len() {
+        if program.enums[i].name == name {
+            return .Some(program.enums[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn m6_find_alias(program: Program, name: str) -> Option<TypeExpr> {
+    let i = 0u64
+    while i < program.aliases.len() {
+        if program.aliases[i].name == name {
+            return .Some(program.aliases[i].ty.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn m6_fake_answer_json(program: Program, te: TypeExpr) -> str {
+    let depth = 20u64
+    m6_fake_ty_json(program, te, depth)
+}
+
+fn m6_fake_ty_json(program: Program, te: TypeExpr, depth: u64) -> str {
+    if depth == 0u64 {
+        return "null".clone()
+    }
+    match te {
+        .Record { fields, .. } => {
+            let s = "{"
+            let i = 0u64
+            while i < fields.len() {
+                if i > 0u64 {
+                    s = "${s},"
+                }
+                let k = tool_json_str(fields[i].0.clone())
+                let v = m6_fake_ty_json(program.clone(), fields[i].1.clone(), depth - 1u64)
+                s = "${s}${k}:${v}"
+                i = i + 1u64
+            }
+            "${s}}".clone()
+        },
+        .Fn { .. } => "null".clone(),
+        .Named { name, args, .. } => {
+            if name == "text" || name == "bytes" {
+                return "\"ok\"".clone()
+            }
+            if name == "int" || name == "uint" {
+                return "1".clone()
+            }
+            if name == "float" {
+                return "0.5".clone()
+            }
+            if name == "bool" {
+                return "true".clone()
+            }
+            if name == "unit" {
+                return "null".clone()
+            }
+            if name == "duration" {
+                return "\"1ms\"".clone()
+            }
+            if name == "list" {
+                return "[]".clone()
+            }
+            if name == "maybe" {
+                return "null".clone()
+            }
+            if name == "map" {
+                return "{}".clone()
+            }
+            match m6_find_record(program.clone(), name.clone()) {
+                .Some(r) => {
+                    let s = "{"
+                    let i = 0u64
+                    while i < r.fields.len() {
+                        if i > 0u64 {
+                            s = "${s},"
+                        }
+                        let k = tool_json_str(r.fields[i].name.clone())
+                        let v = m6_fake_ty_json(program.clone(), r.fields[i].ty.clone(), depth - 1u64)
+                        s = "${s}${k}:${v}"
+                        i = i + 1u64
+                    }
+                    return "${s}}".clone()
+                },
+                .None => {},
+            }
+            match m6_find_enum(program.clone(), name.clone()) {
+                .Some(en) => {
+                    if en.cases.len() > 0u64 {
+                        let c0 = en.cases[0u64].clone()
+                        if c0.positional.len() == 0u64 && c0.named.len() == 0u64 {
+                            return tool_json_str(c0.name.clone())
+                        }
+                    }
+                    return "\"ok\"".clone()
+                },
+                .None => {},
+            }
+            match m6_find_alias(program.clone(), name.clone()) {
+                .Some(t) => return m6_fake_ty_json(program, t, depth - 1u64),
+                .None => {},
+            }
+            let _ = args
+            "null".clone()
+        },
+    }
+}
+
+pub fn m6_model_validate(program: Program, te: TypeExpr, answer_json: str) -> Result<Value, str> {
+    let jv = match m4_json_parse(answer_json) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("output: invalid JSON: ${e}".clone()),
+    }
+    m4_jval_to_value(program, te, jv, "model output".clone())
+}
+
+pub fn m6_audit_expr_ok(e: Expr) -> bool {
+    match m6_check_promote_expr(e) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}

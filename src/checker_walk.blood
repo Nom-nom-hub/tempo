@@ -264,6 +264,9 @@ pub fn check_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, callee: E
             }
             match base.clone() {
                 .Ident { name: bn, line: bl, col: bc } => {
+                    if bn == "model" && name == "ask" {
+                        return m6_check_model_call(ctx.clone(), args.clone(), line, col)?
+                    }
                     let ag: Option<FnDecl> = .None
                     let agi = 0u64
                     while agi < ctx.fns.len() {
@@ -351,7 +354,21 @@ pub fn check_call(mut s: Scope, ctx: Ctx, fr: Frame, mut reqs: ReqLog, callee: E
             check_method(bt, name, atys, line, col)?
         },
         .Ident { name, .. } => {
-            let atys = check_args(mut s, ctx.clone(), fr.clone(), mut reqs, args)?
+            let atys = check_args(mut s, ctx.clone(), fr.clone(), mut reqs, args.clone())?
+            if name == "retry" {
+                return Ty.Any
+            }
+            if name == "retry_delay" {
+                need_count("retry_delay", atys.clone(), 3u64, line, col)?;
+                arg_expect(atys[0u64].clone(), Ty.Int, "retry_delay")?;
+                arg_expect(atys[1u64].clone(), Ty.Text, "retry_delay")?;
+                arg_expect(atys[2u64].clone(), Ty.Dur, "retry_delay")?;
+                return Ty.Dur
+            }
+            if name == "is_retryable" {
+                need_count("is_retryable", atys.clone(), 1u64, line, col)?;
+                return Ty.Bool
+            }
             match check_builtin(name.clone(), atys.clone(), line, col)? {
                 .Some(t) => {
                     if name == "str" && atys.len() == 1u64 {

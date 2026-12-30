@@ -1039,6 +1039,7 @@ pub fn check_program_with(program: Program, opts: CheckOpts) -> Program fails { 
     let ts = Scope { vars: Vec.new() }
     let treqs = ReqLog { reqs: Vec.new() }
     let _top = check_block(mut ts, ctx_top, no_ret.clone(), mut treqs, program.stmts.clone())?
+    m6_check_revises(program.clone())?
     // 8. tests (tool tests run with the target tool's uses as stub capabilities)
     let tests = program.tests.clone()
     let i = 0u64

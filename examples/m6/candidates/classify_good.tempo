@@ -1,0 +1,19 @@
+record Classification {
+    label: text,
+    confidence: int,
+}
+
+tool classify(text: text) -> text
+    version 2.0.0-rc.2
+    purpose "Candidate classifier (gated revision)."
+    ensures result != ""
+{
+    "candidate"
+}
+
+test "classify_cases" {
+    let r = classify("hello")
+    verify r is ok(_) else raise Unverified("call failed")
+    let got = r?
+    verify got == "candidate" else raise Unverified("wrong label")
+}

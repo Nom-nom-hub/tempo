@@ -275,6 +275,14 @@ pub fn merge_out_simple(mut out: Vec<str>, more: Vec<str>) {
 pub fn eval_call(ev: Ev, mut env: Env, callee: Expr, args: Vec<Arg>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
     match callee {
         .Field { base, name, .. } => {
+            let is_model_ask = match base.clone() {
+                .Ident { name: bn, .. } => bn == "model" && name == "ask" && env_get(env.clone(), bn.clone()).is_none(),
+                _ => false,
+            }
+            if is_model_ask {
+                let e2 = Env { vars: env.vars.clone() }
+                return m6_eval_model_ask(ev, mut e2, args, line, col)?
+            }
             let cap_mod: Option<str> = match base.clone() {
                 .Ident { name: bn, .. } => {
                     if is_cap_module(bn.clone()) && env_get(env.clone(), bn.clone()).is_none() {
@@ -330,6 +338,10 @@ pub fn eval_call(ev: Ev, mut env: Env, callee: Expr, args: Vec<Arg>, line: u64, 
             }
         },
         .Ident { name, .. } => {
+            if name == "retry" {
+                let e2 = Env { vars: env.vars.clone() }
+                return m6_eval_retry(ev, e2, args, line, col)?
+            }
             let av = eval_args(ev.clone(), mut env, args)?
             let fv = env_get(env.clone(), name.clone())
             let is_fn_val = match fv.clone() {

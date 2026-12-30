@@ -1,0 +1,8 @@
+Package {
+    name: "m6"
+    version: "0.1.0"
+    entry: "src/main.tempo"
+    dependencies: []
+    enabled_tools: []
+    grants: []
+}

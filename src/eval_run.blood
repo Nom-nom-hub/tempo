@@ -1130,6 +1130,8 @@ pub fn fail_kind_of(v: Value) -> str {
 pub fn eval_verified(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std.tasks.Tasks, HostOps } {
     let t0 = std.tasks.fiber_now()
     let local = Env { vars: env.vars.clone() }
+    let fns = ev.fns.clone()
+    let checks = m6_collect_checks(body.clone(), fns)
     let r: Result<Evaluated, Throw> = try eval_block(mut local, ev, body)
     let t1 = std.tasks.fiber_now()
     let dur = (t1 - t0).to_i64()
@@ -1146,11 +1148,13 @@ pub fn eval_verified(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std
                     } else {
                         .Some("verify")
                     }
-                    let report = make_report(false, verified, steps, dur, fs)
+                    let check_vals = m6_check_values(checks.clone(), false, 999999999u64)
+                    let report = m6_make_report_checks(false, verified, steps, dur, fs, check_vals)
                     Evaluated { val: Value.Err { error: error, report: report }, out: be.out, steps: steps, flow: .None }
                 },
                 other => {
-                    let report = make_report(true, true, steps, dur, .None)
+                    let check_vals = m6_check_values(checks.clone(), true, 0u64)
+                    let report = m6_make_report_checks(true, true, steps, dur, .None, check_vals)
                     Evaluated { val: Value.Ok { value: other, report: report }, out: be.out, steps: steps, flow: .None }
                 }
             }
@@ -1164,7 +1168,8 @@ pub fn eval_verified(ev: Ev, body: Vec<Stmt>, env: Env) -> Evaluated needs { std
             } else {
                 .Some("verify")
             }
-            let report = make_report(false, verified, 1u64, dur, fs)
+            let check_vals = m6_check_values(checks.clone(), false, er.line)
+            let report = m6_make_report_checks(false, verified, 1u64, dur, fs, check_vals)
             Evaluated { val: Value.Err { error: f, report: report }, out: er.out, steps: 1u64, flow: .None }
         }
     }

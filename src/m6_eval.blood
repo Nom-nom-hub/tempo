@@ -1,0 +1,476 @@
+namespace tempo
+
+// M6 evaluator helpers: model.ask (local fake provider + schema validation),
+// retry policy block, and verified report checks.
+
+pub fn m6_program_of_ev(ev: Ev) -> Program {
+    Program { module_name: "m6".clone(), imports: Vec.new(), fns: ev.fns.clone(), records: ev.records.clone(), enums: ev.enums.clone(), aliases: Vec.new(), consts: Vec.new(), tests: Vec.new(), mems: ev.mems.clone(), revises: Vec.new(), stmts: Vec.new() }
+}
+
+pub fn m6_retry_delay_ns(attempt: i64, policy: str, base_ns: i64) -> i64 {
+    if base_ns <= 0i64 || policy == "none" {
+        return 0i64
+    }
+    if policy == "fixed" {
+        return base_ns
+    }
+    let n = if attempt < 1i64 { 0i64 } else { attempt - 1i64 }
+    let mut_d = base_ns
+    let i = 0i64
+    while i < n {
+        if mut_d > 3_000_000_000_000_000_000i64 {
+            return mut_d
+        }
+        mut_d = mut_d * 2i64
+        i = i + 1i64
+    }
+    mut_d
+}
+
+pub fn m6_error_retryable(v: Value) -> bool {
+    match v {
+        .Fail { kind, retryable, .. } => {
+            retryable || kind == "Internal" || kind == "Unavailable" || kind == "Timeout" || kind == "RateLimited" || kind == "Storage"
+        },
+        _ => false,
+    }
+}
+
+pub fn m6_eval_retry(ev: Ev, env: Env, args: Vec<Arg>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    let attempts = 1i64
+    let backoff = "exponential".clone()
+    let base_ns = 0i64
+    let on = "retryable".clone()
+    let has_block = false
+    let block_body: Vec<Stmt> = Vec.new()
+    let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
+    let mut_env = Env { vars: env.vars.clone() }
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        match a.value.clone() {
+            .Block { body, .. } => {
+                has_block = true
+                block_body = body.clone()
+            },
+            other => {
+                let ve = eval_expr(mut mut_env, ev.clone(), other)?;
+                merge_out(mut acc, ve.out.clone())
+                acc.steps = acc.steps + ve.steps
+                match a.name.clone() {
+                    .Some(n) => {
+                        if n == "attempts" {
+                            match ve.val.clone() {
+                                .Int(v) => {
+                                    attempts = v
+                                },
+                                _ => fail throw_fail("Usage", "retry attempts must be an int", a.line, a.col),
+                            }
+                        } else if n == "backoff" {
+                            match ve.val.clone() {
+                                .Text(v) => {
+                                    backoff = v.clone()
+                                },
+                                _ => fail throw_fail("Usage", "retry backoff must be text", a.line, a.col),
+                            }
+                        } else if n == "base" {
+                            match ve.val.clone() {
+                                .Dur(v) => {
+                                    base_ns = v
+                                },
+                                _ => fail throw_fail("Usage", "retry base must be a duration", a.line, a.col),
+                            }
+                        } else if n == "on" {
+                            match ve.val.clone() {
+                                .Text(v) => {
+                                    on = v.clone()
+                                },
+                                _ => fail throw_fail("Usage", "retry on must be text", a.line, a.col),
+                            }
+                        } else {
+                            fail throw_fail("Usage", "unknown retry option '${n}'", a.line, a.col)
+                        }
+                    },
+                    .None => {
+                        fail throw_fail("Usage", "retry options must be named", a.line, a.col)
+                    },
+                }
+            },
+        }
+        i = i + 1u64
+    }
+    if !has_block {
+        fail throw_fail("Usage", "retry needs a block to run", line, col)
+    }
+    if backoff != "none" && backoff != "fixed" && backoff != "exponential" {
+        fail throw_fail("Usage", "retry backoff must be none, fixed, or exponential", line, col)
+    }
+    let total = if attempts < 1i64 { 1i64 } else { attempts }
+    let attempt = 1i64
+    let done = false
+    let final_val = Value.Unit
+    while !done {
+        let r: Result<Evaluated, Throw> = try eval_block(mut mut_env, ev.clone(), block_body.clone())
+        match r {
+            .Ok(be) => {
+                merge_out(mut acc, be.out.clone())
+                acc.steps = acc.steps + be.steps + 1u64
+                let failed = match be.val.clone() {
+                    .Err { .. } => true,
+                    _ => false,
+                }
+                if !failed {
+                    final_val = match be.val.clone() {
+                        .Ok { .. } => be.val.clone(),
+                        other => Value.Ok { value: other, report: make_report(true, true, 1u64, 0i64, .None) },
+                    }
+                    done = true
+                } else if attempt < total && (on == "all" || m6_error_retryable(be.val.clone())) {
+                    let d = m6_retry_delay_ns(attempt, backoff.clone(), base_ns)
+                    if d > 0i64 {
+                        let se = eval_builtin("sleep".clone(), [Value.Dur(d)], line, col)?
+                        merge_out(mut acc, se.out.clone())
+                        acc.steps = acc.steps + se.steps
+                    }
+                    attempt = attempt + 1i64
+                } else {
+                    final_val = be.val.clone()
+                    done = true
+                }
+            },
+            .Err(er) => {
+                merge_out(mut acc, er.out.clone())
+                acc.steps = acc.steps + 1u64
+                let fv = to_failure(er.value.clone())
+                if attempt < total && (on == "all" || m6_error_retryable(fv.clone())) {
+                    let d = m6_retry_delay_ns(attempt, backoff.clone(), base_ns)
+                    if d > 0i64 {
+                        let se = eval_builtin("sleep".clone(), [Value.Dur(d)], line, col)?
+                        merge_out(mut acc, se.out.clone())
+                        acc.steps = acc.steps + se.steps
+                    }
+                    attempt = attempt + 1i64
+                } else {
+                    final_val = Value.Err { error: fv, report: make_report(false, true, 1u64, 0i64, .None) }
+                    done = true
+                }
+            },
+        }
+    }
+    Evaluated { val: final_val, out: acc.out, steps: acc.steps, flow: .None }
+}
+
+fn m6_has_model_grant(ev: Ev) -> bool {
+    let i = 0u64
+    while i < ev.grants.len() {
+        if ev.grants[i].starts_with("model.use".clone()) {
+            return true
+        }
+        i = i + 1u64
+    }
+    let i = 0u64
+    while i < ev.uses.len() {
+        if ev.uses[i].starts_with("model.use".clone()) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn m6_eval_model_ask(ev: Ev, mut env: Env, args: Vec<Arg>, line: u64, col: u64) -> Evaluated needs { std.tasks.Tasks, HostOps } fails { Throw } {
+    let provider = "local".clone()
+    let type_name = "".clone()
+    let acc = Evaluated { val: Value.Unit, out: Vec.new(), steps: 0u64, flow: .None }
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        let mut_skip = false
+        match a.name.clone() {
+            .Some(n) => {
+                if n == "output" || n == "schema" {
+                    match a.value.clone() {
+                        .Ident { name, .. } => {
+                            type_name = name.clone()
+                        },
+                        _ => {
+                            return Evaluated { val: Value.Err { error: mk_fail("InvalidInput".clone(), "model.ask ${n}: must name a type".clone(), false), report: make_report(false, true, acc.steps + 1u64, 0i64, .None) }, out: acc.out, steps: acc.steps + 1u64, flow: .None }
+                        },
+                    }
+                    mut_skip = true
+                } else if n == "provider" {
+                    match a.value.clone() {
+                        .TextLit { value, .. } => {
+                            provider = value.clone()
+                        },
+                        _ => {
+                            let pe = eval_expr(mut env, ev.clone(), a.value.clone())?
+                            merge_out(mut acc, pe.out.clone())
+                            acc.steps = acc.steps + pe.steps
+                            match pe.val.clone() {
+                                .Text(t) => {
+                                    provider = t.clone()
+                                },
+                                _ => {
+                                    return Evaluated { val: Value.Err { error: mk_fail("Usage".clone(), "model.ask provider must be text".clone(), false), report: make_report(false, true, acc.steps + 1u64, 0i64, .None) }, out: acc.out, steps: acc.steps + 1u64, flow: .None }
+                                },
+                            }
+                        },
+                    }
+                    mut_skip = true
+                }
+            },
+            .None => {},
+        }
+        if !mut_skip {
+            let ae = eval_expr(mut env, ev.clone(), a.value.clone())?
+            merge_out(mut acc, ae.out.clone())
+            acc.steps = acc.steps + ae.steps
+        }
+        i = i + 1u64
+    }
+    let steps = acc.steps + 1u64
+    if type_name == "" {
+        return Evaluated { val: Value.Err { error: mk_fail("InvalidInput".clone(), "model.ask needs output: <Type>".clone(), false), report: make_report(false, true, steps, 0i64, .None) }, out: acc.out, steps: steps, flow: .None }
+    }
+    let te = TypeExpr.Named { name: type_name.clone(), args: Vec.new(), line: line, col: col }
+    let program = m6_program_of_ev(ev.clone())
+    let is_remote = provider.starts_with("remote".clone())
+    let answer = "".clone()
+    if is_remote {
+        let granted = m6_has_model_grant(ev.clone())
+        let secret_ok = match host_env_get(ev.host.clone(), "TEMPO_MODEL_SECRET".clone()) {
+            .Some(s) => s != "",
+            .None => false,
+        }
+        if !granted || !secret_ok {
+            let msg = "remote model provider '${provider}' requires model.use grant and secret model.api_key".clone()
+            return Evaluated { val: Value.Err { error: mk_fail("Denied".clone(), msg, false), report: make_report(false, true, steps, 0i64, .None) }, out: acc.out, steps: steps, flow: .None }
+        }
+        match host_env_get(ev.host.clone(), "TEMPO_FAKE_MODEL_OUTPUT".clone()) {
+            .Some(s) => {
+                if s != "" {
+                    answer = s.clone()
+                } else {
+                    return Evaluated { val: Value.Err { error: mk_fail("Unavailable".clone(), "remote model provider '${provider}' has no endpoint configured".clone(), true), report: make_report(false, true, steps, 0i64, .None) }, out: acc.out, steps: steps, flow: .None }
+                }
+            },
+            .None => {
+                return Evaluated { val: Value.Err { error: mk_fail("Unavailable".clone(), "remote model provider '${provider}' has no endpoint configured".clone(), true), report: make_report(false, true, steps, 0i64, .None) }, out: acc.out, steps: steps, flow: .None }
+            },
+        }
+    } else {
+        let env_out = host_env_get(ev.host.clone(), "TEMPO_FAKE_MODEL_OUTPUT".clone())
+        match env_out {
+            .Some(s) => {
+                if s != "" {
+                    answer = s.clone()
+                } else {
+                    answer = m6_fake_answer_json(program.clone(), te.clone())
+                }
+            },
+            .None => {
+                answer = m6_fake_answer_json(program.clone(), te.clone())
+            },
+        }
+    }
+    match m6_model_validate(program, te, answer.clone()) {
+        .Ok(v) => Evaluated { val: Value.Ok { value: v, report: make_report(true, true, steps, 0i64, .None) }, out: acc.out, steps: steps, flow: .None },
+        .Err(msg) => Evaluated { val: Value.Err { error: mk_fail("InvalidOutput".clone(), msg.clone(), false), report: make_report(false, false, steps, 0i64, .None) }, out: acc.out, steps: steps, flow: .None },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verified report checks: collect named verify statements and tool calls.
+// ---------------------------------------------------------------------------
+
+fn m6_stmt_checks(stmts: Vec<Stmt>, fns: Vec<FnDecl>, mut out: Vec<(str, str, u64)>) {
+    let i = 0u64
+    while i < stmts.len() {
+        m6_stmt_check_one(stmts[i].clone(), fns.clone(), mut out)
+        i = i + 1u64
+    }
+}
+
+fn m6_expr_checks(e: Expr, fns: Vec<FnDecl>, mut out: Vec<(str, str, u64)>) {
+    match e {
+        .Call { callee, args, line, .. } => {
+            match callee.clone() {
+                .Ident { name, .. } => {
+                    let is_tool = false
+                    let plain = m6_eval_plain_name(name.clone())
+                    let fi = 0u64
+                    while fi < fns.len() {
+                        let d = fns[fi].clone()
+                        if d.kind == "tool" && (d.name == name || d.name == plain) {
+                            is_tool = true
+                        }
+                        fi = fi + 1u64
+                    }
+                    if is_tool {
+                        out.push(("tool".clone(), "tool:${plain}".clone(), line))
+                    }
+                },
+                other => m6_expr_checks(other, fns.clone(), mut out),
+            }
+            let ai = 0u64
+            while ai < args.len() {
+                m6_expr_checks(args[ai].value.clone(), fns.clone(), mut out)
+                ai = ai + 1u64
+            }
+        },
+        .Binary { left, right, .. } => {
+            m6_expr_checks(left, fns.clone(), mut out)
+            m6_expr_checks(right, fns, mut out)
+        },
+        .Unary { expr, .. } => m6_expr_checks(expr, fns, mut out),
+        .Field { base, .. } => m6_expr_checks(base, fns, mut out),
+        .Fallback { left, right, .. } => {
+            m6_expr_checks(left, fns.clone(), mut out)
+            m6_expr_checks(right, fns, mut out)
+        },
+        .Interp { parts, .. } => {
+            let i = 0u64
+            while i < parts.len() {
+                m6_expr_checks(parts[i].clone(), fns.clone(), mut out)
+                i = i + 1u64
+            }
+        },
+        .ListLit { items, .. } => {
+            let i = 0u64
+            while i < items.len() {
+                m6_expr_checks(items[i].clone(), fns.clone(), mut out)
+                i = i + 1u64
+            }
+        },
+        .RecordLit { fields, .. } => {
+            let i = 0u64
+            while i < fields.len() {
+                m6_expr_checks(fields[i].1.clone(), fns.clone(), mut out)
+                i = i + 1u64
+            }
+        },
+        .Try { expr, .. } => m6_expr_checks(expr, fns, mut out),
+        .Is { value, .. } => m6_expr_checks(value, fns, mut out),
+        .Block { body, .. } => m6_stmt_checks(body, fns, mut out),
+        .If { cond, yes, no, .. } => {
+            m6_expr_checks(cond, fns.clone(), mut out)
+            m6_stmt_checks(yes, fns.clone(), mut out)
+            match no {
+                .Some(ElseBranch.Block(b)) => m6_stmt_checks(b, fns.clone(), mut out),
+                .Some(ElseBranch.If(e2)) => m6_expr_checks(e2, fns, mut out),
+                .None => {},
+            }
+        },
+        .When { subject, arms, .. } => {
+            m6_expr_checks(subject, fns.clone(), mut out)
+            let i = 0u64
+            while i < arms.len() {
+                m6_expr_checks(arms[i].body.clone(), fns.clone(), mut out)
+                i = i + 1u64
+            }
+        },
+        .Verified { body, .. } => m6_stmt_checks(body, fns, mut out),
+        _ => {},
+    }
+}
+
+fn m6_eval_plain_name(name: str) -> str {
+    let sep = std.text.find(name.clone(), "__".clone()) ?? 999999u64
+    if sep < name.len() {
+        return name[sep + 2u64..name.len()].clone()
+    }
+    name.clone()
+}
+
+fn m6_stmt_check_one(st: Stmt, fns: Vec<FnDecl>, mut out: Vec<(str, str, u64)>) {
+    match st.clone() {
+        .Verify { cond, otherwise, line, col, .. } => {
+            let nm = "verify@L${line}:C${col}".clone()
+            out.push(("verify".clone(), nm, line))
+            m6_expr_checks(cond, fns.clone(), mut out)
+            match otherwise {
+                .RaiseE { value } => m6_expr_checks(value, fns.clone(), mut out),
+                .BlockE { body } => m6_stmt_checks(body, fns.clone(), mut out),
+                .NoneE => {},
+            }
+        },
+        .Let { value, .. } => m6_expr_checks(value, fns.clone(), mut out),
+        .Assign { value, .. } => m6_expr_checks(value, fns, mut out),
+        .Return { value, .. } => match value {
+            .Some(e) => m6_expr_checks(e, fns, mut out),
+            .None => {},
+        },
+        .Raise { value, .. } => m6_expr_checks(value, fns, mut out),
+        .For { iter, body, .. } => {
+            m6_expr_checks(iter, fns.clone(), mut out)
+            m6_stmt_checks(body, fns, mut out)
+        },
+        .While { cond, body, .. } => {
+            m6_expr_checks(cond, fns.clone(), mut out)
+            m6_stmt_checks(body, fns, mut out)
+        },
+        .Step { body, .. } => m6_stmt_checks(body, fns, mut out),
+        .ExprStmt { expr, .. } => m6_expr_checks(expr, fns, mut out),
+        _ => {},
+    }
+}
+
+pub fn m6_collect_checks(stmts: Vec<Stmt>, fns: Vec<FnDecl>) -> Vec<(str, str, u64)> {
+    let out: Vec<(str, str, u64)> = Vec.new()
+    m6_stmt_checks(stmts, fns, mut out)
+    out
+}
+
+pub fn m6_check_values(checks: Vec<(str, str, u64)>, ok: bool, fail_line: u64) -> Vec<Value> {
+    let vals: Vec<Value> = Vec.new()
+    if ok {
+        let i = 0u64
+        while i < checks.len() {
+            let c = checks[i].clone()
+            vals.push(check_value(Check { name: c.1.clone(), passed: true, span: 0u64 }))
+            i = i + 1u64
+        }
+        return vals
+    }
+    let fail_idx = 0u64
+    let i = 0u64
+    while i < checks.len() {
+        let c = checks[i].clone()
+        if c.2 < fail_line {
+            vals.push(check_value(Check { name: c.1.clone(), passed: true, span: 0u64 }))
+        } else if c.2 == fail_line {
+            vals.push(check_value(Check { name: c.1.clone(), passed: false, span: 0u64 }))
+            return vals
+        } else {
+            return vals
+        }
+        i = i + 1u64
+    }
+    if vals.len() > 0u64 {
+        let last = vals.len() - 1u64
+        let c = checks[checks.len() - 1u64].clone()
+        let _ = last
+        let _ = fail_idx
+        vals[vals.len() - 1u64] = check_value(Check { name: c.1.clone(), passed: false, span: 0u64 })
+    }
+    vals
+}
+
+pub fn m6_make_report_checks(ok: bool, verified: bool, steps: u64, duration_ns: i64, failed_step: Option<str>, checks: Vec<Value>) -> Value {
+    let fs: Value = match failed_step {
+        .Some(s) => Value.Some(Value.Text(s.clone())),
+        .None => Value.NoneV,
+    }
+    let fields: Vec<(str, Value)> = [
+        ("ok".clone(), Value.Bool(ok)),
+        ("verified".clone(), Value.Bool(verified)),
+        ("steps".clone(), Value.Int(steps.to_i64())),
+        ("duration".clone(), Value.Dur(duration_ns)),
+        ("trace".clone(), Value.List(Vec.new())),
+        ("checks".clone(), Value.List(checks.clone())),
+        ("capabilities_used".clone(), Value.List(Vec.new())),
+        ("failed_step".clone(), fs),
+    ]
+    Value.Rec { ty: "Report".clone(), fields: fields }
+}
